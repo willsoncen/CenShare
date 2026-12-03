@@ -27,7 +27,7 @@ import util from '@ohos.util';
 import deviceInfo from '@ohos.deviceInfo';
 import { TRANSFER_PORT, CHUNK_SIZE, PROTOCOL_VERSION, ChunkResult, FileMeta } from './Types';
 import { sha256OfFile } from './CryptoUtil';
-import { addHistory, getDeviceId, getDeviceName, getTrustedAutoReceive, isPaired } from './DeviceStore';
+import { addHistory, getDeviceId, getDeviceName, getTrustedAutoReceive, getPairedDeviceIds } from './DeviceStore';
 
 export interface ReceiveCallbacks {
   onOffer?: (meta: FileMeta, fromDeviceName: string) => void;
@@ -227,7 +227,7 @@ export class ReceiveServer {
       chunkCount: chunkCount
     };
 
-    let accepted = getTrustedAutoReceive() && isPaired(fromDeviceId);
+    let accepted: boolean = getTrustedAutoReceive() && getPairedDeviceIds().includes(fromDeviceId);
     if (!accepted && this.callbacks.onDirectOffer) {
       accepted = await this.callbacks.onDirectOffer(meta, fromDeviceId, fromDeviceName);
     } else if (!accepted && this.callbacks.onOffer) {
