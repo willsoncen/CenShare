@@ -53,9 +53,14 @@ jobs:
       - name: Re-sign APK with v1 + v2
         run: |
           APK=android/app/build/outputs/apk/debug/app-debug.apk
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          if [ -z "$SDK" ]; then SDK="$HOME/Android/sdk"; fi
+          APKSIGNER=$(find "$SDK/build-tools" -name apksigner -type f | head -1)
+          echo "apksigner: $APKSIGNER"
+          ls -la "$HOME/.android/debug.keystore" || echo "NO DEBUG KEYSTORE"
           zip -d "$APK" 'META-INF/*' || true
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign \
-            --ks ~/.android/debug.keystore \
+          "$APKSIGNER" sign \
+            --ks "$HOME/.android/debug.keystore" \
             --ks-pass pass:android \
             --key-pass pass:android \
             --ks-key-alias androiddebugkey \
@@ -63,7 +68,7 @@ jobs:
             --v2-signing-enabled true \
             --out "$APK.tmp" "$APK"
           mv "$APK.tmp" "$APK"
-          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
+          "$APKSIGNER" verify --verbose "$APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
