@@ -56,7 +56,14 @@ export function getDeviceId(): string {
 }
 
 export function getDeviceName(): string {
-  return (store?.getSync(KEY_DEVICE_NAME, '') as string) || 'nova14pro';
+  const saved = store?.getSync(KEY_DEVICE_NAME, '') as string;
+  if (saved) {
+    return saved;
+  }
+  if (deviceInfo.deviceType === 'tablet') {
+    return deviceInfo.marketName || 'MatePad';
+  }
+  return deviceInfo.marketName || 'nova 14 Pro';
 }
 
 export function setDeviceName(name: string): void {
@@ -209,7 +216,7 @@ export function buildSelfDevice(lanIp: string): DeviceInfo {
     deviceId: getDeviceId(),
     deviceName: getDeviceName(),
     platform: 'harmonyos',
-    model: deviceInfo.deviceType === 'tablet' ? 'MatePad' : 'nova 14 Pro',
+    model: deviceInfo.marketName || deviceInfo.productModel || (deviceInfo.deviceType === 'tablet' ? 'MatePad' : 'nova 14 Pro'),
     osVersion: `HarmonyOS ${deviceInfo.osFullName ?? ''}`.trim(),
     appVersion: PROTOCOL_VERSION,
     addresses: addresses

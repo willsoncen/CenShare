@@ -25,15 +25,13 @@ struct Index {
     this.deviceName = getDeviceName();
     this.devices = AppState.discovery.getDevices();
     this.historyCount = getHistory().length;
-    const lanIp = AppState.discovery.getLanIp();
-    this.lanLabel = lanIp ? `局域网 ${lanIp}` : '局域网 未就绪';
-    this.relayOnline = AppState.relay?.isConnected() ?? false;
-    this.refreshTsnet();
-    AppState.tsnet?.addListener(() => {
-      this.refreshTsnet();
+    this.refreshStatus();
+    AppState.tsnet.addListener(() => {
+      this.refreshStatus();
     });
     AppState.discovery.onDeviceList((list: DiscoveredDevice[]) => {
       this.devices = list;
+      this.refreshStatus();
     });
     AppState.relay?.onMessage((msg) => {
       if (msg.type === 'transfer_offer') {
@@ -43,12 +41,24 @@ struct Index {
     });
   }
 
+  onPageShow(): void {
+    this.refreshStatus();
+  }
+
+  refreshStatus(): void {
+    this.deviceName = getDeviceName();
+    const lanIp = AppState.discovery.getLanIp();
+    this.lanLabel = lanIp ? `局域网 ${lanIp}` : '局域网 未就绪';
+    this.relayOnline = AppState.relay?.isConnected() ?? false;
+    this.refreshTsnet();
+  }
+
   refreshTsnet(): void {
-    const st = AppState.tsnet?.latestStatus;
-    this.tsnetConnected = st?.state === 'connected';
-    this.tsnetLabel = st?.state === 'connected'
+    const st = AppState.tsnet.latestStatus;
+    this.tsnetConnected = st.state === 'connected';
+    this.tsnetLabel = st.state === 'connected'
       ? `Tailscale ${st.ip ?? ''}`.trim()
-      : `Tailscale ${AppState.tsnet?.statusLabel() ?? '未启动'}`;
+      : `Tailscale ${AppState.tsnet.statusLabel()}`;
   }
 
   build(): void {

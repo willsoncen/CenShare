@@ -42,14 +42,18 @@ export class TsnetBridge {
     return TsnetBridge._instance;
   }
 
-  private context: common.Context;
+  private context: common.Context | null = null;
   private pollTimer: number = -1;
   private listeners: TsnetListener[] = [];
   latestStatus: TsnetStatus = { state: 'stopped' };
 
-  constructor(context: common.Context) {
+  constructor(context: common.Context | null = null) {
     this.context = context;
     TsnetBridge._instance = this;
+  }
+
+  setContext(context: common.Context): void {
+    this.context = context;
   }
 
   addListener(l: TsnetListener): void {
@@ -80,20 +84,32 @@ export class TsnetBridge {
   }
 
   async start(): Promise<void> {
+    if (!this.context) {
+      this.latestStatus = { state: 'error', error: 'context 未初始化' };
+      this.emit();
+      return;
+    }
     if (!getTailscaleEnabled()) {
       this.stop();
       return;
     }
-    await this.pushInterfaces();
-    const stateDir = `${this.context.filesDir}/tsnet`;
-    tsnetNapi.start(
-      stateDir,
-      getDeviceName(),
-      getTailscaleAuthKey(),
-      getTailscaleControlUrl(),
-      TRANSFER_PORT
-    );
-    this.startPolling();
+    this.latestStatus = { state: 'starting' };
+    this.emit();
+    try {
+      await this.pushInterfaces();
+      const stateDir = `${this.context.filesDir}/tsnet`;
+      tsnetNapi.start(
+        stateDir,
+        getDeviceName(),
+        getTailscaleAuthKey(),
+        getTailscaleControlUrl(),
+        TRANSFER_PORT
+      );
+      this.startPolling();
+    } catch (e) {
+      this.latestStatus = { state: 'error', error: (e as Error).message ?? '启动失败' };
+      this.emit();
+    }
   }
 
   stop(): void {

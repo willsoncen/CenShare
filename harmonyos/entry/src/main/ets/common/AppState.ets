@@ -18,7 +18,7 @@ export class AppState {
   static transfer = new TransferManager();
   static receiveServer: ReceiveServer | null = null;
   static pairing = new PairingManager();
-  static tsnet: TsnetBridge | null = null;
+  static tsnet: TsnetBridge = new TsnetBridge();
 
   /** 分享入口带进来的待发送文件（ShareExtensionAbility 写入） */
   static pendingShareFiles: PendingShareFile[] = [];
@@ -42,8 +42,6 @@ export class AppState {
   }
 
   static initTsnet(context: common.Context): void {
-    if (!AppState.tsnet) {
-      AppState.tsnet = new TsnetBridge(context);
-    }
+    AppState.tsnet.setContext(context);
   }
 }

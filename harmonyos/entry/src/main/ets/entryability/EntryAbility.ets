@@ -20,21 +20,22 @@ import { PendingShareFile } from '../protocol/Types';
 export default class EntryAbility extends UIAbility {
   async onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): Promise<void> {
     AppState.context = this.context;
+    AppState.initTsnet(this.context);
     await initStore(this.context);
     DiscoveryManager.selfDeviceId = getDeviceId();
 
-    const addrs = await AppState.discovery.refreshLocalAddresses();
-    const lanIp = addrs.lanIp;
-    AppState.initReceiveServer(`${this.context.filesDir}/Download/CenShare`);
-    await AppState.receiveServer?.start();
-    AppState.initTsnet(this.context);
-    AppState.tsnet?.addListener((st) => {
+    AppState.tsnet.addListener((st) => {
       if (st.state === 'connected') {
         AppState.discovery.refreshLocalAddresses();
         AppState.discovery.triggerTailscaleProbe();
       }
     });
-    AppState.tsnet?.start();
+    AppState.tsnet.start();
+
+    const addrs = await AppState.discovery.refreshLocalAddresses();
+    const lanIp = addrs.lanIp;
+    AppState.initReceiveServer(`${this.context.filesDir}/Download/CenShare`);
+    await AppState.receiveServer?.start();
     await AppState.discovery.startLanDiscovery();
     AppState.discovery.startTailscaleProbe();
     AppState.discovery.loadManualDevices();
