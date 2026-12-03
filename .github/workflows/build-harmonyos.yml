@@ -70,9 +70,6 @@ jobs:
 
           gcc_android = goroot / "src/runtime/cgo/gcc_android.c"
           gcc_android.write_text("""// Patched for HarmonyOS musl
-          #include <stdarg.h>
-          #include <stdio.h>
-          #include <stdlib.h>
           #include "libcgo.h"
 
           static void inittls(void **tlsg, void **tlsbase) {
@@ -82,16 +79,6 @@ jobs:
           }
 
           void (*x_cgo_inittls)(void **tlsg, void **tlsbase) = inittls;
-
-          void fatalf(const char* format, ...) {
-              va_list ap;
-              fprintf(stderr, "runtime/cgo: ");
-              va_start(ap, format);
-              vfprintf(stderr, format, ap);
-              va_end(ap);
-              fprintf(stderr, "\\n");
-              abort();
-          }
           """)
           PY
 
