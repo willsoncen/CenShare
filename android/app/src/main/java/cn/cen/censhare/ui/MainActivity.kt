@@ -471,6 +471,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateRelayStatus() {
+        // 直接读 RelayClient 的实时状态，不要只信 relayConnected 变量：
+        // 前台服务可能在 MainActivity 设监听之前就已经连上中转，
+        // 那次 onConnectionChanged(true) 会被错过，变量一直是 false。
+        relayConnected = app.relayClient.isConnected
         val tv = findViewById<TextView>(R.id.tv_relay_status)
         tv.text = when {
             !app.relayClient.isConfigured -> getString(R.string.relay_not_configured)

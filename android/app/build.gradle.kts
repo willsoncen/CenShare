@@ -13,8 +13,8 @@ android {
         applicationId = "cn.cen.censhare"
         minSdk = 26
         targetSdk = 34
-        versionCode = 3
-        versionName = "1.0.2"
+        versionCode = 4
+        versionName = "1.0.3"
 
         // 中转地址与口令：缺省都为空，不再编译时注入。
         // 用户在 App 设置里自己填，存在本地 SharedPreferences 里。
