@@ -139,6 +139,16 @@ class Device {
     return TransferTier.relay;
   }
 
+  /// 所有当前可用的传输通道（严格按优先级顺序：局域网 > Tailscale > 中转）。
+  List<String> availablePaths({bool relayConnected = false}) {
+    final paths = <String>[];
+    if (lanAddress != null) paths.add('局域网');
+    if (tailscaleAddress != null) paths.add('Tailscale');
+    if (source == DeviceSource.relay || relayConnected) paths.add('中转');
+    if (paths.isEmpty) paths.add(bestTier.label);
+    return paths;
+  }
+
   String get sourceLabel {
     switch (source) {
       case DeviceSource.lan:

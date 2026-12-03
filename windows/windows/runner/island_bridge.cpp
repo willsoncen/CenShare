@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "utils.h"
+
 // ---------- IslandDropTarget ----------
 
 HRESULT STDMETHODCALLTYPE IslandDropTarget::QueryInterface(
@@ -152,11 +154,18 @@ IslandBridge::IslandBridge(HWND window, HWND drop_hwnd,
                  result) { HandleMethodCall(call, std::move(result)); });
 
   drop_target_ = new IslandDropTarget(this);
-  if (FAILED(RegisterDragDrop(drop_hwnd_, drop_target_))) {
+  // Flutter's view HWND may already have a drop target registered; revoke it
+  // first so RegisterDragDrop does not fail with DRAGDROP_E_ALREADYREGISTERED.
+  RevokeDragDrop(drop_hwnd_);
+  const HRESULT reg_hr = RegisterDragDrop(drop_hwnd_, drop_target_);
+  if (FAILED(reg_hr)) {
+    LogNative(L"IslandBridge RegisterDragDrop FAILED");
     // Drag-and-drop unavailable: the island still works as a clickable
     // pill (opens the full window); dropping files just won't expand it.
     drop_target_->Release();
     drop_target_ = nullptr;
+  } else {
+    LogNative(L"IslandBridge RegisterDragDrop ok");
   }
   SetTimer(window_, kProximityTimerId, 100, nullptr);
 }

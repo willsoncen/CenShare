@@ -70,10 +70,10 @@ class IslandView extends StatefulWidget {
   });
 
   @override
-  State<IslandView> createState() => _IslandViewState();
+  State<IslandView> createState() => IslandViewState();
 }
 
-class _IslandViewState extends State<IslandView> {
+class IslandViewState extends State<IslandView> {
   bool _pillHovered = false;
   String? _hoveredDeviceId;
   String? _dragHoveredDeviceId;
@@ -97,25 +97,26 @@ class _IslandViewState extends State<IslandView> {
     }
   }
 
-  void _updateDragTarget(Offset? pos) {
-    String? hitId;
-    Device? hitDevice;
-    if (pos != null && _expanded) {
-      for (final d in widget.sendableDevices) {
-        final key = _deviceKeys[d.deviceId];
-        final ctx = key?.currentContext;
-        if (ctx == null) continue;
-        final box = ctx.findRenderObject() as RenderBox?;
-        if (box == null || !box.hasSize) continue;
-        final topLeft = box.localToGlobal(Offset.zero);
-        final rect = topLeft & box.size;
-        if (rect.contains(pos)) {
-          hitId = d.deviceId;
-          hitDevice = d;
-          break;
-        }
+  Device? hitTestDevice(Offset pos) {
+    if (!_expanded) return null;
+    for (final d in widget.sendableDevices) {
+      final key = _deviceKeys[d.deviceId];
+      final ctx = key?.currentContext;
+      if (ctx == null) continue;
+      final box = ctx.findRenderObject() as RenderBox?;
+      if (box == null || !box.hasSize) continue;
+      final topLeft = box.localToGlobal(Offset.zero);
+      final rect = topLeft & box.size;
+      if (rect.contains(pos)) {
+        return d;
       }
     }
+    return null;
+  }
+
+  void _updateDragTarget(Offset? pos) {
+    final hitDevice = pos == null ? null : hitTestDevice(pos);
+    final hitId = hitDevice?.deviceId;
     if (hitId != _dragHoveredDeviceId) {
       setState(() => _dragHoveredDeviceId = hitId);
       widget.onDragTargetChanged?.call(hitDevice);

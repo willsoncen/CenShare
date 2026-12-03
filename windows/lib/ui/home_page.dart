@@ -371,7 +371,7 @@ class _HomePageState extends State<HomePage> {
                       ),
                       title: Text(d.deviceName),
                       subtitle: Text(
-                          '${d.model} · ${d.sourceLabel} · ${d.online ? '在线' : '离线'}'),
+                          '${d.model} · ${d.online ? '在线' : '离线'} · 可用：${d.availablePaths(relayConnected: _relayConnected).join(' > ')}'),
                       trailing: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [

@@ -34,7 +34,12 @@ class DeviceListAdapter(
         val onlineText = if (device.online) "在线" else "离线"
         val pairedText = if (device.paired) " · 已配对" else " · 未配对"
         sub.text = "${device.model.ifBlank { device.platform }} · $onlineText$pairedText"
-        tier.text = "经由：${device.bestTier().label}（${device.source.label}发现）"
+        val paths = mutableListOf<String>()
+        if (device.lanAddress() != null) paths += "局域网"
+        if (device.tailscaleAddress() != null) paths += "Tailscale"
+        if (device.source == cn.cen.censhare.model.DiscoverySource.RELAY) paths += "中转"
+        if (paths.isEmpty()) paths += device.bestTier().label
+        tier.text = "优先：${device.bestTier().label}（可用：${paths.joinToString(" > ")}）"
         return view
     }
 }

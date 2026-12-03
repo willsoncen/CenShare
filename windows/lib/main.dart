@@ -201,6 +201,7 @@ class _ShellState extends State<_Shell> {
   List<File> _stagedFiles = [];
   Offset? _dragPosition;
   Device? _dragTargetDevice;
+  final GlobalKey<IslandViewState> _islandKey = GlobalKey<IslandViewState>();
 
   /// 配对流程（原来在 HomePage）。
   String? _pairingTargetName;
@@ -385,7 +386,11 @@ class _ShellState extends State<_Shell> {
         break;
       case DropEventKind.drop:
         _dragLeaveTimer?.cancel();
-        final target = _dragTargetDevice;
+        Device? target = _dragTargetDevice;
+        if (target == null && event.x != null && event.y != null) {
+          target = _islandKey.currentState
+              ?.hitTestDevice(Offset(event.x!, event.y!));
+        }
         final files = event.paths
             .map((p) => File(p))
             .where((f) => f.existsSync())
@@ -782,6 +787,7 @@ class _ShellState extends State<_Shell> {
       // 浮岛模式下每一帧后同步窗口几何（展开/收起、设备数、位置）。
       WidgetsBinding.instance.addPostFrameCallback((_) => _syncIslandGeometry());
       return IslandView(
+        key: _islandKey,
         position: _islandPosition,
         relayConnected: _relayConnected,
         sendableDevices: _sendableDevices,

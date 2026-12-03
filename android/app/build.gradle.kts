@@ -13,8 +13,8 @@ android {
         applicationId = "cn.cen.censhare"
         minSdk = 26
         targetSdk = 34
-        versionCode = 11
-        versionName = "1.0.10"
+        versionCode = 12
+        versionName = "1.0.11"
         buildConfigField("String", "BUILD_TIME", "\"${System.getenv("CENSHARE_BUILD_TIME") ?: ""}\"")
 
         // 中转地址与口令：缺省都为空，不再编译时注入。
