@@ -69,7 +69,9 @@ jobs:
           APK=android/app/build/outputs/apk/debug/app-debug.apk
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           if [ -z "$SDK" ]; then SDK="$HOME/Android/sdk"; fi
-          APKSIGNER=$(find "$SDK/build-tools" -name apksigner -type f | head -1)
+          # 用 34.0.0 的 apksigner（与 targetSdk 34 配套）；
+          # find 会捡到最新的 37.0.0，那个版本对 v1 签名的处理有问题。
+          APKSIGNER="$SDK/build-tools/34.0.0/apksigner"
           echo "apksigner: $APKSIGNER"
           ls -la "$HOME/.android/debug.keystore" || echo "NO DEBUG KEYSTORE"
           zip -d "$APK" 'META-INF/*' || true
