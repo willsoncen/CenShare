@@ -46,6 +46,25 @@ jobs:
           build-root-directory: android
           arguments: assembleDebug
 
+      # AGP 8.x 的 debug 签名默认只签 v2，Pixel 的 Package Installer
+      # 对只签 v2 的 APK 会直接报“应用未安装”（连 Play Protect 提示
+      # 都出不来）。build.gradle.kts 里的 signingConfigs 改了也没生效，
+      # 这里直接用 apksigner 重签一次，强制 v1 + v2 都签。
+      - name: Re-sign APK with v1 + v2
+        run: |
+          APK=android/app/build/outputs/apk/debug/app-debug.apk
+          zip -d "$APK" 'META-INF/*' || true
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" sign \
+            --ks ~/.android/debug.keystore \
+            --ks-pass pass:android \
+            --key-pass pass:android \
+            --ks-key-alias androiddebugkey \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --out "$APK.tmp" "$APK"
+          mv "$APK.tmp" "$APK"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$APK"
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:

@@ -1,0 +1,1 @@
+{"app":{"buildModeSet":[{"name":"debug"},{"name":"release"}],"products":[{"bundleName":"com.cen.censhare","compatibleSdkVersion":"5.0.0(12)","compileSdkVersion":"5.0.5(17)","name":"default","runtimeOS":"HarmonyOS"}],"signingConfigs":[]},"modules":[{"name":"entry","srcPath":"./entry"}]}
