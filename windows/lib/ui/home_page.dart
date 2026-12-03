@@ -92,6 +92,9 @@ class _HomePageState extends State<HomePage> {
     widget.relay.deviceListStream.listen((devices) {
       widget.discovery.updateRelayDevices(devices);
     });
+    // Relay 在 runApp 之前就已经连上并发出过 true，监听会错过它，
+    // 所以先读一次当前值，再监听后续变化。
+    _relayConnected = widget.relay.connected;
     widget.relay.connectionStream.listen((connected) {
       if (!mounted) return;
       setState(() => _relayConnected = connected);
