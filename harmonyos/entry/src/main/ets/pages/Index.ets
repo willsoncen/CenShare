@@ -131,7 +131,7 @@ struct Index {
               }
               .onClick(() => {
                 AppState.selectedTarget = d;
-                if (!d.paired) {
+                if (!d.paired && AppState.relay?.isConnected()) {
                   router.pushUrl({ url: 'pages/PairPage', params: { deviceId: d.deviceId, deviceName: d.deviceName } });
                 } else {
                   router.pushUrl({ url: 'pages/SendPage' });

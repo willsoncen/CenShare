@@ -1,0 +1,66 @@
+# CenShare HarmonyOS 自动编译：使用 HarmonyOS CLI tools 在 ubuntu-latest 上
+# 编译出未签名调试版 HAP（CenShare-HarmonyOS-unsigned.hap），上传并发布到当日 Release。
+# 安装到真机需先签名（见 harmonyos/README.md）。
+name: Build HarmonyOS HAP
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'harmonyos/**'
+      - '.github/workflows/build-harmonyos.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1-mesa-dev
+
+      - name: Setup HarmonyOS CLI tools
+        uses: ErBWs/setup-ohos@v2
+        with:
+          cache: true
+
+      - name: Build unsigned HAP (debug)
+        working-directory: harmonyos
+        run: |
+          if [ ! -f build-profile.json5 ]; then
+            cp build-profile.json5.pre-sign.bak build-profile.json5
+          fi
+          ohpm install --all || true
+          hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
+
+      - name: Locate and stage HAP
+        run: |
+          HAP=$(find harmonyos/entry/build -name "*unsigned*.hap" -o -name "*.hap" | head -n 1)
+          echo "Found HAP: $HAP"
+          test -f "$HAP"
+          cp "$HAP" CenShare-HarmonyOS-unsigned.hap
+
+      - name: Upload HarmonyOS HAP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CenShare-HarmonyOS-unsigned
+          path: CenShare-HarmonyOS-unsigned.hap
+          if-no-files-found: error
+
+      - name: Compute release tag
+        id: release-tag
+        run: echo "tag=v1.0-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish HAP to Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.release-tag.outputs.tag }}
+          name: CenShare ${{ steps.release-tag.outputs.tag }}
+          fail_on_unmatched_files: true
+          files: CenShare-HarmonyOS-unsigned.hap

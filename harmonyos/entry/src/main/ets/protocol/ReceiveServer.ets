@@ -23,14 +23,43 @@
  */
 import socket from '@ohos.net.socket';
 import fs from '@ohos.file.fs';
-import { TRANSFER_PORT, ChunkResult, FileMeta } from './Types';
+import util from '@ohos.util';
+import deviceInfo from '@ohos.deviceInfo';
+import { TRANSFER_PORT, CHUNK_SIZE, PROTOCOL_VERSION, ChunkResult, FileMeta } from './Types';
 import { sha256OfFile } from './CryptoUtil';
-import { addHistory } from './DeviceStore';
+import { addHistory, getDeviceId, getDeviceName, getTrustedAutoReceive, isPaired } from './DeviceStore';
 
 export interface ReceiveCallbacks {
   onOffer?: (meta: FileMeta, fromDeviceName: string) => void;
+  onDirectOffer?: (meta: FileMeta, fromDeviceId: string, fromDeviceName: string) => Promise<boolean>;
   onChunk?: (transferId: string, receivedBytes: number, totalBytes: number) => void;
   onComplete?: (meta: FileMeta, ok: boolean, savedPath: string) => void;
+}
+
+interface IdentifyPayload {
+  deviceId: string;
+  deviceName: string;
+  platform: string;
+  model: string;
+  osVersion: string;
+  appVersion: string;
+}
+
+interface DirectOfferJson {
+  transferId?: string;
+  fromDeviceId?: string;
+  fromDeviceName?: string;
+  fileName?: string;
+  fileSize?: number;
+  mimeType?: string;
+  sha256?: string;
+  chunkCount?: number;
+}
+
+interface OfferResult {
+  ok: boolean;
+  accepted?: boolean;
+  error?: string;
 }
 
 interface IncomingTransfer {
@@ -39,6 +68,7 @@ interface IncomingTransfer {
   receivedChunks: Set<number>;
   receivedBytes: number;
   token: string;
+  fromDeviceName: string;
 }
 
 export class ReceiveServer {
@@ -55,15 +85,16 @@ export class ReceiveServer {
     this.callbacks = cb;
   }
 
-  /** 注册本次传输的 Token（Relay 发 transfer_accept 时由发送方/接收方共享） */
-  registerTransfer(meta: FileMeta, token: string): void {
+  /** 注册本次传输的 Token（Relay 或直连 /offer 登记） */
+  registerTransfer(meta: FileMeta, token: string, fromDeviceName: string = ''): void {
     const tmpPath = `${this.downloadDir}/.tmp-${meta.transferId}`;
     this.transfers.set(meta.transferId, {
       meta: meta,
       tmpPath: tmpPath,
       receivedChunks: new Set(),
       receivedBytes: 0,
-      token: token
+      token: token,
+      fromDeviceName: fromDeviceName
     });
   }
 
@@ -72,16 +103,20 @@ export class ReceiveServer {
     await this.server.listen({ address: '0.0.0.0', port: TRANSFER_PORT });
     this.server.on('connect', (client: socket.TCPSocketConnection) => {
       let buffer = new ArrayBuffer(0);
+      let handled = false;
       client.on('message', async (data: socket.SocketMessageInfo) => {
+        if (handled) {
+          return;
+        }
         buffer = this.concat(buffer, data.message);
-        await this.tryHandleRequest(client, buffer);
+        handled = await this.tryHandleRequest(client, buffer);
       });
     });
   }
 
   async stop(): Promise<void> {
     // 注意：本 SDK 的 TCPSocketServer 没有 close() 方法；丢弃引用，
-    // 监听随 Ability 销毁 / 进程退出而释放。MVP 已知限制，见 README。
+    // 监听随 Ability 销毁 / 进程退出而释放。
     this.server = null;
   }
 
@@ -92,34 +127,117 @@ export class ReceiveServer {
     return out.buffer;
   }
 
-  /**
-   * 极简 HTTP 解析：找 "\r\n\r\n" 分隔头与体，按 Content-Length 取体。
-   * 骨架只处理“一个连接一个 POST”的情形；Keep-Alive 多请求复用、
-   * 分包到达等情况在联调时补全。
-   */
-  private async tryHandleRequest(client: socket.TCPSocketConnection, buffer: ArrayBuffer): Promise<void> {
+  private async tryHandleRequest(client: socket.TCPSocketConnection, buffer: ArrayBuffer): Promise<boolean> {
     const bytes = new Uint8Array(buffer);
     const headerEnd = this.findHeaderEnd(bytes);
     if (headerEnd < 0) {
-      return; // 头还没收全，等下一段
+      return false; // 头还没收全，等下一段
     }
     const headerText = String.fromCharCode(...bytes.subarray(0, headerEnd));
+    const firstLine = headerText.split('\r\n')[0] ?? '';
+    const parts = firstLine.split(' ');
+    const method = (parts[0] ?? 'GET').toUpperCase();
+    const rawTarget = parts[1] ?? '/';
+    const path = rawTarget.split('?')[0] ?? '/';
+
     const headers = this.parseHeaders(headerText);
     const contentLength = parseInt(headers['content-length'] ?? '0', 10);
     const bodyStart = headerEnd + 4;
     if (bytes.byteLength < bodyStart + contentLength) {
-      return; // 体还没收全
+      return false; // 体还没收全
     }
     const body = bytes.slice(bodyStart, bodyStart + contentLength);
-    const query = this.parseQuery(headerText);
-    const transferId = query['transferId'] ?? '';
-    const token = query['token'] ?? '';
-    const chunkIndex = parseInt(query['chunkIndex'] ?? '0', 10);
-    const resp = await this.handleChunk(transferId, token, chunkIndex, body);
-    const respBody = JSON.stringify(resp);
-    const respText = `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${respBody.length}\r\nConnection: close\r\n\r\n${respBody}`;
-    await client.send({ data: respText });
+
+    if (method === 'GET' && path === '/identify') {
+      const payload: IdentifyPayload = {
+        deviceId: getDeviceId(),
+        deviceName: getDeviceName(),
+        platform: 'harmonyos',
+        model: deviceInfo.marketName || deviceInfo.productModel || 'HarmonyOS',
+        osVersion: deviceInfo.osFullName || 'HarmonyOS',
+        appVersion: PROTOCOL_VERSION
+      };
+      await this.sendJson(client, 200, JSON.stringify(payload));
+      return true;
+    }
+
+    if (method === 'POST' && path === '/offer') {
+      const decoder = util.TextDecoder.create('utf-8');
+      const text = decoder.decodeToString(body);
+      const offerRes = await this.handleOffer(text);
+      await this.sendJson(client, offerRes.ok ? 200 : 400, JSON.stringify(offerRes));
+      return true;
+    }
+
+    if (method === 'POST' && path === '/transfer') {
+      const query = this.parseQuery(headerText);
+      const transferId = query['transferId'] ?? '';
+      const token = query['token'] ?? '';
+      const chunkIndex = parseInt(query['chunkIndex'] ?? '0', 10);
+      const resp = await this.handleChunk(transferId, token, chunkIndex, body);
+      await this.sendJson(client, resp.ok ? 200 : 400, JSON.stringify(resp));
+      return true;
+    }
+
+    const notFound: OfferResult = { ok: false, error: 'not_found' };
+    await this.sendJson(client, 404, JSON.stringify(notFound));
+    return true;
+  }
+
+  private async sendJson(client: socket.TCPSocketConnection, status: number, jsonBody: string): Promise<void> {
+    const encoder = new util.TextEncoder();
+    const bodyBytes = encoder.encodeInto(jsonBody);
+    const statusText = status === 200 ? 'OK' : status === 404 ? 'Not Found' : 'Bad Request';
+    const respHeader = `HTTP/1.1 ${status} ${statusText}\r\nContent-Type: application/json\r\nContent-Length: ${bodyBytes.byteLength}\r\nConnection: close\r\n\r\n`;
+    const headerBytes = encoder.encodeInto(respHeader);
+    const packet = new Uint8Array(headerBytes.byteLength + bodyBytes.byteLength);
+    packet.set(headerBytes, 0);
+    packet.set(bodyBytes, headerBytes.byteLength);
+    await client.send({ data: packet.buffer });
     await client.close();
+  }
+
+  private async handleOffer(jsonText: string): Promise<OfferResult> {
+    let parsed: DirectOfferJson;
+    try {
+      parsed = JSON.parse(jsonText) as DirectOfferJson;
+    } catch {
+      return { ok: false, error: 'bad_json' };
+    }
+    const transferId = parsed.transferId ?? '';
+    const fromDeviceId = parsed.fromDeviceId ?? '';
+    const fromDeviceName = parsed.fromDeviceName || '未知设备';
+    const rawName = parsed.fileName ?? 'censhare-file';
+    const fileName = rawName.split('/').pop()?.split('\\').pop() || 'censhare-file';
+    const fileSize = parsed.fileSize ?? 0;
+    const mimeType = parsed.mimeType ?? 'application/octet-stream';
+    const sha256 = parsed.sha256 ?? '';
+    const chunkCount = parsed.chunkCount ?? 0;
+    if (!transferId || chunkCount <= 0) {
+      return { ok: false, error: 'invalid_offer' };
+    }
+
+    const meta: FileMeta = {
+      transferId: transferId,
+      fileName: fileName,
+      fileSize: fileSize,
+      mimeType: mimeType,
+      sha256: sha256,
+      chunkSize: CHUNK_SIZE,
+      chunkCount: chunkCount
+    };
+
+    let accepted = getTrustedAutoReceive() && isPaired(fromDeviceId);
+    if (!accepted && this.callbacks.onDirectOffer) {
+      accepted = await this.callbacks.onDirectOffer(meta, fromDeviceId, fromDeviceName);
+    } else if (!accepted && this.callbacks.onOffer) {
+      this.callbacks.onOffer(meta, fromDeviceName);
+    }
+
+    if (accepted) {
+      this.registerTransfer(meta, '', fromDeviceName);
+    }
+    return { ok: true, accepted: accepted };
   }
 
   private findHeaderEnd(bytes: Uint8Array): number {
@@ -168,13 +286,13 @@ export class ReceiveServer {
     body: Uint8Array
   ): Promise<ChunkResult> {
     const t = this.transfers.get(transferId);
-    if (!t || t.token !== token) {
+    if (!t || (t.token !== '' && t.token !== token)) {
       return { ok: false, chunkIndex: chunkIndex, receivedBytes: 0 };
     }
     // 追加写临时文件（按 chunkIndex 定位写，避免乱序）
     const file = fs.openSync(t.tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
     try {
-      fs.writeSync(file.fd, body.buffer as ArrayBuffer, { offset: chunkIndex * 1048576, length: body.byteLength });
+      fs.writeSync(file.fd, body.buffer as ArrayBuffer, { offset: chunkIndex * CHUNK_SIZE, length: body.byteLength });
     } finally {
       fs.closeSync(file);
     }

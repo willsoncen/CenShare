@@ -32,7 +32,7 @@ import {
   TransferProgress, TransferTier, UploadResult, tierLabel
 } from './Types';
 import { sha256OfFile } from './CryptoUtil';
-import { addHistory } from './DeviceStore';
+import { addHistory, getDeviceId, getDeviceName } from './DeviceStore';
 
 export type ProgressHandler = (p: TransferProgress) => void;
 export type TierChangeHandler = (tier: TransferTier) => void;
@@ -42,6 +42,22 @@ export interface SendResult {
   tier: TransferTier;
   error?: TransferErrorCode;
   message?: string;
+}
+
+interface DirectOfferRequest {
+  transferId: string;
+  fromDeviceId: string;
+  fromDeviceName: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  sha256: string;
+  chunkCount: number;
+}
+
+interface DirectOfferResponse {
+  ok: boolean;
+  accepted?: boolean;
 }
 
 export class TransferManager {
@@ -84,11 +100,6 @@ export class TransferManager {
   /**
    * 发送文件。三层按顺序试：
    * 1) 对方 lan 地址；2) 对方 tailscale 地址；3) Relay 中转 URL。
-   * @param filePath 本地文件路径（沙箱/应用文件目录）
-   * @param target 目标设备（含 addresses）
-   * @param meta buildFileMeta 得到的文件元数据
-   * @param token Relay 回的一次性 Token（15 分钟，一次有效）
-   * @param relayUrl 中转 URL（协议 §4.4 的 relayUrl）
    */
   async sendFile(
     filePath: string,
@@ -101,34 +112,46 @@ export class TransferManager {
     const lanAddr = target.addresses.find((a: PeerAddress) => a.kind === 'lan');
     const tsAddr = target.addresses.find((a: PeerAddress) => a.kind === 'tailscale');
 
-    // 第 1 层：局域网直连（3 秒超时）
+    // 第 1 层：局域网直连（建连 3 秒，读写 15 秒）
     if (lanAddr) {
       this.onTierChange?.('lan');
-      const r = await this.uploadInChunks(filePath, meta, token, `http://${lanAddr.ip}:${lanAddr.port}/transfer`, 'lan', DIRECT_TIMEOUT_MS);
-      if (r.ok) {
-        return this.finishOk(meta, target, 'lan');
+      const offerOk = token ? true : await this.sendDirectOffer(`http://${lanAddr.ip}:${lanAddr.port}/offer`, meta);
+      if (offerOk === false) {
+        return { ok: false, tier: 'lan', error: 'transfer_cancelled', message: '对方拒绝接收' };
       }
-      if (this.cancelled) {
-        return { ok: false, tier: 'lan', error: 'transfer_cancelled', message: '已取消' };
+      if (offerOk === true) {
+        const r = await this.uploadInChunks(filePath, meta, token, `http://${lanAddr.ip}:${lanAddr.port}/transfer`, 'lan', 15000, false);
+        if (r.ok) {
+          return this.finishOk(meta, target, 'lan');
+        }
+        if (this.cancelled) {
+          return { ok: false, tier: 'lan', error: 'transfer_cancelled', message: '已取消' };
+        }
       }
     }
 
-    // 第 2 層：Tailscale 直连（3 秒超时）
+    // 第 2 层：Tailscale 直连（建连 3 秒，读写 15 秒）
     if (tsAddr) {
       this.onTierChange?.('tailscale');
-      const r = await this.uploadInChunks(filePath, meta, token, `http://${tsAddr.ip}:${tsAddr.port}/transfer`, 'tailscale', DIRECT_TIMEOUT_MS);
-      if (r.ok) {
-        return this.finishOk(meta, target, 'tailscale');
+      const offerOk = token ? true : await this.sendDirectOffer(`http://${tsAddr.ip}:${tsAddr.port}/offer`, meta);
+      if (offerOk === false) {
+        return { ok: false, tier: 'tailscale', error: 'transfer_cancelled', message: '对方拒绝接收' };
       }
-      if (this.cancelled) {
-        return { ok: false, tier: 'tailscale', error: 'transfer_cancelled', message: '已取消' };
+      if (offerOk === true) {
+        const r = await this.uploadInChunks(filePath, meta, token, `http://${tsAddr.ip}:${tsAddr.port}/transfer`, 'tailscale', 15000, false);
+        if (r.ok) {
+          return this.finishOk(meta, target, 'tailscale');
+        }
+        if (this.cancelled) {
+          return { ok: false, tier: 'tailscale', error: 'transfer_cancelled', message: '已取消' };
+        }
       }
     }
 
-    // 第 3 层：a1-01 中转（仅当两层直连都失败）
+    // 第 3 层：Relay 中转（仅当两层直连都失败）
     if (relayUrl) {
       this.onTierChange?.('relay');
-      const r = await this.uploadInChunks(filePath, meta, token, relayUrl, 'relay', RELAY_CHUNK_TIMEOUT_MS);
+      const r = await this.uploadInChunks(filePath, meta, token, relayUrl, 'relay', RELAY_CHUNK_TIMEOUT_MS, true);
       if (r.ok) {
         return this.finishOk(meta, target, 'relay');
       }
@@ -143,6 +166,43 @@ export class TransferManager {
       error: 'timeout',
       message: '直连与中转都失败，请检查网络或 Tailscale 是否正常'
     };
+  }
+
+  private async sendDirectOffer(offerUrl: string, meta: FileMeta): Promise<boolean | null> {
+    const req = http.createHttp();
+    const body: DirectOfferRequest = {
+      transferId: meta.transferId,
+      fromDeviceId: getDeviceId(),
+      fromDeviceName: getDeviceName(),
+      fileName: meta.fileName,
+      fileSize: meta.fileSize,
+      mimeType: meta.mimeType,
+      sha256: meta.sha256,
+      chunkCount: meta.chunkCount
+    };
+    try {
+      const resp = await req.request(offerUrl, {
+        method: http.RequestMethod.POST,
+        header: {
+          'Content-Type': 'application/json'
+        },
+        extraData: JSON.stringify(body),
+        connectTimeout: DIRECT_TIMEOUT_MS,
+        readTimeout: 65000
+      });
+      if (resp.responseCode !== 200) {
+        return null;
+      }
+      const data = JSON.parse(resp.result as string) as DirectOfferResponse;
+      if (!data.ok) {
+        return null;
+      }
+      return data.accepted === true;
+    } catch {
+      return null;
+    } finally {
+      req.destroy();
+    }
   }
 
   private finishOk(meta: FileMeta, target: DiscoveredDevice, tier: TransferTier): SendResult {
@@ -166,7 +226,8 @@ export class TransferManager {
     token: string,
     baseUrl: string,
     tier: TransferTier,
-    timeoutMs: number
+    readTimeoutMs: number,
+    retryOn503: boolean
   ): Promise<UploadResult> {
     const file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
     try {
@@ -180,7 +241,7 @@ export class TransferManager {
         fs.readSync(file.fd, buf, { offset: offset, length: len });
 
         const url = `${baseUrl}?transferId=${meta.transferId}&token=${encodeURIComponent(token)}&chunkIndex=${chunkIndex}`;
-        const ok = await this.postChunk(url, buf, meta, chunkIndex, timeoutMs);
+        const ok = await this.postChunk(url, buf, meta, chunkIndex, readTimeoutMs, retryOn503);
         if (!ok) {
           return { ok: false, error: 'timeout' };
         }
@@ -207,32 +268,41 @@ export class TransferManager {
     body: ArrayBuffer,
     meta: FileMeta,
     chunkIndex: number,
-    timeoutMs: number
+    readTimeoutMs: number,
+    retryOn503: boolean
   ): Promise<boolean> {
-    const req = http.createHttp();
-    try {
-      const resp = await req.request(url, {
-        method: http.RequestMethod.POST,
-        header: {
-          'Content-Type': 'application/octet-stream',
-          'X-CenShare-Chunk-Index': String(chunkIndex),
-          'X-CenShare-Chunk-Count': String(meta.chunkCount),
-          'X-CenShare-File-Sha256': meta.sha256
-        },
-        extraData: body,
-        connectTimeout: timeoutMs,
-        readTimeout: timeoutMs
-      });
-      if (resp.responseCode !== 200) {
+    const maxAttempts = retryOn503 ? 20 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const req = http.createHttp();
+      try {
+        const resp = await req.request(url, {
+          method: http.RequestMethod.POST,
+          header: {
+            'Content-Type': 'application/octet-stream',
+            'X-CenShare-Chunk-Index': String(chunkIndex),
+            'X-CenShare-Chunk-Count': String(meta.chunkCount),
+            'X-CenShare-File-Sha256': meta.sha256
+          },
+          extraData: body,
+          connectTimeout: retryOn503 ? readTimeoutMs : DIRECT_TIMEOUT_MS,
+          readTimeout: readTimeoutMs
+        });
+        if (resp.responseCode === 503 && retryOn503) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 300));
+          continue;
+        }
+        if (resp.responseCode !== 200) {
+          return false;
+        }
+        const data = JSON.parse(resp.result as string) as HttpChunkAck;
+        return data.ok === true;
+      } catch {
         return false;
+      } finally {
+        req.destroy();
       }
-      const data = JSON.parse(resp.result as string) as HttpChunkAck;
-      return data.ok === true;
-    } catch {
-      return false;
-    } finally {
-      req.destroy();
     }
+    return false;
   }
 }
 

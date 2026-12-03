@@ -79,24 +79,27 @@ struct SendPage {
       });
 
       // 先向 Relay 发 request_transfer，等接收方接受后拿到一次性 Token 再传文件。
+      // 若 Relay 未连接或超时（但有局域网/Tailscale 地址），退化为直连 POST /offer 握手。
       const relay = AppState.relay;
       let token = '';
       let relayUrl = '';
+      const hasDirect = this.target.addresses.length > 0;
       if (relay && relay.isConnected()) {
         relay.requestTransfer(meta.transferId, this.target.deviceId, meta);
         const accept = await relay.waitForAccept(meta.transferId, 60000);
-        if (!accept || !accept.accepted) {
-          this.status = accept ? '对方拒绝了传输' : '对方未接受或超时';
+        if (accept && !accept.accepted) {
+          this.status = '对方拒绝了传输';
           this.sending = false;
           return;
         }
-        token = accept.token;
-        relayUrl = accept.relayUrl;
-      } else {
-        // Relay 未连接：仅当对方已配对时允许本地直连尝试，
-        // Token 为本次生成的临时值，接收端用同样的本地核验逻辑。
-        token = `local-${meta.transferId}`;
-        relayUrl = '';
+        if (accept && accept.accepted) {
+          token = accept.token;
+          relayUrl = accept.relayUrl;
+        } else if (!hasDirect) {
+          this.status = '对方未接受或超时';
+          this.sending = false;
+          return;
+        }
       }
 
       const result = await AppState.transfer.sendFile(this.filePath, this.target, meta, token, relayUrl);
