@@ -45,7 +45,7 @@ jobs:
             go build -buildmode=c-archive -ldflags="-s -w" -o libtsnet.a .
           "$CLANG" -shared -fPIC -O2 \
             -I. -I"$SYSROOT/usr/include" \
-            napi_bridge.c libtsnet.a \
+            napi/napi_bridge.c libtsnet.a \
             -L"$SYSROOT/usr/lib/aarch64-linux-ohos" \
             -lace_napi.z -lpthread -ldl -lm \
             -Wl,-soname,libtsnet_napi.so \
