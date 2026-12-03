@@ -140,8 +140,9 @@ HRESULT STDMETHODCALLTYPE IslandDropTarget::Drop(IDataObject* data_object,
 
 // ---------- IslandBridge ----------
 
-IslandBridge::IslandBridge(HWND window, flutter::BinaryMessenger* messenger)
-    : window_(window) {
+IslandBridge::IslandBridge(HWND window, HWND drop_hwnd,
+                           flutter::BinaryMessenger* messenger)
+    : window_(window), drop_hwnd_(drop_hwnd ? drop_hwnd : window) {
   channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
       messenger, "censhare/island",
       &flutter::StandardMethodCodec::GetInstance());
@@ -151,7 +152,7 @@ IslandBridge::IslandBridge(HWND window, flutter::BinaryMessenger* messenger)
                  result) { HandleMethodCall(call, std::move(result)); });
 
   drop_target_ = new IslandDropTarget(this);
-  if (FAILED(RegisterDragDrop(window_, drop_target_))) {
+  if (FAILED(RegisterDragDrop(drop_hwnd_, drop_target_))) {
     // Drag-and-drop unavailable: the island still works as a clickable
     // pill (opens the full window); dropping files just won't expand it.
     drop_target_->Release();
@@ -163,7 +164,7 @@ IslandBridge::IslandBridge(HWND window, flutter::BinaryMessenger* messenger)
 IslandBridge::~IslandBridge() {
   KillTimer(window_, kProximityTimerId);
   if (drop_target_ != nullptr) {
-    RevokeDragDrop(window_);
+    RevokeDragDrop(drop_hwnd_);
     drop_target_->Release();
     drop_target_ = nullptr;
   }

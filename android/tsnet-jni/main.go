@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -256,6 +257,16 @@ func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string
 		setSnap(statusSnapshot{State: "error", Error: err.Error()})
 		return
 	}
+	cacheDir := filepath.Join(stateDir, "cache")
+	configDir := filepath.Join(stateDir, "config")
+	tmpDir := filepath.Join(stateDir, "tmp")
+	_ = os.MkdirAll(cacheDir, 0o700)
+	_ = os.MkdirAll(configDir, 0o700)
+	_ = os.MkdirAll(tmpDir, 0o700)
+	_ = os.Setenv("HOME", stateDir)
+	_ = os.Setenv("XDG_CACHE_HOME", cacheDir)
+	_ = os.Setenv("XDG_CONFIG_HOME", configDir)
+	_ = os.Setenv("TMPDIR", tmpDir)
 
 	srv := &tsnet.Server{
 		Hostname:   sanitizeHostname(hostname),

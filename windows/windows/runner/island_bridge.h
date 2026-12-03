@@ -57,7 +57,7 @@ class IslandDropTarget : public IDropTarget {
 // degrades to a clickable pill inside the normal window (see README).
 class IslandBridge {
  public:
-  IslandBridge(HWND window, flutter::BinaryMessenger* messenger);
+  IslandBridge(HWND window, HWND drop_hwnd, flutter::BinaryMessenger* messenger);
   ~IslandBridge();
 
   IslandBridge(const IslandBridge&) = delete;
@@ -77,6 +77,7 @@ class IslandBridge {
  private:
   static constexpr UINT_PTR kProximityTimerId = 1001;
   HWND window_;
+  HWND drop_hwnd_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   IslandDropTarget* drop_target_ = nullptr;  // Owned by the OLE refcount.
   bool island_mode_ = false;

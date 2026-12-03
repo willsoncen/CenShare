@@ -33,11 +33,12 @@ bool FlutterWindow::OnCreate() {
   }
   LogNative(L"FlutterViewController ok");
   RegisterPlugins(flutter_controller_->engine());
-  // Native island bridge (drag-and-drop + pill window). The engine and
-  // the window handle both exist at this point.
+  // Native island bridge (drag-and-drop + pill window). Register the drop
+  // target on Flutter's child HWND because it covers the entire client area.
+  HWND flutter_hwnd = flutter_controller_->view()->GetNativeWindow();
   island_ = std::make_unique<IslandBridge>(
-      GetHandle(), flutter_controller_->engine()->messenger());
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+      GetHandle(), flutter_hwnd, flutter_controller_->engine()->messenger());
+  SetChildContent(flutter_hwnd);
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
     this->Show();
