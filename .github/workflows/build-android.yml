@@ -39,6 +39,20 @@ jobs:
       - name: Use online Maven repos (drop local offline mirror)
         run: sed -i '/\.m2repo/d' android/settings.gradle.kts
 
+      # AGP 需要 debug keystore 才能给 debug APK 签名；Runner 是全新的，
+      # 有时它不会自动生成，导致后续 apksigner 找不到文件。
+      # 这里先保证它存在（已存在就跳过），Gradle 和重签都用同一个。
+      - name: Ensure debug keystore exists
+        run: |
+          mkdir -p ~/.android
+          if [ ! -f ~/.android/debug.keystore ]; then
+            keytool -genkeypair -v -keystore ~/.android/debug.keystore \
+              -storepass android -alias androiddebugkey -keypass android \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
+          fi
+          ls -la ~/.android/debug.keystore
+
       - name: Build debug APK
         uses: gradle/gradle-build-action@v3
         with:
