@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 
 import '../models/device.dart';
 import '../relay_client.dart';
@@ -163,6 +164,8 @@ class ReceiveServer {
   Future<String?> _ingestChunk(_ReceiveSession session, int chunkIndex,
       List<int> bytes, String fileSha256) async {
     if (chunkIndex < 0 || chunkIndex >= session.meta.chunkCount) {
+      debugPrint(
+          '[CenShare RX] bad chunk index $chunkIndex (count ${session.meta.chunkCount})');
       return 'bad_chunk_index';
     }
     if (session.receivedChunks.contains(chunkIndex)) {
@@ -179,16 +182,21 @@ class ReceiveServer {
       await raf.close();
     }
     session.receivedChunks.add(chunkIndex);
+    debugPrint(
+        '[CenShare RX] chunk $chunkIndex ok (${session.receivedChunks.length}/${session.meta.chunkCount}) transfer=${session.meta.transferId}');
 
     // 校验本块 SHA-256（协议 §5.1：逐块校验；这里校验块字节本身）。
     final chunkHash = sha256.convert(bytes).toString();
     if (session.chunkHashes.containsKey(chunkIndex) &&
         session.chunkHashes[chunkIndex] != chunkHash) {
+      debugPrint('[CenShare RX] chunk $chunkIndex checksum mismatch');
       return 'checksum_mismatch';
     }
     session.chunkHashes[chunkIndex] = chunkHash;
 
     if (session.receivedChunks.length >= session.meta.chunkCount) {
+      debugPrint(
+          '[CenShare RX] all chunks received, finishing transfer=${session.meta.transferId}');
       await _finish(session, tempFile, fileSha256);
     }
     return null;
@@ -203,13 +211,20 @@ class ReceiveServer {
     required String relayUrl,
   }) async {
     final session = _sessions[transferId];
-    if (session == null || relayUrl.isEmpty) return;
+    if (session == null || relayUrl.isEmpty) {
+      debugPrint(
+          '[CenShare RX] startRelayStream skipped: session=${session == null ? 'null' : 'ok'} relayUrl empty=${relayUrl.isEmpty}');
+      return;
+    }
     session.tier = 'relay';
     final url = '$relayUrl/stream?token=${Uri.encodeComponent(token)}';
+    debugPrint('[CenShare RX] opening relay stream $url');
     final client = HttpClient();
     try {
       final request = await client.getUrl(Uri.parse(url));
       final response = await request.close();
+      debugPrint(
+          '[CenShare RX] relay stream HTTP ${response.statusCode} transfer=$transferId');
       if (response.statusCode != 200) return;
       var buf = <int>[];
       await for (final data in response) {
@@ -223,14 +238,23 @@ class ReceiveServer {
           if (buf.length < 8 + len) break;
           final payload = buf.sublist(8, 8 + len);
           buf = buf.sublist(8 + len);
-          if (index == 0xFFFFFFFF && len == 0) return; // EOF
+          if (index == 0xFFFFFFFF && len == 0) {
+            debugPrint('[CenShare RX] EOF received transfer=$transferId');
+            return; // EOF
+          }
           final error = await _ingestChunk(
               session, index, payload, session.meta.sha256);
-          if (error != null) return;
+          if (error != null) {
+            debugPrint(
+                '[CenShare RX] ingest error $error transfer=$transferId');
+            return;
+          }
           if (!_sessions.containsKey(transferId)) return;
         }
       }
-    } catch (_) {
+      debugPrint('[CenShare RX] relay stream closed transfer=$transferId');
+    } catch (e) {
+      debugPrint('[CenShare RX] relay stream error $e transfer=$transferId');
       // 流断开：块没收齐时会话保留，等发送方重试或超时清理。
     } finally {
       client.close(force: true);
@@ -255,7 +279,10 @@ class ReceiveServer {
     final expected =
         headerSha256.isNotEmpty ? headerSha256 : session.meta.sha256;
     final actual = await _hashFile(tempFile);
+    debugPrint(
+        '[CenShare RX] finish transfer=${session.meta.transferId} expected=$expected actual=$actual');
     if (actual != expected) {
+      debugPrint('[CenShare RX] file checksum mismatch, deleting temp file');
       await tempFile.delete().catchError((_) => tempFile);
       relay.transferDone(
           transferId: session.meta.transferId,
@@ -270,6 +297,7 @@ class ReceiveServer {
     final dest = await _uniqueFile(
         destDir, session.meta.fileName);
     await tempFile.rename(dest.path);
+    debugPrint('[CenShare RX] saved to ${dest.path}');
 
     final entry = HistoryEntry(
       transferId: session.meta.transferId,

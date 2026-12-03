@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 
 import '../models/device.dart';
 import '../relay_client.dart';
@@ -219,8 +220,10 @@ class TransferManager {
 
     // 第 3 层：Relay 中转（兜底）。
     if (relayUrl.isEmpty) {
+      debugPrint('[CenShare TX] relay skipped: relayUrl empty');
       throw const TransferException('直连失败，且未配置中转地址', 'timeout');
     }
+    debugPrint('[CenShare TX] trying relay $relayUrl');
     _emit(meta.transferId, 0, TransferTier.relay, 'sending', totalChunks: meta.chunkCount);
     final ok = await _tryRelay(
       file: file,
@@ -229,6 +232,7 @@ class TransferManager {
       relayUrl: relayUrl,
     );
     if (!ok) {
+      debugPrint('[CenShare TX] relay tier failed');
       _emit(meta.transferId, 0, TransferTier.relay, 'failed', totalChunks: meta.chunkCount);
       throw const TransferException('三层传输全部失败，目标可能离线', 'timeout');
     }
@@ -319,6 +323,8 @@ class TransferManager {
               .close()
               .timeout(relayChunkTimeout);
           final body = await response.transform(utf8.decoder).join();
+          debugPrint(
+              '[CenShare TX] relay chunk $i POST ${response.statusCode} $body');
           if (response.statusCode != 200) return false;
           final json = jsonDecode(body) as Map<String, dynamic>;
           if (json['ok'] != true) return false;
@@ -328,7 +334,8 @@ class TransferManager {
       } finally {
         await raf.close();
       }
-    } catch (_) {
+    } catch (e) {
+      debugPrint('[CenShare TX] relay chunk POST error $e');
       return false;
     } finally {
       client.close(force: true);
