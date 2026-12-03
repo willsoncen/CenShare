@@ -16,6 +16,7 @@ const KEY_DEVICE_NAME = 'deviceName';
 const KEY_RELAY_URL = 'relayUrl';
 const KEY_RELAY_TOKEN = 'relayToken';
 const KEY_TAILSCALE_IP = 'tailscaleIp';
+const KEY_TAILSCALE_CONTROL_URL = 'tailscaleControlUrl';
 const KEY_TRUSTED_AUTO_RECEIVE = 'trustedAutoReceive';
 const KEY_MANUAL_DEVICES = 'manualDevices';
 const KEY_PAIRED_DEVICES = 'pairedDevices';
@@ -105,6 +106,15 @@ export function getTailscaleIp(): string {
 
 export function setTailscaleIp(ip: string): void {
   store?.putSync(KEY_TAILSCALE_IP, ip);
+  store?.flush();
+}
+
+export function getTailscaleControlUrl(): string {
+  return (store?.getSync(KEY_TAILSCALE_CONTROL_URL, '') as string) || '';
+}
+
+export function setTailscaleControlUrl(url: string): void {
+  store?.putSync(KEY_TAILSCALE_CONTROL_URL, url.trim());
   store?.flush();
 }
 

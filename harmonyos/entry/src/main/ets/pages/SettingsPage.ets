@@ -10,7 +10,9 @@ import { AppState } from '../common/AppState';
 import {
   getDeviceName, setDeviceName, getRelayUrl, setRelayUrl,
   getRelayToken, setRelayToken,
-  getTailscaleIp, setTailscaleIp, getTrustedAutoReceive,
+  getTailscaleIp, setTailscaleIp,
+  getTailscaleControlUrl, setTailscaleControlUrl,
+  getTrustedAutoReceive,
   setTrustedAutoReceive, getManualDevices, saveManualDevices,
   getHistory, getDeviceId
 } from '../protocol/DeviceStore';
@@ -23,6 +25,7 @@ struct SettingsPage {
   @State relayUrl: string = '';
   @State relayToken: string = '';
   @State tailscaleIp: string = '';
+  @State tailscaleControlUrl: string = '';
   @State autoReceive: boolean = false;
   @State deviceId: string = '';
   @State manualDevices: DiscoveredDevice[] = [];
@@ -35,6 +38,7 @@ struct SettingsPage {
     this.relayUrl = getRelayUrl();
     this.relayToken = getRelayToken();
     this.tailscaleIp = getTailscaleIp();
+    this.tailscaleControlUrl = getTailscaleControlUrl();
     this.autoReceive = getTrustedAutoReceive();
     this.deviceId = getDeviceId();
     this.manualDevices = getManualDevices();
@@ -154,6 +158,12 @@ struct SettingsPage {
               .onChange((v: string) => {
                 this.tailscaleIp = v;
                 setTailscaleIp(v);
+              })
+            TextInput({ text: this.tailscaleControlUrl, placeholder: '控制服务器地址（留空走官方，填 Headscale 地址）' })
+              .width('100%')
+              .onChange((v: string) => {
+                this.tailscaleControlUrl = v;
+                setTailscaleControlUrl(v);
               })
           }
           .width('100%')

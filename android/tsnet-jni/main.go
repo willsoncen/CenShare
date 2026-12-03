@@ -167,6 +167,7 @@ func Java_cn_cen_censhare_net_TsnetBridge_nativeStart(
 	jStateDir C.jstring,
 	jHostname C.jstring,
 	jAuthKey C.jstring,
+	jControlURL C.jstring,
 	jForwardPort C.jint,
 ) {
 	_ = obj
@@ -191,6 +192,13 @@ func Java_cn_cen_censhare_net_TsnetBridge_nativeStart(
 		C.relJString(env, jAuthKey, cAuthKey)
 	}
 
+	cControlURL := C.getJString(env, jControlURL)
+	controlURL := ""
+	if cControlURL != nil {
+		controlURL = C.GoString(cControlURL)
+		C.relJString(env, jControlURL, cControlURL)
+	}
+
 	forwardPort := int(jForwardPort)
 
 	stopInternal()
@@ -201,7 +209,7 @@ func Java_cn_cen_censhare_net_TsnetBridge_nativeStart(
 	snap = statusSnapshot{State: "starting"}
 	mu.Unlock()
 
-	go runNode(ctx, stateDir, hostname, authKey, forwardPort)
+	go runNode(ctx, stateDir, hostname, authKey, controlURL, forwardPort)
 }
 
 //export Java_cn_cen_censhare_net_TsnetBridge_nativeStop
@@ -233,17 +241,18 @@ func stopInternal() {
 	mu.Unlock()
 }
 
-func runNode(ctx context.Context, stateDir, hostname, authKey string, forwardPort int) {
+func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string, forwardPort int) {
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		setSnap(statusSnapshot{State: "error", Error: err.Error()})
 		return
 	}
 
 	srv := &tsnet.Server{
-		Hostname: sanitizeHostname(hostname),
-		Dir:      stateDir,
-		AuthKey:  strings.TrimSpace(authKey),
-		Logf:     func(string, ...any) {},
+		Hostname:   sanitizeHostname(hostname),
+		Dir:        stateDir,
+		AuthKey:    strings.TrimSpace(authKey),
+		ControlURL: strings.TrimSpace(controlURL),
+		Logf:       func(string, ...any) {},
 	}
 	defer srv.Close()
 

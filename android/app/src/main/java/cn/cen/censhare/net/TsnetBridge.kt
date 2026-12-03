@@ -51,6 +51,7 @@ class TsnetBridge(
         stateDir: String,
         hostname: String,
         authKey: String,
+        controlUrl: String,
         forwardPort: Int,
     )
 
@@ -72,7 +73,13 @@ class TsnetBridge(
         latestStatus = Status("starting")
         try {
             runCatching { nativeSetInterfaces(collectInterfacesJson()) }
-            nativeStart(stateDir, registry.deviceName, registry.tailscaleAuthKey, Protocol.PORT)
+            nativeStart(
+                stateDir,
+                registry.deviceName,
+                registry.tailscaleAuthKey,
+                registry.tailscaleControlUrl,
+                Protocol.PORT,
+            )
         } catch (e: Throwable) {
             Log.w(TAG, "tsnet nativeStart failed: ${e.message}")
             latestStatus = Status("error", error = e.message)

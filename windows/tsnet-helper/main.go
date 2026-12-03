@@ -43,6 +43,7 @@ func main() {
 	stateDir := flag.String("state-dir", "", "tsnet state directory")
 	hostname := flag.String("hostname", "censhare-windows", "Tailscale hostname")
 	authKey := flag.String("auth-key", "", "optional Tailscale auth key")
+	controlURL := flag.String("control-url", "", "optional Headscale control server URL (empty = official)")
 	forwardPort := flag.Int("forward-port", 53317, "local CenShare port to forward incoming Tailscale traffic to")
 	flag.Parse()
 
@@ -72,10 +73,11 @@ func main() {
 	}()
 
 	srv := &tsnet.Server{
-		Hostname: sanitizeHostname(*hostname),
-		Dir:      *stateDir,
-		AuthKey:  strings.TrimSpace(*authKey),
-		Logf:     func(string, ...any) {},
+		Hostname:   sanitizeHostname(*hostname),
+		Dir:        *stateDir,
+		AuthKey:    strings.TrimSpace(*authKey),
+		ControlURL: strings.TrimSpace(*controlURL),
+		Logf:       func(string, ...any) {},
 	}
 	defer srv.Close()
 

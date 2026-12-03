@@ -22,6 +22,7 @@ class SettingsService {
   static const _kIslandEnabled = 'island_enabled';
   static const _kTailscaleEnabled = 'tailscale_enabled';
   static const _kTailscaleAuthKey = 'tailscale_auth_key';
+  static const _kTailscaleControlUrl = 'tailscale_control_url';
 
   /// 默认 Relay 地址：空串。服务器信息缺省就是空白，用户在设置里
   /// 自己填中转根地址（形如 https://host），存在本地设置里。
@@ -189,4 +190,11 @@ class SettingsService {
 
   Future<void> setTailscaleAuthKey(String key) =>
       _prefs.setString(_kTailscaleAuthKey, key.trim());
+
+  /// 可选：Tailscale 控制服务器地址（Headscale）。留空走官方。
+  String get tailscaleControlUrl =>
+      _prefs.getString(_kTailscaleControlUrl) ?? '';
+
+  Future<void> setTailscaleControlUrl(String url) =>
+      _prefs.setString(_kTailscaleControlUrl, url.trim());
 }

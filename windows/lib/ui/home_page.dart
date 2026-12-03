@@ -89,6 +89,8 @@ class _HomePageState extends State<HomePage> {
   late final TextEditingController _settingsNameController;
   late final TextEditingController _settingsRelayController;
   late final TextEditingController _settingsRelayTokenController;
+  late final TextEditingController _settingsTsControlUrlController;
+  late final TextEditingController _settingsTsAuthKeyController;
 
   @override
   void initState() {
@@ -99,6 +101,10 @@ class _HomePageState extends State<HomePage> {
         TextEditingController(text: widget.settings.relayUrl);
     _settingsRelayTokenController =
         TextEditingController(text: widget.settings.relayToken);
+    _settingsTsControlUrlController =
+        TextEditingController(text: widget.settings.tailscaleControlUrl);
+    _settingsTsAuthKeyController =
+        TextEditingController(text: widget.settings.tailscaleAuthKey);
     widget.discovery.devicesStream.listen((devices) {
       if (!mounted) return;
       setState(() => _devices = devices);
@@ -498,19 +504,38 @@ class _HomePageState extends State<HomePage> {
                     ),
                   ),
                 TextField(
-                  obscureText: true,
-                  decoration: InputDecoration(
-                    labelText: 'Tailscale Auth Key（可选）',
-                    hintText: widget.settings.tailscaleAuthKey.isEmpty
-                        ? '留空则走浏览器登录'
-                        : '已保存（输入新值按回车覆盖）',
-                    border: const OutlineInputBorder(),
+                  controller: _settingsTsControlUrlController,
+                  decoration: const InputDecoration(
+                    labelText: '控制服务器地址（Headscale，可选）',
+                    hintText: '留空走 Tailscale 官方；填如 https://headscale.example.com',
+                    border: OutlineInputBorder(),
                   ),
-                  onSubmitted: (v) async {
-                    await widget.settings.setTailscaleAuthKey(v);
+                ),
+                const SizedBox(height: 8),
+                TextField(
+                  controller: _settingsTsAuthKeyController,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Tailscale Auth Key（可选）',
+                    hintText: '留空则走浏览器登录；填 Headscale 或官方 key 均可',
+                    border: OutlineInputBorder(),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                FilledButton(
+                  onPressed: () async {
+                    await widget.settings.setTailscaleControlUrl(
+                        _settingsTsControlUrlController.text.trim());
+                    await widget.settings
+                        .setTailscaleAuthKey(_settingsTsAuthKeyController.text);
                     await widget.tailscale.start();
+                    if (!context.mounted) return;
                     setState(() {});
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      const SnackBar(content: Text('已保存 Tailscale 设置并正在重连')),
+                    );
                   },
+                  child: const Text('保存并重连 Tailscale'),
                 ),
               ],
             );
@@ -570,6 +595,8 @@ class _HomePageState extends State<HomePage> {
     _settingsNameController.dispose();
     _settingsRelayController.dispose();
     _settingsRelayTokenController.dispose();
+    _settingsTsControlUrlController.dispose();
+    _settingsTsAuthKeyController.dispose();
     super.dispose();
   }
 }

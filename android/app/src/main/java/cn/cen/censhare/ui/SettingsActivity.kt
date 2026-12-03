@@ -35,6 +35,7 @@ class SettingsActivity : AppCompatActivity() {
         val cbTsnetEnabled = findViewById<CheckBox>(R.id.cb_tsnet_enabled)
         val tvTsnetStatus = findViewById<TextView>(R.id.tv_tsnet_status)
         val btnTsnetAuth = findViewById<Button>(R.id.btn_tsnet_auth)
+        val etTsnetControlUrl = findViewById<EditText>(R.id.et_tsnet_control_url)
         val etTsnetAuthKey = findViewById<EditText>(R.id.et_tsnet_auth_key)
         val cbAutoAccept = findViewById<CheckBox>(R.id.cb_auto_accept)
 
@@ -44,6 +45,7 @@ class SettingsActivity : AppCompatActivity() {
         etRelayToken.setText(registry.relayToken)
         etTailscaleIp.setText(registry.tailscaleIp)
         cbTsnetEnabled.isChecked = registry.tailscaleEnabled
+        etTsnetControlUrl.setText(registry.tailscaleControlUrl)
         etTsnetAuthKey.setText(registry.tailscaleAuthKey)
         cbAutoAccept.isChecked = registry.autoAcceptTrusted
 
@@ -62,10 +64,14 @@ class SettingsActivity : AppCompatActivity() {
             registry.relayHttpUrl = etRelayHttp.text.toString().trim()
             registry.relayToken = etRelayToken.text.toString().trim()
             registry.tailscaleIp = etTailscaleIp.text.toString().trim()
+            val newControlUrl = etTsnetControlUrl.text.toString().trim()
+            val newAuthKey = etTsnetAuthKey.text.toString().trim()
             val tsChanged = registry.tailscaleEnabled != cbTsnetEnabled.isChecked ||
-                registry.tailscaleAuthKey != etTsnetAuthKey.text.toString().trim()
+                registry.tailscaleControlUrl != newControlUrl ||
+                registry.tailscaleAuthKey != newAuthKey
             registry.tailscaleEnabled = cbTsnetEnabled.isChecked
-            registry.tailscaleAuthKey = etTsnetAuthKey.text.toString().trim()
+            registry.tailscaleControlUrl = newControlUrl
+            registry.tailscaleAuthKey = newAuthKey
             registry.autoAcceptTrusted = cbAutoAccept.isChecked
             if (tsChanged) {
                 app.tsnetBridge.start()

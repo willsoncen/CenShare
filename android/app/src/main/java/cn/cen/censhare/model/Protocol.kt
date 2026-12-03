@@ -83,6 +83,11 @@ class DeviceRegistry(context: Context) {
         get() = prefs.getString("tailscale_auth_key", "") ?: ""
         set(value) { prefs.edit().putString("tailscale_auth_key", value).apply() }
 
+    /** 可选：Tailscale 控制服务器地址（Headscale）。留空走官方。 */
+    var tailscaleControlUrl: String
+        get() = prefs.getString("tailscale_control_url", "") ?: ""
+        set(value) { prefs.edit().putString("tailscale_control_url", value).apply() }
+
     /** 信任设备后自动接收（默认关：每次接收都要点“接收”） */
     var autoAcceptTrusted: Boolean
         get() = prefs.getBoolean("auto_accept_trusted", false)

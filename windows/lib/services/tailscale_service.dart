@@ -89,6 +89,10 @@ class TailscaleService {
     if (authKey.isNotEmpty) {
       args.addAll(['--auth-key', authKey]);
     }
+    final controlUrl = settings.tailscaleControlUrl.trim();
+    if (controlUrl.isNotEmpty) {
+      args.addAll(['--control-url', controlUrl]);
+    }
 
     _setStatus(const TailscaleStatus(state: TailscaleState.starting));
     try {
