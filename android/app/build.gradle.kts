@@ -22,6 +22,15 @@ android {
     }
 
     buildTypes {
+        debug {
+            // v1 + v2 都签：只签 v2 的 APK 在部分机型（Pixel）上
+            // 经 Package Installer 安装会直接报“应用未安装”，
+            // 连 Play Protect 提示都出不来。v1 是 JAR 签名，
+            // 有些安装路径仍依赖它做初步校验。
+            signingConfig = signingConfigs.getByName("debug")
+            isV1SigningEnabled = true
+            isV2SigningEnabled = true
+        }
         release {
             isMinifyEnabled = false
             proguardFiles(
