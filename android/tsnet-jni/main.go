@@ -59,12 +59,13 @@ func setSnap(next statusSnapshot) {
 //export Java_cn_cen_censhare_net_TsnetBridge_nativeStart
 func Java_cn_cen_censhare_net_TsnetBridge_nativeStart(
 	env *C.JNIEnv,
-	_ C.jobject,
+	obj C.jobject,
 	jStateDir C.jstring,
 	jHostname C.jstring,
 	jAuthKey C.jstring,
 	jForwardPort C.jint,
 ) {
+	_ = obj
 	cStateDir := C.getJString(env, jStateDir)
 	stateDir := ""
 	if cStateDir != nil {
@@ -100,12 +101,15 @@ func Java_cn_cen_censhare_net_TsnetBridge_nativeStart(
 }
 
 //export Java_cn_cen_censhare_net_TsnetBridge_nativeStop
-func Java_cn_cen_censhare_net_TsnetBridge_nativeStop(_ *C.JNIEnv, _ C.jobject) {
+func Java_cn_cen_censhare_net_TsnetBridge_nativeStop(env *C.JNIEnv, obj C.jobject) {
+	_ = env
+	_ = obj
 	stopInternal()
 }
 
 //export Java_cn_cen_censhare_net_TsnetBridge_nativeStatusJson
-func Java_cn_cen_censhare_net_TsnetBridge_nativeStatusJson(env *C.JNIEnv, _ C.jobject) C.jstring {
+func Java_cn_cen_censhare_net_TsnetBridge_nativeStatusJson(env *C.JNIEnv, obj C.jobject) C.jstring {
+	_ = obj
 	mu.Lock()
 	s := snap
 	mu.Unlock()
