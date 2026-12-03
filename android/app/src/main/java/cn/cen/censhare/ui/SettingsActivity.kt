@@ -78,5 +78,56 @@ class SettingsActivity : AppCompatActivity() {
             app.history.clear()
             Toast.makeText(this, "历史已清空", Toast.LENGTH_SHORT).show()
         }
+
+        val btnCheckUpdate = findViewById<Button>(R.id.btn_check_update)
+        val tvUpdateStatus = findViewById<TextView>(R.id.tv_update_status)
+        val btnDoUpdate = findViewById<Button>(R.id.btn_do_update)
+        var latestUrl: String? = null
+
+        btnCheckUpdate.setOnClickListener {
+            btnCheckUpdate.isEnabled = false
+            tvUpdateStatus.text = "正在检查更新…"
+            Thread {
+                val info = cn.cen.censhare.net.UpdateManager.checkForUpdate()
+                runOnUiThread {
+                    btnCheckUpdate.isEnabled = true
+                    if (info == null) {
+                        tvUpdateStatus.text = "检查失败，请确认可访问 GitHub"
+                    } else if (info.hasUpdate) {
+                        latestUrl = info.downloadUrl
+                        tvUpdateStatus.text = "发现新版本 ${info.tagName}（可在线更新）"
+                        btnDoUpdate.visibility = View.VISIBLE
+                    } else {
+                        tvUpdateStatus.text = "当前已是最新版本（${info.tagName}）"
+                        btnDoUpdate.visibility = View.GONE
+                    }
+                }
+            }.start()
+        }
+
+        btnDoUpdate.setOnClickListener {
+            val url = latestUrl ?: return@setOnClickListener
+            btnDoUpdate.isEnabled = false
+            btnCheckUpdate.isEnabled = false
+            tvUpdateStatus.text = "正在下载安装包…"
+            Thread {
+                try {
+                    cn.cen.censhare.net.UpdateManager.downloadAndInstall(this, url) { pct ->
+                        runOnUiThread { tvUpdateStatus.text = "正在下载：$pct%" }
+                    }
+                    runOnUiThread {
+                        tvUpdateStatus.text = "下载完成，已调起系统安装器"
+                        btnDoUpdate.isEnabled = true
+                        btnCheckUpdate.isEnabled = true
+                    }
+                } catch (e: Exception) {
+                    runOnUiThread {
+                        tvUpdateStatus.text = "下载失败：${e.message}"
+                        btnDoUpdate.isEnabled = true
+                        btnCheckUpdate.isEnabled = true
+                    }
+                }
+            }.start()
+        }
     }
 }

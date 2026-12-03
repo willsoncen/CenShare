@@ -199,6 +199,8 @@ class _ShellState extends State<_Shell> {
   IslandStatus _islandStatus = IslandStatus.idle;
   String _islandMessage = '';
   List<File> _stagedFiles = [];
+  Offset? _dragPosition;
+  Device? _dragTargetDevice;
 
   /// 配对流程（原来在 HomePage）。
   String? _pairingTargetName;
@@ -356,15 +358,24 @@ class _ShellState extends State<_Shell> {
     if (!mounted) return;
     switch (event.kind) {
       case DropEventKind.enter:
-        // 文件拖到浮岛上：展开，等松开。已暂存文件时保持暂存态。
+        // 文件拖到浮岛附近或浮岛上：展开，等松开。已暂存文件时保持暂存态。
         _dragLeaveTimer?.cancel();
         if (_islandStatus == IslandStatus.idle) {
           setState(() => _islandStatus = IslandStatus.dragOver);
         }
         break;
+      case DropEventKind.over:
+        if (event.x != null && event.y != null) {
+          setState(() => _dragPosition = Offset(event.x!, event.y!));
+        }
+        break;
       case DropEventKind.leave:
         // 拖走时留 300ms 再收起，避免指针在边缘抖动造成闪烁。
         _dragLeaveTimer?.cancel();
+        setState(() {
+          _dragPosition = null;
+          _dragTargetDevice = null;
+        });
         _dragLeaveTimer = Timer(const Duration(milliseconds: 300), () {
           if (!mounted) return;
           if (_islandStatus == IslandStatus.dragOver) {
@@ -374,11 +385,14 @@ class _ShellState extends State<_Shell> {
         break;
       case DropEventKind.drop:
         _dragLeaveTimer?.cancel();
+        final target = _dragTargetDevice;
         final files = event.paths
             .map((p) => File(p))
             .where((f) => f.existsSync())
             .toList();
         setState(() {
+          _dragPosition = null;
+          _dragTargetDevice = null;
           if (files.isNotEmpty) {
             _stagedFiles = files;
             _islandStatus = IslandStatus.staged;
@@ -389,6 +403,9 @@ class _ShellState extends State<_Shell> {
             _islandStatus = IslandStatus.idle;
           }
         });
+        if (files.isNotEmpty && target != null) {
+          unawaited(_sendStagedTo(target));
+        }
         break;
     }
   }
@@ -771,6 +788,8 @@ class _ShellState extends State<_Shell> {
         stagedFiles: _stagedFiles,
         status: _islandStatus,
         message: _islandMessage,
+        dragPosition: _dragPosition,
+        onDragTargetChanged: (d) => _dragTargetDevice = d,
         onOpenFullWindow: _switchToFull,
         onHoverSend: _sendStagedTo,
         onClearStaged: _clearStaged,

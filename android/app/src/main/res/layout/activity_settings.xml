@@ -135,5 +135,28 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:text="@string/settings_clear_history" />
+
+        <Button
+            android:id="@+id/btn_check_update"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="检查在线更新" />
+
+        <TextView
+            android:id="@+id/tv_update_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="点击检查 GitHub Releases 最新版本"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btn_do_update"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="立即下载并安装更新"
+            android:visibility="gone" />
     </LinearLayout>
 </ScrollView>

@@ -40,7 +40,8 @@ jobs:
       # 任何中转地址或口令，不读任何 Secrets。
       - name: Build Windows (release)
         working-directory: windows
-        run: flutter build windows --release
+        shell: bash
+        run: flutter build windows --release --dart-define=CENSHARE_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 
       - name: Build embedded Tailscale helper (tsnet)
         working-directory: windows/tsnet-helper

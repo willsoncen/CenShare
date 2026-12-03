@@ -46,6 +46,8 @@ class IslandView extends StatefulWidget {
   final List<File> stagedFiles;
   final IslandStatus status;
   final String message;
+  final Offset? dragPosition;
+  final ValueChanged<Device?>? onDragTargetChanged;
   final VoidCallback onOpenFullWindow;
   final Future<void> Function(Device device) onHoverSend;
   final VoidCallback onClearStaged;
@@ -59,6 +61,8 @@ class IslandView extends StatefulWidget {
     required this.stagedFiles,
     required this.status,
     required this.message,
+    this.dragPosition,
+    this.onDragTargetChanged,
     required this.onOpenFullWindow,
     required this.onHoverSend,
     required this.onClearStaged,
@@ -72,7 +76,9 @@ class IslandView extends StatefulWidget {
 class _IslandViewState extends State<IslandView> {
   bool _pillHovered = false;
   String? _hoveredDeviceId;
+  String? _dragHoveredDeviceId;
   Timer? _hoverTimer;
+  final Map<String, GlobalKey> _deviceKeys = {};
 
   bool get _expanded =>
       widget.status == IslandStatus.dragOver ||
@@ -82,6 +88,39 @@ class _IslandViewState extends State<IslandView> {
       widget.status == IslandStatus.failure ||
       widget.status == IslandStatus.received ||
       widget.status == IslandStatus.info;
+
+  @override
+  void didUpdateWidget(covariant IslandView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.dragPosition != oldWidget.dragPosition) {
+      _updateDragTarget(widget.dragPosition);
+    }
+  }
+
+  void _updateDragTarget(Offset? pos) {
+    String? hitId;
+    Device? hitDevice;
+    if (pos != null && _expanded) {
+      for (final d in widget.sendableDevices) {
+        final key = _deviceKeys[d.deviceId];
+        final ctx = key?.currentContext;
+        if (ctx == null) continue;
+        final box = ctx.findRenderObject() as RenderBox?;
+        if (box == null || !box.hasSize) continue;
+        final topLeft = box.localToGlobal(Offset.zero);
+        final rect = topLeft & box.size;
+        if (rect.contains(pos)) {
+          hitId = d.deviceId;
+          hitDevice = d;
+          break;
+        }
+      }
+    }
+    if (hitId != _dragHoveredDeviceId) {
+      setState(() => _dragHoveredDeviceId = hitId);
+      widget.onDragTargetChanged?.call(hitDevice);
+    }
+  }
 
   @override
   void dispose() {
@@ -334,16 +373,23 @@ class _IslandViewState extends State<IslandView> {
   }
 
   Widget _deviceRow(Device device) {
+    final key = _deviceKeys.putIfAbsent(device.deviceId, () => GlobalKey());
     final hovered = _hoveredDeviceId == device.deviceId;
+    final dragHovered = _dragHoveredDeviceId == device.deviceId;
+    final active = hovered || dragHovered;
     final canSend = widget.stagedFiles.isNotEmpty &&
         widget.status != IslandStatus.sending;
     return MouseRegion(
+      key: key,
       onEnter: canSend ? (_) => _onDeviceEnter(device) : null,
       onExit: canSend ? (_) => _onDeviceExit(device) : null,
       child: Container(
         decoration: BoxDecoration(
-          color: hovered ? const Color(0xFF24344A) : Colors.transparent,
+          color: active ? const Color(0xFF24344A) : Colors.transparent,
           borderRadius: BorderRadius.circular(8),
+          border: dragHovered
+              ? Border.all(color: Colors.blueAccent, width: 1.5)
+              : null,
         ),
         child: Stack(
           children: [
@@ -359,7 +405,7 @@ class _IslandViewState extends State<IslandView> {
                         widthFactor: value,
                         child: Container(
                           decoration: BoxDecoration(
-                            color: Colors.blue.withOpacity(0.35),
+                            color: Colors.blue.withValues(alpha: 0.35),
                             borderRadius: BorderRadius.circular(8),
                           ),
                         ),
@@ -370,6 +416,7 @@ class _IslandViewState extends State<IslandView> {
               ),
             ListTile(
               dense: true,
+              onTap: canSend ? () => unawaited(widget.onHoverSend(device)) : null,
               contentPadding:
                   const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
               leading: Icon(
@@ -389,11 +436,15 @@ class _IslandViewState extends State<IslandView> {
                 '${device.model} · ${device.bestTier.label}',
                 style: const TextStyle(color: Colors.white54, fontSize: 12),
               ),
-              trailing: hovered
-                  ? const Text('即将发送',
-                      style: TextStyle(color: Colors.white, fontSize: 12))
-                  : const Icon(Icons.chevron_right,
-                      color: Colors.white38, size: 18),
+              trailing: dragHovered
+                  ? const Text('松手即发',
+                      style: TextStyle(
+                          color: Colors.lightBlueAccent, fontSize: 12))
+                  : hovered
+                      ? const Text('即将发送',
+                          style: TextStyle(color: Colors.white, fontSize: 12))
+                      : const Icon(Icons.chevron_right,
+                          color: Colors.white38, size: 18),
             ),
           ],
         ),

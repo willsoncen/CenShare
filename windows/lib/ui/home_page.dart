@@ -11,6 +11,7 @@ import '../relay_client.dart';
 import '../services/history_service.dart';
 import '../services/settings_service.dart';
 import '../services/tailscale_service.dart';
+import '../services/update_service.dart';
 
 /// 完整窗口：设备列表 / 发送 / 接收 / 设置（中文 UI）。
 ///
@@ -542,6 +543,8 @@ class _HomePageState extends State<HomePage> {
               ),
             )),
         const Divider(),
+        const _UpdateSection(),
+        const Divider(),
         Text('本机 ID：${widget.settings.deviceId}',
             style: Theme.of(context).textTheme.bodySmall),
         Text('版本：1.0.0（CenShare Protocol v1）',
@@ -657,6 +660,99 @@ class _ManualDeviceFormState extends State<_ManualDeviceForm> {
             _ipController.clear();
           },
           child: const Text('添加'),
+        ),
+      ],
+    );
+  }
+}
+
+class _UpdateSection extends StatefulWidget {
+  const _UpdateSection();
+
+  @override
+  State<_UpdateSection> createState() => _UpdateSectionState();
+}
+
+class _UpdateSectionState extends State<_UpdateSection> {
+  bool _checking = false;
+  bool _downloading = false;
+  double _progress = 0;
+  String _status = '点击检查 GitHub Releases 最新版本';
+  UpdateInfo? _latest;
+
+  Future<void> _check() async {
+    setState(() {
+      _checking = true;
+      _status = '正在检查更新…';
+    });
+    final info = await UpdateService.checkForUpdate();
+    if (!mounted) return;
+    setState(() {
+      _checking = false;
+      _latest = info;
+      if (info == null) {
+        _status = '检查失败，请稍后重试（需能访问 GitHub）';
+      } else if (info.hasUpdate) {
+        _status = '发现新版本 ${info.tagName}（可在线更新）';
+      } else {
+        _status = '当前已是最新版本（${info.tagName}）';
+      }
+    });
+  }
+
+  Future<void> _install() async {
+    final info = _latest;
+    if (info == null) return;
+    setState(() {
+      _downloading = true;
+      _progress = 0;
+      _status = '正在下载更新包…';
+    });
+    try {
+      await UpdateService.downloadAndInstall(
+        info.downloadUrl,
+        onProgress: (p) {
+          if (mounted) setState(() => _progress = p);
+        },
+      );
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _downloading = false;
+        _status = '更新失败：$e';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('在线更新', style: TextStyle(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 6),
+        Text(_status, style: Theme.of(context).textTheme.bodySmall),
+        if (_downloading) ...[
+          const SizedBox(height: 8),
+          LinearProgressIndicator(value: _progress > 0 ? _progress : null),
+        ],
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            OutlinedButton.icon(
+              onPressed: (_checking || _downloading) ? null : _check,
+              icon: const Icon(Icons.refresh),
+              label: const Text('检查更新'),
+            ),
+            if (_latest != null && _latest!.hasUpdate && !_downloading) ...[
+              const SizedBox(width: 8),
+              FilledButton.icon(
+                onPressed: _install,
+                icon: const Icon(Icons.system_update_alt),
+                label: const Text('立即下载并更新'),
+              ),
+            ],
+          ],
         ),
       ],
     );

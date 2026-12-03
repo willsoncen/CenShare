@@ -45,6 +45,8 @@ class TsnetBridge(
     private var pollThread: Thread? = null
     private var lastReportedIp: String? = null
 
+    private external fun nativeSetInterfaces(interfacesJson: String)
+
     private external fun nativeStart(
         stateDir: String,
         hostname: String,
@@ -69,6 +71,7 @@ class TsnetBridge(
         val stateDir = File(context.filesDir, "tsnet").apply { mkdirs() }.absolutePath
         latestStatus = Status("starting")
         try {
+            runCatching { nativeSetInterfaces(collectInterfacesJson()) }
             nativeStart(stateDir, registry.deviceName, registry.tailscaleAuthKey, Protocol.PORT)
         } catch (e: Throwable) {
             Log.w(TAG, "tsnet nativeStart failed: ${e.message}")
@@ -76,6 +79,29 @@ class TsnetBridge(
             return
         }
         startPolling()
+    }
+
+    private fun collectInterfacesJson(): String {
+        val arr = org.json.JSONArray()
+        val ifaces = java.net.NetworkInterface.getNetworkInterfaces() ?: return "[]"
+        while (ifaces.hasMoreElements()) {
+            val iface = ifaces.nextElement()
+            val addrs = org.json.JSONArray()
+            for (ia in iface.interfaceAddresses) {
+                val host = ia.address?.hostAddress?.substringBefore('%') ?: continue
+                addrs.put("$host/${ia.networkPrefixLength}")
+            }
+            arr.put(JSONObject().apply {
+                put("name", iface.name)
+                put("index", iface.index)
+                put("mtu", runCatching { iface.mtu }.getOrDefault(1500))
+                put("up", runCatching { iface.isUp }.getOrDefault(true))
+                put("loopback", runCatching { iface.isLoopback }.getOrDefault(false))
+                put("multicast", runCatching { iface.supportsMulticast() }.getOrDefault(false))
+                put("addrs", addrs)
+            })
+        }
+        return arr.toString()
     }
 
     fun stop() {

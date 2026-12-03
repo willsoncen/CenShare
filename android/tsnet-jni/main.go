@@ -26,6 +26,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ import (
 	"unsafe"
 
 	"tailscale.com/ipn"
+	"tailscale.com/net/netmon"
 	"tailscale.com/tsnet"
 )
 
@@ -44,11 +46,113 @@ type statusSnapshot struct {
 	Error     string `json:"error,omitempty"`
 }
 
+type androidIfaceDTO struct {
+	Name    string   `json:"name"`
+	Index   int      `json:"index"`
+	MTU     int      `json:"mtu"`
+	Up      bool     `json:"up"`
+	Loopback bool    `json:"loopback"`
+	Multicast bool   `json:"multicast"`
+	Addrs   []string `json:"addrs"`
+}
+
 var (
-	mu     sync.Mutex
-	cancel context.CancelFunc
-	snap   = statusSnapshot{State: "stopped"}
+	mu           sync.Mutex
+	cancel       context.CancelFunc
+	snap         = statusSnapshot{State: "stopped"}
+	cachedIfaces []netmon.Interface
 )
+
+func init() {
+	netmon.RegisterInterfaceGetter(getAndroidInterfaces)
+}
+
+func getAndroidInterfaces() ([]netmon.Interface, error) {
+	mu.Lock()
+	list := make([]netmon.Interface, len(cachedIfaces))
+	copy(list, cachedIfaces)
+	mu.Unlock()
+	if len(list) > 0 {
+		return list, nil
+	}
+	// Minimal loopback fallback so netmon never falls back to net.Interfaces() (netlinkrib).
+	return []netmon.Interface{
+		{
+			Interface: &net.Interface{
+				Index: 1,
+				MTU:   65536,
+				Name:  "lo",
+				Flags: net.FlagUp | net.FlagLoopback | net.FlagRunning,
+			},
+			AltAddrs: []net.Addr{
+				&net.IPNet{IP: net.IPv4(127, 0, 0, 1), Mask: net.CIDRMask(8, 32)},
+			},
+		},
+	}, nil
+}
+
+//export Java_cn_cen_censhare_net_TsnetBridge_nativeSetInterfaces
+func Java_cn_cen_censhare_net_TsnetBridge_nativeSetInterfaces(
+	env *C.JNIEnv,
+	obj C.jobject,
+	jJson C.jstring,
+) {
+	_ = obj
+	cJson := C.getJString(env, jJson)
+	if cJson == nil {
+		return
+	}
+	raw := C.GoString(cJson)
+	C.relJString(env, jJson, cJson)
+
+	var dtos []androidIfaceDTO
+	if err := json.Unmarshal([]byte(raw), &dtos); err != nil {
+		return
+	}
+	out := make([]netmon.Interface, 0, len(dtos))
+	for _, d := range dtos {
+		var flags net.Flags
+		if d.Up {
+			flags |= net.FlagUp | net.FlagRunning
+		}
+		if d.Loopback {
+			flags |= net.FlagLoopback
+		}
+		if d.Multicast {
+			flags |= net.FlagMulticast
+		}
+		var altAddrs []net.Addr
+		for _, a := range d.Addrs {
+			if p, err := netip.ParsePrefix(a); err == nil {
+				ip := net.IP(p.Addr().AsSlice())
+				bits := 32
+				if p.Addr().Is6() {
+					bits = 128
+				}
+				altAddrs = append(altAddrs, &net.IPNet{
+					IP:   ip,
+					Mask: net.CIDRMask(p.Bits(), bits),
+				})
+			}
+		}
+		mtu := d.MTU
+		if mtu <= 0 {
+			mtu = 1500
+		}
+		out = append(out, netmon.Interface{
+			Interface: &net.Interface{
+				Index: d.Index,
+				MTU:   mtu,
+				Name:  d.Name,
+				Flags: flags,
+			},
+			AltAddrs: altAddrs,
+		})
+	}
+	mu.Lock()
+	cachedIfaces = out
+	mu.Unlock()
+}
 
 func setSnap(next statusSnapshot) {
 	mu.Lock()

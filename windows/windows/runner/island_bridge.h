@@ -65,17 +65,22 @@ class IslandBridge {
 
   // Re-apply the current mode (used after a DPI change).
   void ReapplyMode();
+  void OnTimer(UINT_PTR timer_id);
 
   // Called by IslandDropTarget.
   void OnDragEnter();
+  void OnDragOver(double x, double y);
   void OnDragLeave();
-  void OnDrop(const std::vector<std::string>& paths);
+  void OnDrop(const std::vector<std::string>& paths, double x, double y);
 
  private:
+  static constexpr UINT_PTR kProximityTimerId = 1001;
   HWND window_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> channel_;
   IslandDropTarget* drop_target_ = nullptr;  // Owned by the OLE refcount.
   bool island_mode_ = false;
+  bool ole_drag_active_ = false;
+  bool proximity_expanded_ = false;
   std::string position_ = "top";
   // Logical (Flutter) pixels; converted with the window DPI scale.
   int island_width_ = 240;
@@ -95,6 +100,7 @@ class IslandBridge {
   void ApplyIslandGeometry();
   void ApplyWindowStyles(bool island);
   void Invoke(const std::string& method, flutter::EncodableValue args);
+  void ScreenPointToLogical(POINTL pt, double* out_x, double* out_y) const;
 
   static double DpiScale(HWND window);
   static bool GetStringArg(const flutter::EncodableMap& args,

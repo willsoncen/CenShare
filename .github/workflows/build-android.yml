@@ -70,6 +70,9 @@ jobs:
           fi
           ls -la ~/.android/debug.keystore
 
+      - name: Set build timestamp
+        run: echo "CENSHARE_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
       - name: Build debug APK
         uses: gradle/gradle-build-action@v3
         with:

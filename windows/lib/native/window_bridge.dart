@@ -27,15 +27,19 @@ extension IslandPositionLabel on IslandPosition {
 
 /// 原生拖拽事件（runner 里 island_bridge.cpp 的 IDropTarget 经
 /// MethodChannel 发过来）。
-enum DropEventKind { enter, leave, drop }
+enum DropEventKind { enter, over, leave, drop }
 
 class DropEvent {
   final DropEventKind kind;
 
-  /// drop 时的文件绝对路径（enter/leave 时为空）。
+  /// drop 时的文件绝对路径（enter/over/leave 时为空）。
   final List<String> paths;
 
-  const DropEvent(this.kind, [this.paths = const []]);
+  /// 拖拽或松手时的窗口逻辑坐标（over/drop 时有效）。
+  final double? x;
+  final double? y;
+
+  const DropEvent(this.kind, [this.paths = const [], this.x, this.y]);
 }
 
 /// 与 runner 原生岛桥（windows/runner/island_bridge.cpp）的通信：
@@ -48,8 +52,7 @@ class WindowBridge {
 
   final _dropController = StreamController<DropEvent>.broadcast();
 
-  /// 文件拖拽事件流：enter（文件拖到浮岛上）/ leave（拖走）/
-  /// drop（松开，paths 是文件路径）。
+  /// 文件拖拽事件流：enter / over / leave / drop。
   Stream<DropEvent> get dropEvents => _dropController.stream;
 
   WindowBridge() {
@@ -61,14 +64,27 @@ class WindowBridge {
       case 'onDragEnter':
         _dropController.add(const DropEvent(DropEventKind.enter));
         break;
+      case 'onDragOver':
+        final args = call.arguments as Map? ?? {};
+        _dropController.add(DropEvent(
+          DropEventKind.over,
+          const [],
+          (args['x'] as num?)?.toDouble(),
+          (args['y'] as num?)?.toDouble(),
+        ));
+        break;
       case 'onDragLeave':
         _dropController.add(const DropEvent(DropEventKind.leave));
         break;
       case 'onDrop':
         final args = call.arguments as Map? ?? {};
         final raw = args['paths'] as List? ?? const [];
-        _dropController.add(
-            DropEvent(DropEventKind.drop, raw.map((e) => e.toString()).toList()));
+        _dropController.add(DropEvent(
+          DropEventKind.drop,
+          raw.map((e) => e.toString()).toList(),
+          (args['x'] as num?)?.toDouble(),
+          (args['y'] as num?)?.toDouble(),
+        ));
         break;
     }
     return null;

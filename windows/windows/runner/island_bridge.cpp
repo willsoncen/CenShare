@@ -96,14 +96,18 @@ HRESULT STDMETHODCALLTYPE IslandDropTarget::DragEnter(IDataObject* data_object,
   return S_OK;
 }
 
-HRESULT STDMETHODCALLTYPE IslandDropTarget::DragOver(DWORD, POINTL,
+HRESULT STDMETHODCALLTYPE IslandDropTarget::DragOver(DWORD, POINTL pt,
                                                      DWORD* effect) {
   if (effect == nullptr) {
     return E_INVALIDARG;
   }
-  // The island is already expanded from DragEnter; no need to spam Dart
-  // with an event on every mouse move.
   *effect = can_drop_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+  if (can_drop_) {
+    double x = 0;
+    double y = 0;
+    bridge_->ScreenPointToLogical(pt, &x, &y);
+    bridge_->OnDragOver(x, y);
+  }
   return S_OK;
 }
 
@@ -114,7 +118,7 @@ HRESULT STDMETHODCALLTYPE IslandDropTarget::DragLeave() {
 }
 
 HRESULT STDMETHODCALLTYPE IslandDropTarget::Drop(IDataObject* data_object,
-                                                 DWORD, POINTL,
+                                                 DWORD, POINTL pt,
                                                  DWORD* effect) {
   if (effect == nullptr) {
     return E_INVALIDARG;
@@ -123,10 +127,14 @@ HRESULT STDMETHODCALLTYPE IslandDropTarget::Drop(IDataObject* data_object,
   std::vector<std::string> paths = ExtractPaths(data_object);
   if (paths.empty()) {
     *effect = DROPEFFECT_NONE;
+    bridge_->OnDragLeave();
     return S_OK;
   }
   *effect = DROPEFFECT_COPY;
-  bridge_->OnDrop(paths);
+  double x = 0;
+  double y = 0;
+  bridge_->ScreenPointToLogical(pt, &x, &y);
+  bridge_->OnDrop(paths, x, y);
   return S_OK;
 }
 
@@ -149,9 +157,11 @@ IslandBridge::IslandBridge(HWND window, flutter::BinaryMessenger* messenger)
     drop_target_->Release();
     drop_target_ = nullptr;
   }
+  SetTimer(window_, kProximityTimerId, 100, nullptr);
 }
 
 IslandBridge::~IslandBridge() {
+  KillTimer(window_, kProximityTimerId);
   if (drop_target_ != nullptr) {
     RevokeDragDrop(window_);
     drop_target_->Release();
@@ -167,15 +177,79 @@ void IslandBridge::ReapplyMode() {
   ApplyIslandGeometry();
 }
 
+void IslandBridge::OnTimer(UINT_PTR timer_id) {
+  if (timer_id != kProximityTimerId || !island_mode_ || ole_drag_active_) {
+    return;
+  }
+  const bool left_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+  if (!left_down) {
+    if (proximity_expanded_) {
+      proximity_expanded_ = false;
+      Invoke("onDragLeave", flutter::EncodableValue());
+    }
+    return;
+  }
+  // Only expand when user is dragging from another window (e.g. Explorer).
+  if (GetForegroundWindow() == window_) {
+    return;
+  }
+  POINT pt{};
+  if (!GetCursorPos(&pt)) {
+    return;
+  }
+  RECT win_rect{};
+  if (!GetWindowRect(window_, &win_rect)) {
+    return;
+  }
+  const int margin = static_cast<int>(100.0 * DpiScale(window_));
+  RECT zone = {
+      win_rect.left - margin,
+      win_rect.top - margin,
+      win_rect.right + margin,
+      win_rect.bottom + margin,
+  };
+  const bool near_island = PtInRect(&zone, pt) != FALSE;
+  if (near_island && !proximity_expanded_) {
+    proximity_expanded_ = true;
+    Invoke("onDragEnter", flutter::EncodableValue());
+  } else if (!near_island && proximity_expanded_) {
+    proximity_expanded_ = false;
+    Invoke("onDragLeave", flutter::EncodableValue());
+  }
+}
+
+void IslandBridge::ScreenPointToLogical(POINTL pt, double* out_x,
+                                        double* out_y) const {
+  POINT client_pt{pt.x, pt.y};
+  ScreenToClient(window_, &client_pt);
+  const double scale = DpiScale(window_);
+  *out_x = static_cast<double>(client_pt.x) / scale;
+  *out_y = static_cast<double>(client_pt.y) / scale;
+}
+
 void IslandBridge::OnDragEnter() {
+  ole_drag_active_ = true;
+  proximity_expanded_ = false;
   Invoke("onDragEnter", flutter::EncodableValue());
 }
 
+void IslandBridge::OnDragOver(double x, double y) {
+  flutter::EncodableMap args;
+  args.emplace(flutter::EncodableValue("x"), flutter::EncodableValue(x));
+  args.emplace(flutter::EncodableValue("y"), flutter::EncodableValue(y));
+  Invoke("onDragOver", flutter::EncodableValue(std::move(args)));
+}
+
 void IslandBridge::OnDragLeave() {
+  ole_drag_active_ = false;
+  proximity_expanded_ = false;
   Invoke("onDragLeave", flutter::EncodableValue());
 }
 
-void IslandBridge::OnDrop(const std::vector<std::string>& paths) {
+void IslandBridge::OnDrop(const std::vector<std::string>& paths, double x,
+                          double y) {
+  ole_drag_active_ = false;
+  proximity_expanded_ = false;
   flutter::EncodableList list;
   list.reserve(paths.size());
   for (const std::string& path : paths) {
@@ -184,6 +258,8 @@ void IslandBridge::OnDrop(const std::vector<std::string>& paths) {
   flutter::EncodableMap args;
   args.emplace(flutter::EncodableValue("paths"),
                flutter::EncodableValue(std::move(list)));
+  args.emplace(flutter::EncodableValue("x"), flutter::EncodableValue(x));
+  args.emplace(flutter::EncodableValue("y"), flutter::EncodableValue(y));
   Invoke("onDrop", flutter::EncodableValue(std::move(args)));
 }
 
