@@ -53,14 +53,19 @@ jobs:
 
           tls_s = goroot / "src/runtime/tls_arm64.s"
           s = tls_s.read_text()
-          assert "DATA\truntime·tls_g+0(SB)/8, $16" in s, "tls_arm64.s pattern not found"
-          tls_s.write_text(s.replace("DATA\truntime·tls_g+0(SB)/8, $16", "DATA\truntime·tls_g+0(SB)/8, $-144", 1))
+          target = "DATA runtime·tls_g+0(SB)/8, $16"
+          assert target in s, "tls_arm64.s pattern not found"
+          tls_s.write_text(s.replace(target, "DATA runtime·tls_g+0(SB)/8, $-144", 1))
 
           cgo_go = goroot / "src/runtime/cgo/cgo.go"
-          cgo_go.write_text(cgo_go.read_text().replace("#cgo android LDFLAGS: -llog", "#cgo android LDFLAGS: -lpthread", 1))
+          c = cgo_go.read_text()
+          assert "#cgo android LDFLAGS: -llog" in c, "cgo.go pattern not found"
+          cgo_go.write_text(c.replace("#cgo android LDFLAGS: -llog", "#cgo android LDFLAGS: -lpthread", 1))
 
           resold = goroot / "src/net/cgo_resold.go"
-          resold.write_text(resold.read_text().replace("C.size_t(len(b))", "C.socklen_t(len(b))", 1))
+          r = resold.read_text()
+          if "C.size_t(len(b))" in r:
+              resold.write_text(r.replace("C.size_t(len(b))", "C.socklen_t(len(b))", 1))
 
           gcc_android = goroot / "src/runtime/cgo/gcc_android.c"
           gcc_android.write_text("""// Patched for HarmonyOS musl
