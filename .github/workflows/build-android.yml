@@ -60,31 +60,12 @@ jobs:
           build-root-directory: android
           arguments: assembleDebug
 
-      # AGP 8.x 的 debug 签名默认只签 v2，Pixel 的 Package Installer
-      # 对只签 v2 的 APK 会直接报“应用未安装”（连 Play Protect 提示
-      # 都出不来）。build.gradle.kts 里的 signingConfigs 改了也没生效，
-      # 这里直接用 apksigner 重签一次，强制 v1 + v2 都签。
-      - name: Re-sign APK with v1 + v2
+      - name: Verify APK signatures
         run: |
           APK=android/app/build/outputs/apk/debug/app-debug.apk
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
           if [ -z "$SDK" ]; then SDK="$HOME/Android/sdk"; fi
-          # 用 34.0.0 的 apksigner（与 targetSdk 34 配套）；
-          # find 会捡到最新的 37.0.0，那个版本对 v1 签名的处理有问题。
-          APKSIGNER="$SDK/build-tools/34.0.0/apksigner"
-          echo "apksigner: $APKSIGNER"
-          ls -la "$HOME/.android/debug.keystore" || echo "NO DEBUG KEYSTORE"
-          zip -d "$APK" 'META-INF/*' || true
-          "$APKSIGNER" sign \
-            --ks "$HOME/.android/debug.keystore" \
-            --ks-pass pass:android \
-            --key-pass pass:android \
-            --ks-key-alias androiddebugkey \
-            --v1-signing-enabled true \
-            --v2-signing-enabled true \
-            --out "$APK.tmp" "$APK"
-          mv "$APK.tmp" "$APK"
-          "$APKSIGNER" verify --verbose "$APK"
+          "$SDK/build-tools/34.0.0/apksigner" verify --verbose "$APK"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
