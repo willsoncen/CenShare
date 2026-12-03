@@ -19,7 +19,7 @@ import '../services/settings_service.dart';
 /// - 发送：应用内选文件，再选目标设备。
 /// - 接收：收到 transfer_offer 弹“接收 / 拒绝”；信任设备且设置里开了
 ///   自动接收时直接接收。收到文件后弹通知并记入本地历史。
-/// - 设置：设备名、Relay 地址、接收目录、信任设备自动接收、手动添加
+/// - 设置：设备名、中转地址、中转口令、接收目录、信任设备自动接收、手动添加
 ///   Tailscale 设备（填对方 100.x IP + 端口 53317，跨网保底）。
 class HomePage extends StatefulWidget {
   final SettingsService settings;
@@ -570,6 +570,8 @@ class _HomePageState extends State<HomePage> {
         TextEditingController(text: widget.settings.deviceName);
     final relayController =
         TextEditingController(text: widget.settings.relayUrl);
+    final relayTokenController =
+        TextEditingController(text: widget.settings.relayToken);
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -588,12 +590,27 @@ class _HomePageState extends State<HomePage> {
         TextField(
           controller: relayController,
           decoration: const InputDecoration(
-            labelText: 'Relay 地址',
-            helperText: '默认中转地址由编译时注入；直连失败时走它',
+            labelText: '中转地址',
+            helperText: '留空表示不用中转；填你自己的中转根地址，直连失败时走它',
             border: OutlineInputBorder(),
           ),
           onSubmitted: (v) async {
             await widget.settings.setRelayUrl(v);
+            await widget.relay.connect();
+            setState(() {});
+          },
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: relayTokenController,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: '中转口令',
+            helperText: '留空表示无口令；填好后按回车保存并重连中转',
+            border: OutlineInputBorder(),
+          ),
+          onSubmitted: (v) async {
+            await widget.settings.setRelayToken(v);
             await widget.relay.connect();
             setState(() {});
           },

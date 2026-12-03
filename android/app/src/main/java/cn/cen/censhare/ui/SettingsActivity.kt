@@ -26,12 +26,14 @@ class SettingsActivity : AppCompatActivity() {
         val etName = findViewById<EditText>(R.id.et_device_name)
         val etRelayWs = findViewById<EditText>(R.id.et_relay_ws)
         val etRelayHttp = findViewById<EditText>(R.id.et_relay_http)
+        val etRelayToken = findViewById<EditText>(R.id.et_relay_token)
         val etTailscaleIp = findViewById<EditText>(R.id.et_tailscale_ip)
         val cbAutoAccept = findViewById<CheckBox>(R.id.cb_auto_accept)
 
         etName.setText(registry.deviceName)
         etRelayWs.setText(registry.relayWsUrl)
         etRelayHttp.setText(registry.relayHttpUrl)
+        etRelayToken.setText(registry.relayToken)
         etTailscaleIp.setText(registry.tailscaleIp)
         cbAutoAccept.isChecked = registry.autoAcceptTrusted
 
@@ -39,6 +41,7 @@ class SettingsActivity : AppCompatActivity() {
             registry.deviceName = etName.text.toString().trim().ifBlank { registry.deviceName }
             registry.relayWsUrl = etRelayWs.text.toString().trim()
             registry.relayHttpUrl = etRelayHttp.text.toString().trim()
+            registry.relayToken = etRelayToken.text.toString().trim()
             registry.tailscaleIp = etTailscaleIp.text.toString().trim()
             registry.autoAcceptTrusted = cbAutoAccept.isChecked
             Toast.makeText(this, R.string.settings_saved, Toast.LENGTH_SHORT).show()

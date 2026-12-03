@@ -6,8 +6,8 @@ import 'package:web_socket_channel/web_socket_channel.dart';
 import 'models/device.dart';
 import 'services/settings_service.dart';
 
-/// Relay 信令客户端：WebSocket 长连到公网 Relay（编译时注入的
-/// RELAY_URL 根地址，见 settings_service.dart；协议 §4）。
+/// Relay 信令客户端：WebSocket 长连到用户在设置里填的中转地址
+///（SettingsService.relayUrl，缺省为空串；协议 §4）。
 ///
 /// 职责只限于发现兜底（C）与传输信令：注册、心跳、设备列表、配对、发送请求。
 /// 文件本身不走 WebSocket，走 HTTPS 分块（见 transfer_manager.dart）。
@@ -73,19 +73,20 @@ class RelayClient {
   final _connectionController = StreamController<bool>.broadcast();
   Stream<bool> get connectionStream => _connectionController.stream;
 
-  /// 中转口令：编译时 --dart-define=RELAY_TOKEN 注入（GitHub Secret，
-  /// 绝不写死在仓库里）。为空表示未配置，连接时不带 token 参数。
-  static const _relayToken = String.fromEnvironment(
-    'RELAY_TOKEN',
-    defaultValue: '',
-  );
-
   RelayClient(this.settings);
 
   /// 建立连接并注册本机。失败时自动退避重连。
+  /// 中转地址为空（用户还没填）时不连接、不崩溃，只置为离线并按
+  /// 退避重连——用户在设置里填好地址后，重连会读到新地址自动连上
+  ///（设置页保存时也会主动调 connect() 立即重连）。
   Future<void> connect() async {
     if (_closed) return;
     final url = _relayWsUrl(settings.relayUrl);
+    if (url == null) {
+      // 未配置中转地址：不连接，不崩溃。
+      _scheduleReconnect();
+      return;
+    }
     try {
       _channel = WebSocketChannel.connect(url);
       _subscription = _channel!.stream.listen(
@@ -105,14 +106,16 @@ class RelayClient {
   }
 
   /// 把设置里的中转地址转成 WSS 信令地址：
-  /// - 注入的 RELAY_URL 是 https://host 根地址 → wss://host/ws；
-  /// - 已是 ws(s) 地址（用户在设置里填的旧 wss://host/ws）则原样用；
-  /// - 地址为空或非法时回退到占位地址，连接失败走重连退避，不崩溃。
-  /// 口令非空时追加 ?token=<口令>；为空时不带。
-  Uri _relayWsUrl(String raw) {
-    final fallback = Uri.parse('https://relay.example.com/ws');
-    var uri = Uri.tryParse(raw.trim()) ?? fallback;
-    if (!uri.hasScheme || uri.host.isEmpty) uri = fallback;
+  /// - 设置里填的 https://host 根地址 → wss://host/ws；
+  /// - 已是 ws(s) 地址（用户在设置里填的 wss://host/ws）则原样用；
+  /// - 地址为空或非法时返回 null，调用方不连接、不崩溃。
+  /// 口令从本地设置读（settings.relayToken），非空时追加
+  /// ?token=<口令>（Uri 负责 URL 编码）；为空时不带。
+  Uri? _relayWsUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return null;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) return null;
     final String scheme;
     if (uri.scheme == 'https') {
       scheme = 'wss';
@@ -125,7 +128,8 @@ class RelayClient {
     }
     final path = (uri.path.isEmpty || uri.path == '/') ? '/ws' : uri.path;
     final query = Map<String, String>.from(uri.queryParameters);
-    if (_relayToken.isNotEmpty) query['token'] = _relayToken;
+    final token = settings.relayToken;
+    if (token.isNotEmpty) query['token'] = token;
     return uri.replace(
       scheme: scheme,
       path: path,

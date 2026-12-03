@@ -56,12 +56,12 @@
       <button id="btnDisconnect" class="secondary" disabled>断开</button>
     </div>
     <div class="status"><span id="connDot" class="dot off"></span><span id="connText">未连接</span></div>
-    <div class="muted" style="margin-top:6px">中转地址：<code id="relayLabel">wss://relay.example.com/ws</code>（可在下方“高级”里改）</div>
+    <div class="muted" style="margin-top:6px">中转地址：<code id="relayLabel">未设置</code>（可在下方“高级”里填）</div>
     <details style="margin-top:8px">
       <summary>高级：改中转地址和口令</summary>
       <div class="row" style="margin-top:8px">
-        <input id="wsUrl" type="url" value="wss://relay.example.com/ws" style="flex:2;min-width:260px">
-        <input id="httpBase" type="url" value="https://relay.example.com" style="flex:1;min-width:200px">
+        <input id="wsUrl" type="url" value="" placeholder="wss://relay.example.com/ws" style="flex:2;min-width:260px">
+        <input id="httpBase" type="url" value="" placeholder="https://relay.example.com" style="flex:1;min-width:200px">
       </div>
       <div class="row" style="margin-top:8px">
         <input id="relayToken" type="password" placeholder="中转口令（留空表示无口令）" autocomplete="off" style="flex:1;min-width:200px">
@@ -235,14 +235,14 @@ function sha256Js(bytes) { // 精简 SHA-256（FIPS 180-4），仅作 crypto.sub
   return [h0,h1,h2,h3,h4,h5,h6,h7].map(x => (x>>>0).toString(16).padStart(8,'0')).join('');
 }
 
-/* ---- 中转地址与口令：用户自己填，只存在本浏览器 localStorage；缺省占位地址 + 空口令 ---- */
-const DEFAULT_WS_URL = 'wss://relay.example.com/ws';
-const DEFAULT_HTTP_BASE = 'https://relay.example.com';
+/* ---- 中转地址与口令：用户自己填，只存在本浏览器 localStorage；缺省都为空串 ---- */
+const DEFAULT_WS_URL = '';
+const DEFAULT_HTTP_BASE = '';
 function loadRelaySettings() {
   $('wsUrl').value = localStorage.getItem('censhare-web-relay-ws') || DEFAULT_WS_URL;
   $('httpBase').value = localStorage.getItem('censhare-web-relay-http') || DEFAULT_HTTP_BASE;
   $('relayToken').value = localStorage.getItem('censhare-web-relay-token') || '';
-  $('relayLabel').textContent = $('wsUrl').value;
+  $('relayLabel').textContent = $('wsUrl').value || '未设置';
 }
 function saveRelaySettings() {
   localStorage.setItem('censhare-web-relay-ws', $('wsUrl').value.trim());
@@ -276,7 +276,7 @@ function setConn(on, text) {
   $('connText').textContent = text;
   $('btnConnect').disabled = on;
   $('btnDisconnect').disabled = !on;
-  $('relayLabel').textContent = $('wsUrl').value;
+  $('relayLabel').textContent = $('wsUrl').value || '未设置';
 }
 function sendWs(obj) {
   if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify(obj)); return true; }
@@ -714,7 +714,7 @@ async function downloadViaRelay(offer, tokenInfo) {
 /* ---- 接线 ---- */
 $('btnConnect').onclick = connect;
 $('btnDisconnect').onclick = disconnect;
-$('wsUrl').addEventListener('change', () => { $('relayLabel').textContent = $('wsUrl').value; saveRelaySettings(); });
+$('wsUrl').addEventListener('change', () => { $('relayLabel').textContent = $('wsUrl').value || '未设置'; saveRelaySettings(); });
 $('httpBase').addEventListener('change', saveRelaySettings);
 $('relayToken').addEventListener('change', saveRelaySettings);
 log('页面已加载。默认设备名 Work-PC，改名后点“连接”即可。');

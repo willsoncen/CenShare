@@ -5,7 +5,7 @@
  *
  * HarmonyOS API：@ohos.net.webSocket。
  * 注意：生产必须用 wss://，本地开发才用 ws://127.0.0.1:3000/ws。
- * 默认中转：wss://relay.example.com/ws（DeviceStore.DEFAULT_RELAY_WS_URL，占位地址）。
+ * 默认中转：空串（DeviceStore.DEFAULT_RELAY_WS_URL），用户在设置里自己填。
  * 中转口令：构造函数传入 relayToken，连接时以 ?token= 带上；为空时不带。
  * 口令只存在本机 Preferences（DeviceStore.getRelayToken），代码里不写死。
  */

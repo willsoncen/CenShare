@@ -61,13 +61,12 @@ export function setDeviceName(name: string): void {
   store?.flush();
 }
 
-/** 默认中转（占位地址；真实地址由用户在设置里填，不写死在代码里） */
-export const DEFAULT_RELAY_WS_URL = 'wss://relay.example.com/ws';
-export const DEFAULT_RELAY_HTTP_URL = 'https://relay.example.com';
+/** 默认中转：缺省为空串，用户在设置里自己填（存在本机 Preferences 里），不写死真实地址，也不用占位地址当缺省值 */
+export const DEFAULT_RELAY_WS_URL = '';
+export const DEFAULT_RELAY_HTTP_URL = '';
 
 export function getRelayUrl(): string {
-  // 默认占位地址 wss://relay.example.com/ws；用户可在设置里改。
-  // 首次安装时 Preferences 里还没有值，返回默认值而非空串。
+  // 缺省为空串；用户在设置里填后才有值，未填时 Relay 不连接。
   return (store?.getSync(KEY_RELAY_URL, '') as string) || DEFAULT_RELAY_WS_URL;
 }
 

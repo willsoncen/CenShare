@@ -12,21 +12,19 @@ class SettingsService {
   static const _kDeviceId = 'device_id';
   static const _kDeviceName = 'device_name';
   static const _kRelayUrl = 'relay_url';
+  static const _kRelayToken = 'relay_token';
   static const _kAutoAcceptTrusted = 'auto_accept_trusted';
   static const _kTrustedDeviceIds = 'trusted_device_ids';
   static const _kManualDevices = 'manual_devices_json';
   static const _kReceiveDir = 'receive_dir';
 
-  /// 默认 Relay 地址：编译时 --dart-define=RELAY_URL 注入的公网中转根地址
-  ///（形如 https://relay.example.com；真实地址由 GitHub Secret 注入，
-  /// 绝不写死在仓库里）。未注入时用占位地址，连接会失败但不崩溃；
-  /// RelayClient 会把它转成 wss://…/ws 再连。
-  /// Pixel 不进 Tailscale（Google VPN 常开），Windows 也默认走这个公网地址；
-  /// 局域网直连与 Tailscale 直连仍优先，中转只是兜底。
-  static const defaultRelayUrl = String.fromEnvironment(
-    'RELAY_URL',
-    defaultValue: 'https://relay.example.com',
-  );
+  /// 默认 Relay 地址：空串。服务器信息缺省就是空白，用户在设置里
+  /// 自己填中转根地址（形如 https://host），存在本地设置里。
+  /// 不再用编译时注入，也不用任何占位地址当缺省。
+  /// 地址为空时 RelayClient 不连接、不崩溃，直连仍可正常工作。
+  static const defaultRelayUrl = '';
+
+  /// 默认中转口令：空串。用户在设置里自己填，存在本地设置里。
 
   final SharedPreferences _prefs;
 
@@ -54,6 +52,12 @@ class SettingsService {
 
   Future<void> setRelayUrl(String url) =>
       _prefs.setString(_kRelayUrl, url.trim());
+
+  /// 中转口令：缺省为空串；非空时连接中转才带 ?token=。
+  String get relayToken => _prefs.getString(_kRelayToken) ?? '';
+
+  Future<void> setRelayToken(String token) =>
+      _prefs.setString(_kRelayToken, token.trim());
 
   /// 是否信任已配对设备后自动接收（默认关，协议 §6）。
   bool get autoAcceptTrusted =>

@@ -60,6 +60,8 @@
     <string name="settings_relay_ws_hint">wss://relay.example.com:3000/ws</string>
     <string name="settings_relay_http">中转 HTTPS 地址</string>
     <string name="settings_relay_http_hint">https://relay.example.com:3000</string>
+    <string name="settings_relay_token">中转口令</string>
+    <string name="settings_relay_token_hint">留空表示无口令</string>
     <string name="settings_tailscale_ip">我的 Tailscale IP（100.x）</string>
     <string name="settings_tailscale_ip_hint">读不到时手动填，如 100.64.0.5</string>
     <string name="settings_auto_accept">信任设备后自动接收</string>

@@ -164,8 +164,9 @@ class TransferManager {
   }
 
   String _relayHttpUrl() {
-    // relayUrl 是 wss://host[:port]/ws，或注入的 https://host 根地址，
-    // 文件走 https://host[:port]。
+    // relayUrl 是 wss://host[:port]/ws，或设置里填的 https://host 根地址，
+    // 文件走 https://host[:port]。地址为空（用户还没填）时返回空串，
+    // 调用方走“未配置中转地址”的失败分支，不崩溃。
     // 公网中转无显式端口时走默认 443，绝不能补 :3000——3000 只绑了
     // 127.0.0.1 与 Tailscale 内网，不对外暴露，补了反而连不上。
     final ws = settings.relayUrl;

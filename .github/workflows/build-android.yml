@@ -41,11 +41,6 @@ jobs:
 
       - name: Build debug APK
         uses: gradle/gradle-build-action@v3
-        env:
-          # 中转地址与口令：只从 GitHub Secrets 读，build.gradle 用
-          # System.getenv 读这两个变量生成 BuildConfig，绝不写死在仓库里。
-          RELAY_PUBLIC_URL: ${{ secrets.RELAY_PUBLIC_URL }}
-          RELAY_AUTH_TOKEN: ${{ secrets.RELAY_AUTH_TOKEN }}
         with:
           gradle-version: '8.5'
           build-root-directory: android

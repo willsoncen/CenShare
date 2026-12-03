@@ -3,7 +3,6 @@ package cn.cen.censhare.net
 import android.content.Context
 import android.os.Build
 import android.util.Log
-import cn.cen.censhare.BuildConfig
 import cn.cen.censhare.model.Device
 import cn.cen.censhare.model.DeviceRegistry
 import cn.cen.censhare.model.FileMeta
@@ -66,11 +65,14 @@ class RelayClient(
     val isConfigured: Boolean get() = registry.relayWsUrl.isNotBlank()
 
     /** 建立 WSS 连接并注册本机；未配地址时直接返回 false。
-     * 中转地址默认 BuildConfig.RELAY_URL（构建环境变量 RELAY_PUBLIC_URL 推导，
-     * 用户在设置里改过则以设置里的为准）；口令来自 BuildConfig.RELAY_TOKEN
-     *（构建环境变量 RELAY_AUTH_TOKEN，缺省为空，不带 token，不记日志）。 */
+     * 中转地址与口令都从本地设置（SharedPreferences）读，缺省都为空；
+     * 口令非空时才拼 ?token=，为空时原样连接，不记日志。 */
     fun connect(): Boolean {
-        val url = withAuthToken(registry.relayWsUrl.ifBlank { BuildConfig.RELAY_URL })
+        if (registry.relayWsUrl.isBlank()) {
+            Log.i(TAG, "未配置 Relay 地址，跳过中转发现")
+            return false
+        }
+        val url = withAuthToken(registry.relayWsUrl, registry.relayToken)
         if (url.isBlank()) {
             Log.i(TAG, "未配置 Relay 地址，跳过中转发现")
             return false
@@ -277,9 +279,8 @@ class RelayClient(
     companion object {
         private const val TAG = "RelayClient"
 
-        /** 中转口令拼到连接 URL 上：?token=<口令>。口令为空时原样返回，不崩。 */
-        fun withAuthToken(url: String): String {
-            val token = BuildConfig.RELAY_TOKEN
+        /** 中转口令拼到连接 URL 上：?token=<口令>（URL 编码）。口令为空时原样返回，不崩。 */
+        fun withAuthToken(url: String, token: String = ""): String {
             if (token.isBlank()) return url
             val sep = if (url.contains('?')) "&" else "?"
             return "$url${sep}token=${URLEncoder.encode(token, "UTF-8")}"

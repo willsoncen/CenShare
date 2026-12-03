@@ -25,19 +25,22 @@ jobs:
         with:
           channel: stable
 
+      # 仓库里缺 windows/flutter/ 文件夹（Flutter 生成的工程文件），
+      # 直接 pub get / build 会报 CMake Error: windows/flutter does
+      # not contain a CMakeLists.txt。先生成它，再装依赖、再构建。
+      - name: Generate Windows runner files
+        working-directory: windows
+        run: flutter create . --platforms=windows
+
       - name: Install dependencies
         working-directory: windows
         run: flutter pub get
 
+      # 服务器信息缺省为空，用户在 App 设置里自己填：构建时不再注入
+      # 任何中转地址或口令，不读任何 Secrets。
       - name: Build Windows (release)
         working-directory: windows
-        # 中转地址与口令只从 GitHub Secrets 读，经 --dart-define 编译进
-        # 应用（Dart 里用 String.fromEnvironment 读），绝不写死在仓库里。
-        # GitHub 会自动打码日志里的 Secret 值。
-        run: >
-          flutter build windows --release
-          --dart-define=RELAY_URL=${{ secrets.RELAY_PUBLIC_URL }}
-          --dart-define=RELAY_TOKEN=${{ secrets.RELAY_AUTH_TOKEN }}
+        run: flutter build windows --release
 
       - name: Zip Release output
         working-directory: windows
