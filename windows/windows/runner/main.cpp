@@ -16,8 +16,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   // Initialize COM, so that it is available for use in the library and/or
   // plugins.
   ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+  LogNative(L"wWinMain enter, COM init ok");
 
   flutter::DartProject project(L"data");
+  LogNative(L"DartProject created");
 
   std::vector<std::string> command_line_arguments =
       GetCommandLineArguments();
@@ -42,8 +44,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                             static_cast<unsigned int>(origin_y));
   Win32Window::Size size(island_width, island_height);
   if (!window.Create(L"CenShare", origin, size)) {
+    LogNative(L"window.Create FAILED");
     return EXIT_FAILURE;
   }
+  LogNative(L"window.Create ok, entering message loop");
   window.SetQuitOnClose(true);
 
   ::MSG msg;

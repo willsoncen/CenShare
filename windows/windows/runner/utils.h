@@ -16,4 +16,10 @@ std::string Utf8FromUtf16(const wchar_t* utf16_string);
 // encoded in UTF-8. Returns an empty vector if the command line is empty.
 std::vector<std::string> GetCommandLineArguments();
 
+// Appends a line to %TEMP%\censhare-native-startup.log (UTF-8, with
+// timestamp). Used to diagnose silent release-mode startup failures
+// where the Dart startup log never appears because Dart never runs.
+// Never throws.
+void LogNative(const wchar_t* message);
+
 #endif  // RUNNER_UTILS_H_

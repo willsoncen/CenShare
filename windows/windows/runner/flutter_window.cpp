@@ -3,6 +3,7 @@
 #include <optional>
 
 #include "flutter/generated_plugin_registrant.h"
+#include "utils.h"
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
     : project_(project) {}
@@ -10,21 +11,27 @@ FlutterWindow::FlutterWindow(const flutter::DartProject& project)
 FlutterWindow::~FlutterWindow() {}
 
 bool FlutterWindow::OnCreate() {
+  LogNative(L"FlutterWindow::OnCreate enter");
   if (!Win32Window::OnCreate()) {
+    LogNative(L"Win32Window::OnCreate FAILED");
     return false;
   }
+  LogNative(L"Win32Window::OnCreate ok");
 
   RECT frame = GetClientArea();
 
   // The size here must match the window dimensions to avoid unnecessary
   // surface creation / destruction in the startup path.
+  LogNative(L"Creating FlutterViewController");
   flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
       frame.right - frame.left, frame.bottom - frame.top, project_);
   // Ensure that basic setup of the controller was successful.
   if (!flutter_controller_->engine() ||
       !flutter_controller_->view()) {
+    LogNative(L"FlutterViewController engine/view NULL -> fail");
     return false;
   }
+  LogNative(L"FlutterViewController ok");
   RegisterPlugins(flutter_controller_->engine());
   // Native island bridge (drag-and-drop + pill window). The engine and
   // the window handle both exist at this point.

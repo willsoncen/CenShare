@@ -61,3 +61,28 @@ std::string Utf8FromUtf16(const wchar_t* utf16_string) {
   }
   return utf8_string;
 }
+
+void LogNative(const wchar_t* message) {
+  try {
+    wchar_t temp_path[MAX_PATH] = {0};
+    if (::GetTempPathW(MAX_PATH, temp_path) == 0) return;
+    std::wstring log_path = std::wstring(temp_path) +
+                            L"censhare-native-startup.log";
+    HANDLE file = ::CreateFileW(log_path.c_str(), FILE_APPEND_DATA,
+                                FILE_SHARE_READ, nullptr, OPEN_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return;
+    SYSTEMTIME st{};
+    ::GetLocalTime(&st);
+    wchar_t line[512];
+    ::swprintf_s(line, L"[%04d-%02d-%02d %02d:%02d:%02d] %ls\r\n", st.wYear,
+                 st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                 message);
+    std::string utf8 = Utf8FromUtf16(line);
+    DWORD written = 0;
+    ::WriteFile(file, utf8.data(), static_cast<DWORD>(utf8.size()), &written,
+                nullptr);
+    ::CloseHandle(file);
+  } catch (...) {
+  }
+}
