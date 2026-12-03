@@ -229,7 +229,20 @@ class MainActivity : AppCompatActivity() {
         app.discovery.pairResultListener = { ok, pairedDeviceId ->
             runOnUiThread { onPairResult(ok, pairedDeviceId) }
         }
+        app.discovery.listener = object : cn.cen.censhare.net.Discovery.Listener {
+            override fun onDevicesChanged(devices: List<Device>) {
+                runOnUiThread {
+                    deviceAdapter.update(devices)
+                    findViewById<TextView>(R.id.tv_empty_devices).visibility =
+                        if (devices.isEmpty()) View.VISIBLE else View.GONE
+                }
+            }
+        }
         app.discovery.start()
+        val cur = app.discovery.currentDevices()
+        deviceAdapter.update(cur)
+        findViewById<TextView>(R.id.tv_empty_devices).visibility =
+            if (cur.isEmpty()) View.VISIBLE else View.GONE
         findViewById<TextView>(R.id.tv_my_device).text =
             "${app.registry.deviceName}（${android.os.Build.MODEL}）"
         refreshHistory()

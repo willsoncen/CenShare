@@ -86,16 +86,21 @@ class ShareActivity : AppCompatActivity() {
             true
         }
 
+        val updateDeviceList: (List<Device>) -> Unit = { devices ->
+            runOnUiThread {
+                deviceAdapter.update(devices)
+                findViewById<TextView>(R.id.tv_empty_devices).visibility =
+                    if (devices.isEmpty()) View.VISIBLE else View.GONE
+            }
+        }
         app.discovery.listener = object : cn.cen.censhare.net.Discovery.Listener {
             override fun onDevicesChanged(devices: List<Device>) {
-                runOnUiThread {
-                    deviceAdapter.update(devices)
-                    findViewById<TextView>(R.id.tv_empty_devices).visibility =
-                        if (devices.isEmpty()) View.VISIBLE else View.GONE
-                }
+                updateDeviceList(devices)
             }
         }
         app.discovery.start()
+        updateDeviceList(app.discovery.currentDevices())
+        app.discovery.triggerTailscaleProbe()
 
         // 配对：发起方展示 Relay 回的 6 位码；对方确认后 Toast 提示
         app.discovery.pairCodeListener = { code ->
