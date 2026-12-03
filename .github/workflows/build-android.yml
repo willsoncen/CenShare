@@ -22,8 +22,13 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
+      # setup-android 默认要装的 tools 包在新版 SDK 仓库里已不存在
+      # （sdkmanager 会报 Failed to find package 'tools' 并退出 1），
+      # 所以只装真实存在的包。
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools build-tools;34.0.0 platforms;android-34
 
       # 本地 settings.gradle.kts 第一仓库是 Muse 虚拟机离线镜像 $rootDir/.m2repo
       # （开发机 JVM 不能联网才用的），Runner 上没有这个目录，删掉这两行改走在线解析。
