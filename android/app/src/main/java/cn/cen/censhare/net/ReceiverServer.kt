@@ -46,6 +46,13 @@ class ReceiverServer(
     /** 接收完成回调：写盘成功后通知 UI */
     var onFileReceived: ((fileName: String, fileSize: Long, fromDeviceName: String) -> Unit)? = null
     var onReceiveFailed: ((transferId: String, reason: String) -> Unit)? = null
+    var onDirectOffer: ((
+        transferId: String,
+        fromDeviceId: String,
+        fromDeviceName: String,
+        file: cn.cen.censhare.model.FileMeta,
+        respond: (Boolean) -> Unit,
+    ) -> Unit)? = null
 
     /** 对方接受我的发送请求后，Relay 回包里带 token；接收方在点“接收”时登记 */
     fun registerPendingTransfer(
@@ -79,11 +86,79 @@ class ReceiverServer(
             }
             return newFixedLengthResponse(Response.Status.OK, "application/json", json.toString())
         }
+        if (session.method == Method.POST && session.uri == "/offer") {
+            return handleOffer(session)
+        }
         if (session.method != Method.POST || session.uri != "/transfer") {
             return newFixedLengthResponse(Response.Status.NOT_FOUND, "application/json",
                 JSONObject().apply { put("ok", false); put("error", "not_found") }.toString())
         }
         return handleChunk(session)
+    }
+
+    private fun handleOffer(session: IHTTPSession): Response {
+        val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
+        if (contentLength <= 0 || contentLength > 64 * 1024) {
+            return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
+        }
+        val json = runCatching {
+            val body = readFully(session.inputStream, contentLength)
+            JSONObject(String(body, Charsets.UTF_8))
+        }.getOrNull() ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
+
+        val transferId = json.optString("transferId")
+        val fromDeviceId = json.optString("fromDeviceId")
+        val fromDeviceName = json.optString("fromDeviceName").ifBlank { "未知设备" }
+        val fileName = File(json.optString("fileName")).name.ifBlank { "censhare-file" }
+        val fileSize = json.optLong("fileSize", 0L)
+        val mimeType = json.optString("mimeType", "application/octet-stream")
+        val sha256 = json.optString("sha256")
+        val chunkCount = json.optInt("chunkCount", 0)
+        if (transferId.isBlank() || chunkCount <= 0) {
+            return jsonError(Response.Status.BAD_REQUEST, "invalid_offer")
+        }
+
+        val reg = cn.cen.censhare.model.DeviceRegistry(appContext)
+        var accepted = reg.autoAcceptTrusted && reg.isPaired(fromDeviceId)
+        if (!accepted) {
+            val cb = onDirectOffer
+            if (cb != null) {
+                val latch = java.util.concurrent.CountDownLatch(1)
+                val decision = java.util.concurrent.atomic.AtomicBoolean(false)
+                val meta = cn.cen.censhare.model.FileMeta(
+                    transferId = transferId,
+                    fileName = fileName,
+                    fileSize = fileSize,
+                    mimeType = mimeType,
+                    sha256 = sha256,
+                )
+                cb.invoke(transferId, fromDeviceId, fromDeviceName, meta) { ok ->
+                    decision.set(ok)
+                    latch.countDown()
+                }
+                runCatching { latch.await(60, java.util.concurrent.TimeUnit.SECONDS) }
+                accepted = decision.get()
+            }
+        }
+        if (accepted) {
+            registerPendingTransfer(
+                transferId = transferId,
+                fileName = fileName,
+                fileSize = fileSize,
+                sha256 = sha256,
+                chunkCount = chunkCount,
+                token = "",
+                fromDeviceName = fromDeviceName,
+            )
+        }
+        return newFixedLengthResponse(
+            Response.Status.OK,
+            "application/json",
+            JSONObject().apply {
+                put("ok", true)
+                put("accepted", accepted)
+            }.toString(),
+        )
     }
 
     private fun handleChunk(session: IHTTPSession): Response {

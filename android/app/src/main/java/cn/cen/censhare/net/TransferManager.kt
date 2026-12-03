@@ -70,8 +70,8 @@ class TransferManager(
             .sslSocketFactory(trustAll.socketFactory, trustAll.trustManager)
             .hostnameVerifier { _, _ -> true }
             .connectTimeout(Protocol.DIRECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            .readTimeout(Protocol.DIRECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            .writeTimeout(Protocol.DIRECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(15_000L, TimeUnit.MILLISECONDS)
+            .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -121,6 +121,20 @@ class TransferManager(
         }
     }
 
+    /** 无 Relay 时直接走局域网 / Tailscale（先 POST /offer 握手，再传块） */
+    fun sendDirect(
+        uri: Uri,
+        target: Device,
+        file: FileMeta,
+    ) {
+        scope.launch {
+            val result = runTransfer(uri, target, file, "", null)
+            withContext(Dispatchers.Main) {
+                listener?.onDone(file.transferId, result.tier, result.ok, result.error)
+            }
+        }
+    }
+
     private data class TransferResult(val tier: TransferTier, val ok: Boolean, val error: String?)
 
     private suspend fun runTransfer(
@@ -133,11 +147,17 @@ class TransferManager(
         // 每层尝试都重新打开输入流：上一层可能已读走部分字节，流无法回退
         // 1. 局域网直连
         target.lanAddress()?.let { addr ->
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                val r = sendChunks(stream, file, token, addr.baseUrl(), TransferTier.LAN, directClient)
-                if (r.ok) return r
-                Log.i(TAG, "局域网直连失败，降级: ${r.error}")
-            } ?: return TransferResult(TransferTier.LAN, false, "无法打开文件")
+            val offerOk = if (token.isBlank()) sendDirectOffer(directClient, addr.baseUrl(), file) else true
+            if (offerOk == false) {
+                return TransferResult(TransferTier.LAN, false, "对方拒绝接收")
+            }
+            if (offerOk == true) {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    val r = sendChunks(stream, file, token, addr.baseUrl(), TransferTier.LAN, directClient)
+                    if (r.ok) return r
+                    Log.i(TAG, "局域网直连失败，降级: ${r.error}")
+                } ?: return TransferResult(TransferTier.LAN, false, "无法打开文件")
+            }
         }
         // 2. Tailscale 直连（优先走内嵌 tsnet 本地代理，与谷歌 VPN 共存）
         target.tailscaleAddress()?.let { addr ->
@@ -149,11 +169,17 @@ class TransferManager(
             } else {
                 directClient
             }
-            context.contentResolver.openInputStream(uri)?.use { stream ->
-                val r = sendChunks(stream, file, token, addr.baseUrl(), TransferTier.TAILSCALE, tsClient)
-                if (r.ok) return r
-                Log.i(TAG, "Tailscale 直连失败，降级: ${r.error}")
-            } ?: return TransferResult(TransferTier.TAILSCALE, false, "无法打开文件")
+            val offerOk = if (token.isBlank()) sendDirectOffer(tsClient, addr.baseUrl(), file) else true
+            if (offerOk == false) {
+                return TransferResult(TransferTier.TAILSCALE, false, "对方拒绝接收")
+            }
+            if (offerOk == true) {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    val r = sendChunks(stream, file, token, addr.baseUrl(), TransferTier.TAILSCALE, tsClient)
+                    if (r.ok) return r
+                    Log.i(TAG, "Tailscale 直连失败，降级: ${r.error}")
+                } ?: return TransferResult(TransferTier.TAILSCALE, false, "无法打开文件")
+            }
         }
         // 3. Relay 中转（兜底）：地址来自 transfer_accept 回包的 relayUrl
         val relayBase = relayUrl?.substringBefore("/relay/")
@@ -168,6 +194,44 @@ class TransferManager(
             )
         }
         return TransferResult(TransferTier.UNKNOWN, false, "无法打开文件")
+    }
+
+    /** 直连握手：向目标 :53317/offer 发元信息，返回 true=接受，false=拒绝，null=不可达 */
+    private fun sendDirectOffer(
+        client: OkHttpClient,
+        baseUrl: String,
+        file: FileMeta,
+    ): Boolean? {
+        val reg = cn.cen.censhare.model.DeviceRegistry(context)
+        val offerUrl = baseUrl.replace("/transfer", "/offer")
+        val payload = JSONObject().apply {
+            put("transferId", file.transferId)
+            put("fromDeviceId", reg.deviceId)
+            put("fromDeviceName", reg.deviceName)
+            put("fileName", file.fileName)
+            put("fileSize", file.fileSize)
+            put("mimeType", file.mimeType)
+            put("sha256", file.sha256)
+            put("chunkCount", file.chunkCount)
+        }.toString()
+        val offerClient = client.newBuilder()
+            .readTimeout(65_000L, TimeUnit.MILLISECONDS)
+            .build()
+        val req = Request.Builder()
+            .url(offerUrl)
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        return try {
+            offerClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                val json = runCatching { JSONObject(resp.body?.string() ?: "") }.getOrNull() ?: return null
+                if (!json.optBoolean("ok", false)) return null
+                json.optBoolean("accepted", false)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "直连 /offer 失败 ($offerUrl): ${e.message}")
+            null
+        }
     }
 
     /** 4 路并发分块 POST，chunkIndex 从 0 开始；任一块失败即整层失败（由上层降级） */

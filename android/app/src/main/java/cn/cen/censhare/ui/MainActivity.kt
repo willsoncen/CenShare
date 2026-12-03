@@ -185,6 +185,26 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, getString(R.string.receive_failed, reason), Toast.LENGTH_LONG).show()
             }
         }
+        app.receiverServer.onDirectOffer = { _, fromDeviceId, fromDeviceName, file, respond ->
+            if (app.registry.autoAcceptTrusted && app.registry.isPaired(fromDeviceId)) {
+                respond(true)
+            } else {
+                runOnUiThread {
+                    if (!activityResumed || isFinishing) {
+                        respond(false)
+                    } else {
+                        val sizeText = Formatter.formatShortFileSize(this, file.fileSize)
+                        AlertDialog.Builder(this)
+                            .setTitle(R.string.receive_offer_title)
+                            .setMessage(getString(R.string.receive_offer_message, fromDeviceName, file.fileName, sizeText))
+                            .setPositiveButton(R.string.receive) { _, _ -> respond(true) }
+                            .setNegativeButton(R.string.reject) { _, _ -> respond(false) }
+                            .setCancelable(false)
+                            .show()
+                    }
+                }
+            }
+        }
 
         // 启动前台接收服务 + 发现（Android 8+ 要求服务 5 秒内调 startForeground，
         // 用 startForegroundService 启动，普通 startService 在后台会被系统拒绝）
@@ -235,7 +255,7 @@ class MainActivity : AppCompatActivity() {
      * 不再打开输入码的 PairingActivity——之前发起方也进输入页，
      * 两边都等对方先出码，配对就卡住了。 */
     private fun onDeviceClicked(device: Device) {
-        if (!Pairing.isPaired(app.registry, device)) {
+        if (!Pairing.isPaired(app.registry, device) && app.relayClient.isConnected) {
             AlertDialog.Builder(this)
                 .setTitle(device.deviceName)
                 .setMessage("这台设备还没配对。配对后才能直接发文件。")
@@ -327,6 +347,11 @@ class MainActivity : AppCompatActivity() {
                     ).show()
                 }
             }
+        }
+        if (!app.relayClient.isConnected) {
+            app.transferManager.sendDirect(uri, target, file)
+            Toast.makeText(this, "正在直连发送…", Toast.LENGTH_SHORT).show()
+            return
         }
         app.discovery.transferAcceptListener = { transferId, accepted, token, relayUrl ->
             if (transferId == file.transferId) {

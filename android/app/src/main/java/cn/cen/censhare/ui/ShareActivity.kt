@@ -187,7 +187,7 @@ class ShareActivity : AppCompatActivity() {
             Toast.makeText(this, R.string.share_no_file, Toast.LENGTH_SHORT).show()
             return
         }
-        if (!Pairing.isPaired(app.registry, device)) {
+        if (!Pairing.isPaired(app.registry, device) && app.relayClient.isConnected) {
             // 发起配对：发请求，等 Relay 回 pair_code 后弹大字码给对方核对。
             // 之前直接打开输入码的 PairingActivity，却从没发过配对请求，
             // 输入页里也没有码可输，配对根本走不下去。
@@ -240,6 +240,11 @@ class ShareActivity : AppCompatActivity() {
         }
         currentFile = file
         startService(Intent(this, TransferService::class.java))
+        if (!app.relayClient.isConnected) {
+            setStatus("正在直连发送…")
+            app.transferManager.sendDirect(uri, target, file)
+            return
+        }
         setStatus(getString(R.string.share_wait_accept))
         app.relayClient.requestTransfer(target.deviceId, file)
     }

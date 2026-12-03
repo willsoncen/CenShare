@@ -105,9 +105,10 @@ class TransferManager {
     }
 
     // 2) 信令：经 Relay 请求对方接受（协议 §4.4）。
-    //    若 Relay 不在线，退化为局域网直连邀请：直接向对方发第一块，
-    //    对方接收服务会先校验 Token——无 Relay 时用空 Token + 已配对校验。
+    //    若 Relay 不在线或对方不在 Relay 上（但有局域网/Tailscale 直连地址），
+    //    退化为直连 HTTP POST /offer 邀请。
     TransferAccept? accept;
+    final fallbackDirectAddrs = _directAddressesOf(target);
     if (relay.connected) {
       final completer = Completer<TransferAccept>();
       _pendingAccepts[transferId] = completer;
@@ -118,18 +119,22 @@ class TransferManager {
             .timeout(const Duration(seconds: 60));
       } on TimeoutException {
         _pendingAccepts.remove(transferId);
-        throw const TransferException('对方 60 秒内未回应', 'timeout');
+        if (fallbackDirectAddrs.isEmpty) {
+          throw const TransferException('对方 60 秒内未回应', 'timeout');
+        }
+        debugPrint('[CenShare TX] relay offer timeout, falling back to direct /offer');
       }
-      if (!accept.accepted) {
+      if (accept != null && !accept.accepted) {
         throw const TransferException('对方拒绝接收', 'transfer_cancelled');
       }
     }
 
-    // 3) 按三层顺序传文件。
+    // 3) 按三层顺序传文件（合并 Relay 回包与本地发现的直连地址，绝不丢掉 Tailscale IP）。
     final token = accept?.oneTimeToken ?? '';
-    final directAddresses = accept != null && accept.directAddresses.isNotEmpty
-        ? accept.directAddresses
-        : _directAddressesOf(target);
+    final directAddresses = _mergeAddresses(
+      accept?.directAddresses ?? const [],
+      fallbackDirectAddrs,
+    );
 
     TransferTier usedTier;
     try {
@@ -156,6 +161,17 @@ class TransferManager {
       time: DateTime.now(),
     ));
     return usedTier;
+  }
+
+  List<DeviceAddress> _mergeAddresses(
+      List<DeviceAddress> primary, List<DeviceAddress> secondary) {
+    final seen = <String>{};
+    final out = <DeviceAddress>[];
+    for (final a in [...primary, ...secondary]) {
+      final key = '${a.kind.name}:${a.ip}:${a.port}';
+      if (seen.add(key)) out.add(a);
+    }
+    return out;
   }
 
   List<DeviceAddress> _directAddressesOf(Device target) {
@@ -245,8 +261,11 @@ class TransferManager {
 
   static const int _maxConcurrentChunks = 4;
 
-  /// 直连一层：4 路并发分块 POST，任一块失败（超时 / 非 200 / 校验失败）即整层失败，
-  /// 由上层降级到下一层。单块失败不重试本层——按协议 §5，降级比重试优先。
+  static const directChunkTimeout = Duration(seconds: 15);
+  static const directOfferTimeout = Duration(seconds: 65);
+
+  /// 直连一层：若无 Relay Token 先 POST /offer 登记接收会话，再 4 路并发分块 POST。
+  /// 任一块失败（超时 / 非 200 / 校验失败）即整层失败，由上层降级到下一层。
   Future<bool> _tryDirect({
     required File file,
     required TransferFileMeta meta,
@@ -264,6 +283,13 @@ class TransferManager {
       }
     }
     try {
+      if (token.isEmpty) {
+        final offerAccepted = await _sendDirectOffer(client, address, meta);
+        if (offerAccepted == null) return false;
+        if (!offerAccepted) {
+          throw const TransferException('对方拒绝接收', 'transfer_cancelled');
+        }
+      }
       final raf = await file.open();
       try {
         return await _uploadChunksConcurrently(
@@ -287,7 +313,7 @@ class TransferManager {
             request.headers.set('X-CenShare-File-Sha256', meta.sha256);
             request.add(chunk);
             final response =
-                await request.close().timeout(directTimeout);
+                await request.close().timeout(directChunkTimeout);
             final body = await response.transform(utf8.decoder).join();
             if (response.statusCode != 200) return false;
             final json = jsonDecode(body) as Map<String, dynamic>;
@@ -297,10 +323,44 @@ class TransferManager {
       } finally {
         await raf.close();
       }
-    } catch (_) {
+    } on TransferException {
+      rethrow;
+    } catch (e) {
+      debugPrint('[CenShare TX] direct ${tier.name} error: $e');
       return false; // 超时 / 连接失败 → 降级。
     } finally {
       client.close(force: true);
+    }
+  }
+
+  /// 直连握手：向对方 :53317/offer 发元信息，返回 true=接受，false=拒绝，null=不可达/失败。
+  Future<bool?> _sendDirectOffer(
+      HttpClient client, DeviceAddress address, TransferFileMeta meta) async {
+    try {
+      final uri = Uri.parse('http://${address.ip}:${address.port}/offer');
+      final payload = utf8.encode(jsonEncode({
+        'transferId': meta.transferId,
+        'fromDeviceId': settings.deviceId,
+        'fromDeviceName': settings.deviceName,
+        'fileName': meta.fileName,
+        'fileSize': meta.fileSize,
+        'mimeType': meta.mimeType,
+        'sha256': meta.sha256,
+        'chunkCount': meta.chunkCount,
+      }));
+      final request = await client.postUrl(uri).timeout(directTimeout);
+      request.contentLength = payload.length;
+      request.headers.contentType = ContentType.json;
+      request.add(payload);
+      final response = await request.close().timeout(directOfferTimeout);
+      final body = await response.transform(utf8.decoder).join();
+      if (response.statusCode != 200) return null;
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      if (json['ok'] != true) return null;
+      return json['accepted'] == true;
+    } catch (e) {
+      debugPrint('[CenShare TX] direct /offer error: $e');
+      return null;
     }
   }
 

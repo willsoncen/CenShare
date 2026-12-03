@@ -220,7 +220,9 @@ class _ShellState extends State<_Shell> {
   List<Device> get _sendableDevices => _devices
       .where((d) =>
           d.online &&
-          (widget.settings.isTrusted(d.deviceId) || d.paired))
+          (!_relayConnected ||
+              widget.settings.isTrusted(d.deviceId) ||
+              d.paired))
       .toList();
 
   bool get _islandExpanded =>
@@ -258,6 +260,7 @@ class _ShellState extends State<_Shell> {
     // 造成“手机显示配对成功，电脑没反应”，下次发送还弹未配对。
     widget.relay.pairResultStream.listen(_onPairResult);
     widget.receiver.onFileReceived = _handleReceived;
+    widget.receiver.onDirectOffer = _onDirectOffer;
     widget.bridge.dropEvents.listen(_onDropEvent);
     WidgetsBinding.instance.addPostFrameCallback((_) => _applyMode());
   }
@@ -554,6 +557,42 @@ class _ShellState extends State<_Shell> {
     } else {
       widget.receiver.rejectOffer(offer);
     }
+  }
+
+  Future<bool> _onDirectOffer(TransferOffer offer) async {
+    final trusted = widget.settings.isTrusted(offer.fromDeviceId);
+    if (trusted && widget.settings.autoAcceptTrusted) {
+      return true;
+    }
+    await _ensureFullMode();
+    if (!mounted) return false;
+    final accept = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: Text('${offer.fromDeviceName} 要发文件给你'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('文件名：${offer.file.fileName}'),
+            Text('大小：${formatFileSize(offer.file.fileSize)}'),
+            Text('分块：${offer.file.chunkCount} 块（每块 1 MiB）'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('拒绝'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('接收'),
+          ),
+        ],
+      ),
+    );
+    return accept == true;
   }
 
   // ---------- 配对 ----------

@@ -40,6 +40,9 @@ class ReceiveServer {
   /// 返回 true = 接收，false = 拒绝。
   Future<bool> Function(TransferOffer offer)? onOffer;
 
+  /// 直连（局域网 / Tailscale，无 Relay）收到 POST /offer 时的确认回调。
+  Future<bool> Function(TransferOffer offer)? onDirectOffer;
+
   /// 文件完整接收成功后通知 UI（弹通知 / 刷新历史）。
   void Function(HistoryEntry entry)? onFileReceived;
 
@@ -104,6 +107,8 @@ class ReceiveServer {
           'osVersion': 'Windows 11',
           'appVersion': '1.0.0',
         });
+      } else if (request.method == 'POST' && request.uri.path == '/offer') {
+        await _handleOffer(request);
       } else if (request.method == 'POST' &&
           request.uri.path == '/transfer') {
         await _handleChunk(request);
@@ -121,6 +126,65 @@ class ReceiveServer {
         await request.response.close();
       } catch (_) {}
     }
+  }
+
+  Future<void> _handleOffer(HttpRequest request) async {
+    final body = await utf8.decoder.bind(request).join();
+    Map<String, dynamic> json;
+    try {
+      json = jsonDecode(body) as Map<String, dynamic>;
+    } catch (_) {
+      _reply(request, 400, {'ok': false, 'error': 'bad_json'});
+      return;
+    }
+    final transferId = json['transferId'] as String? ?? '';
+    final fromDeviceId = json['fromDeviceId'] as String? ?? '';
+    final fromDeviceName = json['fromDeviceName'] as String? ?? '未知设备';
+    final fileName = _sanitizeFileName(json['fileName'] as String? ?? '');
+    final fileSize = (json['fileSize'] as num?)?.toInt() ?? 0;
+    final mimeType =
+        json['mimeType'] as String? ?? 'application/octet-stream';
+    final sha256Hex = json['sha256'] as String? ?? '';
+    final chunkCount = (json['chunkCount'] as num?)?.toInt() ?? 0;
+
+    if (transferId.isEmpty || chunkCount <= 0) {
+      _reply(request, 400, {'ok': false, 'error': 'invalid_offer'});
+      return;
+    }
+
+    final meta = TransferFileMeta(
+      transferId: transferId,
+      fileName: fileName,
+      fileSize: fileSize,
+      mimeType: mimeType,
+      sha256: sha256Hex,
+      chunkCount: chunkCount,
+    );
+    final offer = TransferOffer(
+      transferId: transferId,
+      fromDeviceId: fromDeviceId,
+      fromDeviceName: fromDeviceName,
+      file: meta,
+    );
+
+    bool accepted =
+        settings.isTrusted(fromDeviceId) && settings.autoAcceptTrusted;
+    if (!accepted && onDirectOffer != null) {
+      accepted = await onDirectOffer!(offer)
+          .timeout(const Duration(seconds: 60), onTimeout: () => false);
+    }
+
+    if (accepted) {
+      _sessions[transferId] = _ReceiveSession(
+        meta: meta,
+        fromDeviceName: fromDeviceName,
+        fromDeviceId: fromDeviceId,
+        token: '',
+        startedAt: DateTime.now(),
+        directAccepted: true,
+      );
+    }
+    _reply(request, 200, {'ok': true, 'accepted': accepted});
   }
 
   Future<void> _handleChunk(HttpRequest request) async {
@@ -278,8 +342,8 @@ class ReceiveServer {
       }
       return false;
     }
-    // 无 Relay 时（局域网直连邀请）：只接受已配对设备。
-    return settings.isTrusted(session.fromDeviceId);
+    // 无 Relay 时（局域网 / Tailscale 直连邀请）：已确认接收或已配对设备。
+    return session.directAccepted || settings.isTrusted(session.fromDeviceId);
   }
 
   Future<void> _finish(_ReceiveSession session, File tempFile,
@@ -386,6 +450,7 @@ class _ReceiveSession {
   final String fromDeviceId;
   final String token;
   final DateTime startedAt;
+  final bool directAccepted;
   final Set<int> receivedChunks = {};
   final Map<int, String> chunkHashes = {};
   String? lastSenderIp;
@@ -401,6 +466,7 @@ class _ReceiveSession {
     required this.fromDeviceId,
     required this.token,
     required this.startedAt,
+    this.directAccepted = false,
   });
 
   Future<File> writeChunk({
