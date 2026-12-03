@@ -765,7 +765,10 @@ class _UpdateSectionState extends State<_UpdateSection> {
       _checking = false;
       _latest = info;
       if (info == null) {
-        _status = '检查失败，请稍后重试（需能访问 GitHub）';
+        final err = UpdateService.lastCheckError;
+        _status = err != null && err.isNotEmpty
+            ? '检查失败：$err'
+            : '检查失败，请稍后重试（需能访问 GitHub）';
       } else if (info.hasUpdate) {
         _status = '发现新版本 ${info.tagName}（可在线更新）';
       } else {

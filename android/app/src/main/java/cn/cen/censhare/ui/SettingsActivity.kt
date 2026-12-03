@@ -98,7 +98,12 @@ class SettingsActivity : AppCompatActivity() {
                 runOnUiThread {
                     btnCheckUpdate.isEnabled = true
                     if (info == null) {
-                        tvUpdateStatus.text = "检查失败，请确认可访问 GitHub"
+                        val err = cn.cen.censhare.net.UpdateManager.lastError
+                        tvUpdateStatus.text = if (!err.isNullOrBlank()) {
+                            "检查失败：$err"
+                        } else {
+                            "检查失败，请确认可访问 GitHub"
+                        }
                     } else if (info.hasUpdate) {
                         latestUrl = info.downloadUrl
                         tvUpdateStatus.text = "发现新版本 ${info.tagName}（可在线更新）"
