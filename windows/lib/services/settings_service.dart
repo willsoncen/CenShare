@@ -17,10 +17,16 @@ class SettingsService {
   static const _kManualDevices = 'manual_devices_json';
   static const _kReceiveDir = 'receive_dir';
 
-  /// 默认 Relay 地址：公网中转（NPM + HTTPS，2026-12-02 已上线）。
+  /// 默认 Relay 地址：编译时 --dart-define=RELAY_URL 注入的公网中转根地址
+  ///（形如 https://relay.example.com；真实地址由 GitHub Secret 注入，
+  /// 绝不写死在仓库里）。未注入时用占位地址，连接会失败但不崩溃；
+  /// RelayClient 会把它转成 wss://…/ws 再连。
   /// Pixel 不进 Tailscale（Google VPN 常开），Windows 也默认走这个公网地址；
   /// 局域网直连与 Tailscale 直连仍优先，中转只是兜底。
-  static const defaultRelayUrl = 'wss://censhare.arm.202237.xyz/ws';
+  static const defaultRelayUrl = String.fromEnvironment(
+    'RELAY_URL',
+    defaultValue: 'https://relay.example.com',
+  );
 
   final SharedPreferences _prefs;
 

@@ -56,14 +56,17 @@
       <button id="btnDisconnect" class="secondary" disabled>断开</button>
     </div>
     <div class="status"><span id="connDot" class="dot off"></span><span id="connText">未连接</span></div>
-    <div class="muted" style="margin-top:6px">中转地址：<code id="relayLabel">wss://censhare.arm.202237.xyz/ws</code>（可在下方“高级”里改）</div>
+    <div class="muted" style="margin-top:6px">中转地址：<code id="relayLabel">wss://relay.example.com/ws</code>（可在下方“高级”里改）</div>
     <details style="margin-top:8px">
-      <summary>高级：改中转地址</summary>
+      <summary>高级：改中转地址和口令</summary>
       <div class="row" style="margin-top:8px">
-        <input id="wsUrl" type="url" value="wss://censhare.arm.202237.xyz/ws" style="flex:2;min-width:260px">
-        <input id="httpBase" type="url" value="https://censhare.arm.202237.xyz" style="flex:1;min-width:200px">
+        <input id="wsUrl" type="url" value="wss://relay.example.com/ws" style="flex:2;min-width:260px">
+        <input id="httpBase" type="url" value="https://relay.example.com" style="flex:1;min-width:200px">
       </div>
-      <p class="muted">WS 是信令地址，HTTP 是中转文件地址（一般是同一个域名，WS 多一个 /ws）。改完点“连接”生效。</p>
+      <div class="row" style="margin-top:8px">
+        <input id="relayToken" type="password" placeholder="中转口令（留空表示无口令）" autocomplete="off" style="flex:1;min-width:200px">
+      </div>
+      <p class="muted">WS 是信令地址，HTTP 是中转文件地址（一般是同一个域名，WS 多一个 /ws）。中转地址和口令只存在本浏览器的 localStorage 里，改完点“连接”生效；连接时口令以 ?token= 带上。</p>
     </details>
   </section>
 
@@ -232,6 +235,29 @@ function sha256Js(bytes) { // 精简 SHA-256（FIPS 180-4），仅作 crypto.sub
   return [h0,h1,h2,h3,h4,h5,h6,h7].map(x => (x>>>0).toString(16).padStart(8,'0')).join('');
 }
 
+/* ---- 中转地址与口令：用户自己填，只存在本浏览器 localStorage；缺省占位地址 + 空口令 ---- */
+const DEFAULT_WS_URL = 'wss://relay.example.com/ws';
+const DEFAULT_HTTP_BASE = 'https://relay.example.com';
+function loadRelaySettings() {
+  $('wsUrl').value = localStorage.getItem('censhare-web-relay-ws') || DEFAULT_WS_URL;
+  $('httpBase').value = localStorage.getItem('censhare-web-relay-http') || DEFAULT_HTTP_BASE;
+  $('relayToken').value = localStorage.getItem('censhare-web-relay-token') || '';
+  $('relayLabel').textContent = $('wsUrl').value;
+}
+function saveRelaySettings() {
+  localStorage.setItem('censhare-web-relay-ws', $('wsUrl').value.trim());
+  localStorage.setItem('censhare-web-relay-http', $('httpBase').value.trim());
+  localStorage.setItem('censhare-web-relay-token', $('relayToken').value);
+}
+/** 连接用的 WS 地址：口令非空时以 ?token= 带上（口令不写进日志）。 */
+function relayWsUrlWithToken() {
+  const base = $('wsUrl').value.trim();
+  const token = $('relayToken').value;
+  if (!token) return base;
+  return base + (base.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token);
+}
+loadRelaySettings();
+
 /* ---- 状态 ---- */
 let ws = null, connected = false, heartbeatTimer = null, reconnectTimer = null;
 let deviceId = localStorage.getItem('censhare-web-device-id') || null;
@@ -270,11 +296,12 @@ function myDevice() {
 
 /* ---- 连接 ---- */
 function connect() {
-  const url = $('wsUrl').value.trim();
-  if (!url) { alert('请先填中转 WS 地址'); return; }
+  saveRelaySettings();
+  const url = relayWsUrlWithToken();
+  if (!$('wsUrl').value.trim()) { alert('请先填中转 WS 地址'); return; }
   if (ws) { try { ws.close(); } catch (e) {} }
   setConn(false, '正在连接…');
-  log('正在连接中转：' + url);
+  log('正在连接中转：' + $('wsUrl').value.trim());
   ws = new WebSocket(url);
   ws.onopen = () => {
     log('WebSocket 已连接，正在注册…');
@@ -687,7 +714,9 @@ async function downloadViaRelay(offer, tokenInfo) {
 /* ---- 接线 ---- */
 $('btnConnect').onclick = connect;
 $('btnDisconnect').onclick = disconnect;
-$('wsUrl').addEventListener('change', () => { $('relayLabel').textContent = $('wsUrl').value; });
+$('wsUrl').addEventListener('change', () => { $('relayLabel').textContent = $('wsUrl').value; saveRelaySettings(); });
+$('httpBase').addEventListener('change', saveRelaySettings);
+$('relayToken').addEventListener('change', saveRelaySettings);
 log('页面已加载。默认设备名 Work-PC，改名后点“连接”即可。');
 log('注意：网页版只走中转。浏览器无法向对方 53317 端口直连，对方收到邀请后要点“接收”。');
 </script>

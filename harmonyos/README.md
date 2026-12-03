@@ -5,7 +5,7 @@
 > 协议：CenShare Protocol v1（见 `../protocol/PROTOCOL.md`）
 > **状态（2026-12-02 更新）：HAP 已在云端 VM 编译成功（未签名，不可直接安装），未在真机上测试。**
 > 产物：`CenShare-1.0.0-unsigned.hap`（290,751 字节，SHA-256 见下文“构建产物”）。
-> 默认中转 `wss://censhare.arm.202237.xyz/ws` 已 baked in。安装前必须先签名（见签名一节）。
+> 默认中转 `wss://relay.example.com/ws` 已 baked in。安装前必须先签名（见签名一节）。
 
 ## 一句话
 
@@ -99,7 +99,7 @@ UI 上看得到走的是哪一层：设备列表每台设备旁显示 `局域网
 
 | 产物 | 说明 |
 |---|---|
-| `CenShare-1.0.0-unsigned.hap` | 调试版 **未签名** HAP，290,751 字节，SHA-256 `ea68b88bfbfe20547b87b2db97764edccabf2899720b4ce97f18828092948660`，包名 `com.cen.censhare`，版本 1.0.0，phone + tablet。编译产物内已确认含 `wss://censhare.arm.202237.xyz/ws` 与 `https://censhare.arm.202237.xyz`，无 localhost / Tailscale 内网地址。 |
+| `CenShare-1.0.0-unsigned.hap` | 调试版 **未签名** HAP，290,751 字节，SHA-256 `ea68b88bfbfe20547b87b2db97764edccabf2899720b4ce97f18828092948660`，包名 `com.cen.censhare`，版本 1.0.0，phone + tablet。编译产物内已确认含 `wss://relay.example.com/ws` 与 `https://relay.example.com`，无 localhost / Tailscale 内网地址。 |
 
 5. 真机调试前，先在 `设置` 里填好 Relay 地址（wss://…，部署细节待用户最终确认）
    与本机 Tailscale IP，否则只能用局域网组播发现。
@@ -150,10 +150,10 @@ HarmonyOS 后台限制严格，MVP 只保证**前台传输稳定**：
    并在传输结束时停止；通知栏进度与保活是 Phase 2 的一部分。
 6. **分享 URI 字段**：`ShareExtensionAbility` 里对 `uri / uris` 做了兼容读取，
    不同来源应用（图库、文件管理器）的实际字段名需在真机上逐个验证。
-7. **Relay 地址**：默认已填公网中转 `wss://censhare.arm.202237.xyz/ws`
+7. **Relay 地址**：默认已填公网中转 `wss://relay.example.com/ws`
    （见 `DeviceStore.getRelayUrl()` 的 `DEFAULT_RELAY_WS_URL`，2026-12-02 已上线，
    NPM 反代 + HTTPS + WebSocket 已开；Pixel 真机已验证可注册）。中转 HTTP 根地址
-   `https://censhare.arm.202237.xyz`（`DEFAULT_RELAY_HTTP_URL`）。
+   `https://relay.example.com`（`DEFAULT_RELAY_HTTP_URL`）。
 
 ## 未声称事项
 

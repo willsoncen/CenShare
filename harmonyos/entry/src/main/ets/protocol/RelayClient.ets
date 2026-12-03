@@ -5,7 +5,9 @@
  *
  * HarmonyOS API：@ohos.net.webSocket。
  * 注意：生产必须用 wss://，本地开发才用 ws://127.0.0.1:3000/ws。
- * 默认中转：wss://censhare.arm.202237.xyz/ws（DeviceStore.DEFAULT_RELAY_WS_URL）。
+ * 默认中转：wss://relay.example.com/ws（DeviceStore.DEFAULT_RELAY_WS_URL，占位地址）。
+ * 中转口令：构造函数传入 relayToken，连接时以 ?token= 带上；为空时不带。
+ * 口令只存在本机 Preferences（DeviceStore.getRelayToken），代码里不写死。
  */
 import webSocket from '@ohos.net.webSocket';
 import { BusinessError } from '@ohos.base';
@@ -17,14 +19,16 @@ export type SignalHandler = (msg: SignalMessage) => void;
 export class RelayClient {
   private ws: webSocket.WebSocket | null = null;
   private relayUrl = '';
+  private relayToken = '';
   private heartbeatTimer: number = -1;
   private connected = false;
   private handlers: SignalHandler[] = [];
   private acceptWaiters: Map<string, (msg: TransferAcceptMessage) => void> = new Map();
   private lanIp = '';
 
-  constructor(relayWsUrl: string, lanIp: string) {
-    this.relayUrl = relayWsUrl; // 形如 wss://censhare.arm.202237.xyz/ws
+  constructor(relayWsUrl: string, lanIp: string, relayToken: string = '') {
+    this.relayUrl = relayWsUrl; // 形如 wss://relay.example.com/ws
+    this.relayToken = relayToken;
     this.lanIp = lanIp;
   }
 
@@ -69,7 +73,7 @@ export class RelayClient {
     this.ws.on('error', (_err: BusinessError) => {
       this.connected = false;
     });
-    await this.ws.connect(this.relayUrl);
+    await this.ws.connect(this.authUrl());
   }
 
   async disconnect(): Promise<void> {
@@ -79,6 +83,15 @@ export class RelayClient {
       this.ws = null;
     }
     this.connected = false;
+  }
+
+  /** 连接用的 WS 地址：口令非空时以 ?token= 带上；口令为空时原样返回。 */
+  private authUrl(): string {
+    if (!this.relayToken) {
+      return this.relayUrl;
+    }
+    const sep = this.relayUrl.includes('?') ? '&' : '?';
+    return `${this.relayUrl}${sep}token=${encodeURIComponent(this.relayToken)}`;
   }
 
   private send(msg: SignalMessage): void {

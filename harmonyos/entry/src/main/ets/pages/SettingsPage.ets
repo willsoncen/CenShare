@@ -9,6 +9,7 @@
 import { AppState } from '../common/AppState';
 import {
   getDeviceName, setDeviceName, getRelayUrl, setRelayUrl,
+  getRelayToken, setRelayToken,
   getTailscaleIp, setTailscaleIp, getTrustedAutoReceive,
   setTrustedAutoReceive, getManualDevices, saveManualDevices,
   getHistory, getDeviceId
@@ -20,6 +21,7 @@ import { DiscoveredDevice } from '../protocol/Types';
 struct SettingsPage {
   @State deviceName: string = '';
   @State relayUrl: string = '';
+  @State relayToken: string = '';
   @State tailscaleIp: string = '';
   @State autoReceive: boolean = false;
   @State deviceId: string = '';
@@ -31,6 +33,7 @@ struct SettingsPage {
   aboutToAppear(): void {
     this.deviceName = getDeviceName();
     this.relayUrl = getRelayUrl();
+    this.relayToken = getRelayToken();
     this.tailscaleIp = getTailscaleIp();
     this.autoReceive = getTrustedAutoReceive();
     this.deviceId = getDeviceId();
@@ -113,12 +116,23 @@ struct SettingsPage {
               .fontSize(12)
               .fontColor('#888888')
               .width('100%')
-            TextInput({ text: this.relayUrl, placeholder: 'wss://censhare.arm.202237.xyz/ws' })
+            TextInput({ text: this.relayUrl, placeholder: 'wss://relay.example.com/ws' })
               .width('100%')
               .onChange((v: string) => {
                 this.relayUrl = v;
                 setRelayUrl(v);
               })
+            TextInput({ text: this.relayToken, placeholder: '中转口令（留空表示无口令）' })
+              .width('100%')
+              .type(InputType.Password)
+              .onChange((v: string) => {
+                this.relayToken = v;
+                setRelayToken(v);
+              })
+            Text('口令只存在本机，改完重启应用生效。')
+              .fontSize(12)
+              .fontColor('#888888')
+              .width('100%')
           }
           .width('100%')
           .padding(14)

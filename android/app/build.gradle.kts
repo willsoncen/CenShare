@@ -15,6 +15,26 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
+
+        // 中转地址与口令：只从构建环境变量读，代码里不写死真实地址和口令。
+        // RELAY_PUBLIC_URL：中转 HTTPS 根地址，如 https://relay.example.com；
+        //   读不到时用占位地址。RelayClient 连的是由它推导出的 wss://…/ws。
+        // RELAY_AUTH_TOKEN：中转口令（与服务端 RELAY_AUTH_TOKEN 一致）；
+        //   读不到时为空，连接时不带 token。发布构建时由 CI 从 Secret 注入。
+        val relayPublicUrl = System.getenv("RELAY_PUBLIC_URL")
+            ?.trim()?.trimEnd('/')?.takeIf { it.isNotEmpty() }
+            ?: "https://relay.example.com"
+        val relayWsUrl = relayPublicUrl
+            .replaceFirst(Regex("^https://"), "wss://")
+            .replaceFirst(Regex("^http://"), "ws://")
+            .let { if (it.endsWith("/ws")) it else "$it/ws" }
+        val relayToken = System.getenv("RELAY_AUTH_TOKEN")?.trim() ?: ""
+        buildConfigField("String", "RELAY_URL", "\"$relayWsUrl\"")
+        buildConfigField(
+            "String",
+            "RELAY_TOKEN",
+            "\"${relayToken.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+        )
     }
 
     buildTypes {
@@ -38,6 +58,7 @@ android {
 
     buildFeatures {
         viewBinding = true
+        buildConfig = true
     }
 }
 

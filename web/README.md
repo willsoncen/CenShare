@@ -6,7 +6,7 @@
 ## 文件
 
 - `index.html` — 单文件客户端（HTML + CSS + JS，无构建步骤），默认中转
-  `wss://censhare.arm.202237.xyz/ws` / `https://censhare.arm.202237.xyz`。
+  `wss://relay.example.com/ws` / `https://relay.example.com`。
 
 ## 在工作电脑上打开（二选一）
 

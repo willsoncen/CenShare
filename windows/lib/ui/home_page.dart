@@ -588,8 +588,8 @@ class _HomePageState extends State<HomePage> {
         TextField(
           controller: relayController,
           decoration: const InputDecoration(
-            labelText: 'Relay 地址（WSS）',
-            helperText: '默认公网中转 wss://censhare.arm.202237.xyz/ws；直连失败时走它',
+            labelText: 'Relay 地址',
+            helperText: '默认中转地址由编译时注入；直连失败时走它',
             border: OutlineInputBorder(),
           ),
           onSubmitted: (v) async {

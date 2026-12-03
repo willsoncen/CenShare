@@ -9,8 +9,8 @@
 
 | 项目 | 值 |
 |---|---|
-| 默认中转 | `wss://censhare.arm.202237.xyz/ws`（公网，NPM + HTTPS，2026-12-02 已上线） |
-| 中转 HTTP 根地址 | `https://censhare.arm.202237.xyz`（由 WSS 地址推导，**无端口**） |
+| 默认中转 | `wss://relay.example.com/ws`（公网，NPM + HTTPS，2026-12-02 已上线） |
+| 中转 HTTP 根地址 | `https://relay.example.com`（由 WSS 地址推导，**无端口**） |
 | 改了什么 | `lib/services/settings_service.dart` 默认地址由 `ws://127.0.0.1:3000/ws` 改成公网地址；`lib/protocol/transfer_manager.dart` 的 `_relayHttpUrl()` 修正了一个 bug：原来没显式端口时会补 `:3000`，公网 3000 并不对外暴露，补了反而连不上，现在无端口时不补；设置页提示文案与 `README.md` 同步更新 |
 | 未改的 | 局域网直连（53317）、Tailscale 手动添加、三层顺序、配对逻辑 |
 
@@ -51,10 +51,10 @@ flutter build windows --release   # 发布构建
    ```
 2. 打开 CenShare，标题栏应显示 **「中转：已连接」**。
    若显示「中转：未连接」：先确认电脑联网，再在浏览器打开
-   `https://censhare.arm.202237.xyz/health`，应返回 `{"ok":true,...}`；
+   `https://relay.example.com/health`，应返回 `{"ok":true,...}`；
    电脑上也可以直接测 WSS 是否通。
 3. 设置页确认：本机设备名（默认 `Windows`，可改）、Relay 地址已默认填好
-   `wss://censhare.arm.202237.xyz/ws`，不用手动改。
+   `wss://relay.example.com/ws`，不用手动改。
 4. （可选）装官方 Tailscale 客户端并加入同一 tailnet：
    Windows 就能拿到 100.x 地址，跨网时走 Tailscale 直连；不装也可以，
    跨网时走公网中转兜底。

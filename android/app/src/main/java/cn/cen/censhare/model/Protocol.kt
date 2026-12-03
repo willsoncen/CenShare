@@ -2,6 +2,7 @@ package cn.cen.censhare.model
 
 import android.content.Context
 import android.content.SharedPreferences
+import cn.cen.censhare.BuildConfig
 import java.util.UUID
 
 /**
@@ -20,9 +21,15 @@ object Protocol {
     const val MULTICAST_TTL = 1
     const val PAIR_CODE_TTL_MS = 10 * 60 * 1000L   // 配对码 10 分钟
     const val ONE_TIME_TOKEN_TTL_MS = 15 * 60 * 1000L // 一次性 Token 15 分钟
-    const val DEFAULT_RELAY_HOST = "censhare.arm.202237.xyz" // 公网中转（NPM + HTTPS，2026-12-02 已上线）
-    const val DEFAULT_RELAY_WS_URL = "wss://censhare.arm.202237.xyz/ws"
-    const val DEFAULT_RELAY_HTTP_URL = "https://censhare.arm.202237.xyz"
+    // 中转默认地址：来自构建时环境变量 RELAY_PUBLIC_URL（见 app/build.gradle.kts），
+    // 读不到时为占位地址 https://relay.example.com。代码里不写死真实中转地址。
+    val DEFAULT_RELAY_WS_URL: String = BuildConfig.RELAY_URL
+    val DEFAULT_RELAY_HTTP_URL: String = BuildConfig.RELAY_URL
+        .removeSuffix("/ws")
+        .replaceFirst("wss://", "https://")
+        .replaceFirst("ws://", "http://")
+    val DEFAULT_RELAY_HOST: String = BuildConfig.RELAY_URL
+        .removePrefix("wss://").removePrefix("ws://").removeSuffix("/ws")
 }
 
 /** 本机设备身份与设置（SharedPreferences 持久化） */
@@ -48,13 +55,13 @@ class DeviceRegistry(context: Context) {
     /** 默认设备名：按机型给 Pixel9Pro；用户可在设置里改 */
     private fun defaultDeviceName(): String = "Pixel9Pro"
 
-    /** Relay 地址，默认公网中转 wss://censhare.arm.202237.xyz/ws；用户可在设置里改 */
+    /** Relay 地址，默认 BuildConfig.RELAY_URL（构建环境变量 RELAY_PUBLIC_URL 推导）；用户可在设置里改 */
     var relayWsUrl: String
         get() = prefs.getString("relay_ws_url", Protocol.DEFAULT_RELAY_WS_URL)
             ?: Protocol.DEFAULT_RELAY_WS_URL
         set(value) { prefs.edit().putString("relay_ws_url", value).apply() }
 
-    /** Relay HTTPS 根地址，默认 https://censhare.arm.202237.xyz；由 relayWsUrl 推导或单独填 */
+    /** Relay HTTPS 根地址，默认由 BuildConfig.RELAY_URL 推导；由 relayWsUrl 推导或单独填 */
     var relayHttpUrl: String
         get() = prefs.getString("relay_http_url", Protocol.DEFAULT_RELAY_HTTP_URL)
             ?: Protocol.DEFAULT_RELAY_HTTP_URL

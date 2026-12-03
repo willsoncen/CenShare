@@ -24,12 +24,12 @@
 #   docker stop censhare-relay && docker rm censhare-relay
 #   docker run -d --name censhare-relay --restart unless-stopped \
 #     --network proxy-net -p 127.0.0.1:3000:3000 -p 100.67.229.47:3000:3000 \
-#     -e RELAY_PUBLIC_URL=https://censhare.arm.202237.xyz \
+#     -e RELAY_PUBLIC_URL=https://relay.example.com \
 #     -e PORT=3000 -e HOST=0.0.0.0 -e LOG_LEVEL=info censhare-relay:latest
-#   curl -s https://censhare.arm.202237.xyz/health
+#   curl -s https://relay.example.com/health
 #
 # 验证（部署后）：用网页版 Work-PC 与 Pixel 互发一个小文件，全程走中转应成功；
-#   再用 curl 验预检：curl -X OPTIONS -i https://censhare.arm.202237.xyz/relay/x \
+#   再用 curl 验预检：curl -X OPTIONS -i https://relay.example.com/relay/x \
 #     -H "Origin: https://example.com" -H "Access-Control-Request-Method: POST" \
 #     应看到 Access-Control-Allow-Origin: * 且 HTTP 204。
 --- a/src/index.ts

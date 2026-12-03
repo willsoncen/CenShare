@@ -27,9 +27,9 @@ export class AppState {
 
   static context: common.Context | null = null;
 
-  static initRelay(relayWsUrl: string, lanIp: string): void {
+  static initRelay(relayWsUrl: string, lanIp: string, relayToken: string = ''): void {
     if (!AppState.relay) {
-      AppState.relay = new RelayClient(relayWsUrl, lanIp);
+      AppState.relay = new RelayClient(relayWsUrl, lanIp, relayToken);
     }
   }
 

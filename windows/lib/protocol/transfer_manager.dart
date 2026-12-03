@@ -164,13 +164,15 @@ class TransferManager {
   }
 
   String _relayHttpUrl() {
-    // relayUrl 是 wss://host[:port]/ws，文件走 https://host[:port]。
+    // relayUrl 是 wss://host[:port]/ws，或注入的 https://host 根地址，
+    // 文件走 https://host[:port]。
     // 公网中转无显式端口时走默认 443，绝不能补 :3000——3000 只绑了
     // 127.0.0.1 与 Tailscale 内网，不对外暴露，补了反而连不上。
     final ws = settings.relayUrl;
     final uri = Uri.tryParse(ws);
-    if (uri == null) return '';
-    final scheme = uri.scheme == 'wss' ? 'https' : 'http';
+    if (uri == null || uri.host.isEmpty) return '';
+    final scheme =
+        (uri.scheme == 'wss' || uri.scheme == 'https') ? 'https' : 'http';
     return uri.hasPort ? '$scheme://${uri.host}:${uri.port}' : '$scheme://${uri.host}';
   }
 

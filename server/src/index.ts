@@ -20,6 +20,7 @@
 
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { createServer } from 'node:http';
+import type { IncomingMessage } from 'node:http';
 import { WebSocketServer, type WebSocket } from 'ws';
 import { DeviceRegistry } from './registry.js';
 import { RelayError, TransferManager } from './relay.js';
@@ -44,6 +45,10 @@ const RELAY_PUBLIC_URL =
 const DEVICE_TIMEOUT = Number(process.env.DEVICE_TIMEOUT_MS ?? DEVICE_TIMEOUT_MS);
 const TOKEN_TTL = Number(process.env.TOKEN_TTL_MS ?? TOKEN_TTL_MS);
 const PAIR_CODE_TTL = Number(process.env.PAIR_CODE_TTL_MS ?? PAIR_CODE_TTL_MS);
+// 中转口令（防蹭用）：只从环境变量 RELAY_AUTH_TOKEN 读，代码里绝不写死口令。
+// 设了：WebSocket 必须带 ?token=<口令>，不对或缺失就拒绝连接。
+// 没设：允许无口令连接（方便本地调试），但启动时打一条警告。
+const RELAY_AUTH_TOKEN = process.env.RELAY_AUTH_TOKEN ?? '';
 
 setLogLevel((process.env.LOG_LEVEL as 'debug' | 'info' | 'warn' | 'error') || 'info');
 
@@ -176,8 +181,23 @@ interface WsState {
   deviceId: string | null;
 }
 
-wss.on('connection', (ws: WebSocket) => {
+wss.on('connection', (ws: WebSocket, req: IncomingMessage) => {
   const state: WsState = { deviceId: null };
+
+  // 中转口令校验（?token=）：口令只比对，不记日志。
+  if (RELAY_AUTH_TOKEN) {
+    let supplied: string | null = null;
+    try {
+      supplied = new URL(req.url ?? '/', 'http://localhost').searchParams.get('token');
+    } catch {
+      supplied = null;
+    }
+    if (supplied !== RELAY_AUTH_TOKEN) {
+      log('warn', 'relay connection rejected: missing or wrong auth token');
+      ws.close(4403, 'relay auth required');
+      return;
+    }
+  }
 
   ws.on('message', (data: Buffer) => {
     let msg: Record<string, unknown>;
@@ -458,10 +478,17 @@ function requireRegistered(ws: WebSocket, state: WsState): boolean {
 // ---------------------------------------------------------------------------
 
 server.listen(PORT, HOST, () => {
+  if (!RELAY_AUTH_TOKEN) {
+    log(
+      'warn',
+      'RELAY_AUTH_TOKEN is not set — relay accepts unauthenticated connections (local debug only)',
+    );
+  }
   log('info', 'censhare-relay listening', {
     host: HOST,
     port: PORT,
     publicUrl: RELAY_PUBLIC_URL,
+    authEnabled: RELAY_AUTH_TOKEN !== '',
     protocolVersion: PROTOCOL_VERSION,
     deviceTimeoutMs: DEVICE_TIMEOUT,
     tokenTtlMs: TOKEN_TTL,

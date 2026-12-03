@@ -1,0 +1,69 @@
+# CenShare Windows 自动编译：在 windows-latest 上编出 Release 版，
+# 打包成 zip 做 artifact，并上传到当日 Release（与 Android 共用）。
+name: Build Windows
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'windows/**'
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    # 发 Release（创建 tag 对应的 Release 并上传文件）需要写 contents。
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+
+      - name: Install dependencies
+        working-directory: windows
+        run: flutter pub get
+
+      - name: Build Windows (release)
+        working-directory: windows
+        # 中转地址与口令只从 GitHub Secrets 读，经 --dart-define 编译进
+        # 应用（Dart 里用 String.fromEnvironment 读），绝不写死在仓库里。
+        # GitHub 会自动打码日志里的 Secret 值。
+        run: >
+          flutter build windows --release
+          --dart-define=RELAY_URL=${{ secrets.RELAY_PUBLIC_URL }}
+          --dart-define=RELAY_TOKEN=${{ secrets.RELAY_AUTH_TOKEN }}
+
+      - name: Zip Release output
+        working-directory: windows
+        run: >
+          Compress-Archive
+          -Path build/windows/x64/runner/Release
+          -DestinationPath CenShare-Windows.zip
+
+      - name: Upload Windows zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: CenShare-Windows
+          path: windows/CenShare-Windows.zip
+          if-no-files-found: error
+
+      # Release 约定：tag 为 v1.0-YYYYMMDD（UTC 日期），与 Android
+      # workflow 共用同一个 Release；不存在就创建，存在就追加/覆盖同名文件。
+      - name: Compute release tag
+        id: release-tag
+        shell: bash
+        run: echo "tag=v1.0-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish Windows zip to Release
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.release-tag.outputs.tag }}
+          name: CenShare ${{ steps.release-tag.outputs.tag }}
+          fail_on_unmatched_files: true
+          files: windows/CenShare-Windows.zip

@@ -76,7 +76,7 @@ flutter build windows --release   # 发布构建
 
 ## 如何运行
 
-1. 首次启动：应用在后台做三件事——向局域网组播发公告、监听 53317 端口收文件、连 Relay（默认 `wss://censhare.arm.202237.xyz/ws`，公网中转，2026-12-02 已上线）。
+1. 首次启动：应用在后台做三件事——向局域网组播发公告、监听 53317 端口收文件、连 Relay（默认 `wss://relay.example.com/ws`，公网中转，2026-12-02 已上线）。
 2. 发送：点「选择文件」（或把文件拖到窗口上）→ 在设备列表点一台设备的「发送」。
 3. 接收：对方发来文件时弹「接收 / 拒绝」；点接收后文件落到 `%USERPROFILE%\Downloads\`（下载根目录），文件名冲突自动加 `(1)`、`(2)`。
 4. 首次发送给一台设备需要先配对：由对方发起配对，你在弹出的对话框输入对方显示的 6 位配对码（10 分钟有效）；配对后双方互存信任，以后直接发送。
@@ -92,7 +92,7 @@ flutter build windows --release   # 发布构建
   ```
   只在「专用」网络放行即可；公用网络建议保持拦截，走 Tailscale 或中转。
 - **组播发现**：局域网发现用 UDP 组播 `224.0.0.167:53317`，TTL=1 不出子网。AP 隔离、访客网络、不同 VLAN 会挡住组播，此时自动降级到 Tailscale 手动添加或 Relay 发现。
-- **Relay 地址**：公网中转已上线：`https://censhare.arm.202237.xyz`（NPM + HTTPS），WSS 信令默认 `wss://censhare.arm.202237.xyz/ws`，Tailscale 内网地址 `http://100.67.229.47:3000` 仍可作备用（设置页可改）。Relay 未连接时，标题栏显示「中转：未连接」，局域网与 Tailscale 直连不受影响。
+- **Relay 地址**：公网中转已上线：`https://relay.example.com`（NPM + HTTPS），WSS 信令默认 `wss://relay.example.com/ws`，Tailscale 内网地址 `http://100.67.229.47:3000` 仍可作备用（设置页可改）。Relay 未连接时，标题栏显示「中转：未连接」，局域网与 Tailscale 直连不受影响。
 - **中转接收拉取未实现（重要）**：Windows 发文件走中转已实现，但**收文件走中转还没做**——接收服务只接直连两层（局域网 / Tailscale）。Pixel → Windows 跨网（直连都失败）时对方会一直等不到文件，这是已知缺口，不是网络问题。先在同一局域网下测 Pixel ↔ Windows（走直连），中转接收是 Phase 1.1 待办。
 - **Tailscale**：Windows 上装官方 Tailscale 客户端并加入同一 tailnet，即可用 100.x 直连；Tailscale 上组播不可靠，跨网发现靠手动添加或 Relay。
 

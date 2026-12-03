@@ -14,6 +14,7 @@ const STORE_NAME = 'censhare';
 const KEY_DEVICE_ID = 'deviceId';
 const KEY_DEVICE_NAME = 'deviceName';
 const KEY_RELAY_URL = 'relayUrl';
+const KEY_RELAY_TOKEN = 'relayToken';
 const KEY_TAILSCALE_IP = 'tailscaleIp';
 const KEY_TRUSTED_AUTO_RECEIVE = 'trustedAutoReceive';
 const KEY_MANUAL_DEVICES = 'manualDevices';
@@ -60,22 +61,36 @@ export function setDeviceName(name: string): void {
   store?.flush();
 }
 
-/** 默认中转（2026-12-02 已上线，NPM + HTTPS，Force SSL + WebSocket 已开） */
-export const DEFAULT_RELAY_WS_URL = 'wss://censhare.arm.202237.xyz/ws';
-export const DEFAULT_RELAY_HTTP_URL = 'https://censhare.arm.202237.xyz';
+/** 默认中转（占位地址；真实地址由用户在设置里填，不写死在代码里） */
+export const DEFAULT_RELAY_WS_URL = 'wss://relay.example.com/ws';
+export const DEFAULT_RELAY_HTTP_URL = 'https://relay.example.com';
 
 export function getRelayUrl(): string {
-  // 默认公网中转 wss://censhare.arm.202237.xyz/ws；用户可在设置里改。
+  // 默认占位地址 wss://relay.example.com/ws；用户可在设置里改。
   // 首次安装时 Preferences 里还没有值，返回默认值而非空串。
   return (store?.getSync(KEY_RELAY_URL, '') as string) || DEFAULT_RELAY_WS_URL;
 }
 
 export function getRelayHttpUrl(): string {
-  return DEFAULT_RELAY_HTTP_URL;
+  // 由 WS 地址推导：wss://host/ws → https://host（与用户填的地址保持一致）。
+  return getRelayUrl().replace('wss://', 'https://').replace('ws://', 'http://').replace(/\/ws$/, '');
 }
 
 export function setRelayUrl(url: string): void {
   store?.putSync(KEY_RELAY_URL, url);
+  store?.flush();
+}
+
+/**
+ * 中转口令（防蹭用）：只存在本机 Preferences 里，用户在设置页填，
+ * 代码里不写死。缺省为空，表示不带口令连接。
+ */
+export function getRelayToken(): string {
+  return (store?.getSync(KEY_RELAY_TOKEN, '') as string) || '';
+}
+
+export function setRelayToken(token: string): void {
+  store?.putSync(KEY_RELAY_TOKEN, token);
   store?.flush();
 }
 

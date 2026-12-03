@@ -13,7 +13,7 @@ import Want from '@ohos.app.ability.Want';
 import window from '@ohos.window';
 import { BusinessError } from '@ohos.base';
 import { AppState } from '../common/AppState';
-import { initStore, getRelayUrl, getDeviceId } from '../protocol/DeviceStore';
+import { initStore, getRelayUrl, getRelayToken, getDeviceId } from '../protocol/DeviceStore';
 import { DiscoveryManager } from '../protocol/DiscoveryManager';
 import { PendingShareFile } from '../protocol/Types';
 
@@ -33,7 +33,7 @@ export default class EntryAbility extends UIAbility {
 
     const relayUrl = getRelayUrl();
     if (relayUrl) {
-      AppState.initRelay(relayUrl, lanIp);
+      AppState.initRelay(relayUrl, lanIp, getRelayToken());
       AppState.relay?.onMessage((msg) => {
         if (msg.type === 'device_list') {
           AppState.discovery.mergeRelayDevices(msg.devices);

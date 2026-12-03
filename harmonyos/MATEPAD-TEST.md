@@ -13,7 +13,7 @@
 | SHA-256 | `ea68b88bfbfe20547b87b2db97764edccabf2899720b4ce97f18828092948660` |
 | 包名 / 版本 | `com.cen.censhare` / 1.0.0（versionCode 1000000），debug 版 |
 | 设备类型 | phone + tablet（MatePad 与 nova 14 Pro 均可） |
-| 内置中转 | `wss://censhare.arm.202237.xyz/ws` 与 `https://censhare.arm.202237.xyz`（已从编译产物字节码确认；无 localhost、无 100.67.229.47） |
+| 内置中转 | `wss://relay.example.com/ws` 与 `https://relay.example.com`（已从编译产物字节码确认；无 localhost、无 100.67.229.47） |
 | 签名状态 | **未签名**（构建时提示 `No signingConfig found for product default`；HAP 内无签名文件） |
 | 编译环境 | hvigor 5.17.2 + HarmonyOS SDK 5.0.5（API 17），ArkTS 编译 0 错误；仅 6 条已废弃 API 警告（`getLinkedInfo`/`ipAddress`、`PhotoViewPicker`，功能可用，见 README） |
 
@@ -73,9 +73,9 @@ hdc install -r CenShare-1.0.0-signed.hap   # 装签名后的 HAP（-r 覆盖安�
 
 1. 打开 CenShare，允许联网 / 读取媒体等权限。
 2. 首页应显示设备名（默认 `MatePad`，可在设置里改）与中转状态：
-   **确认不再显示「未连接中转」**——正常应为已连接 `wss://censhare.arm.202237.xyz/ws`。
+   **确认不再显示「未连接中转」**——正常应为已连接 `wss://relay.example.com/ws`。
    若仍显示未连接：检查 MatePad 是否联网，Relay 是否在线
-   （电脑上 `curl https://censhare.arm.202237.xyz/health` 应返回 `{"ok":true,...}`）。
+   （电脑上 `curl https://relay.example.com/health` 应返回 `{"ok":true,...}`）。
 3. **填本机 Tailscale IP（重要）**：HarmonyOS 应用读不到 ClashBox 里的 Tailscale
    地址，必须手动填一次：设置 → Tailscale IP → 填 MatePad 在 ClashBox/Tailscale
    里的 100.x 地址（在 ClashBox 的 Tailscale 出站里查看，或 Tailscale 管理页查看）。

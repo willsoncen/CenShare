@@ -1,7 +1,7 @@
 # CenShare Android — Pixel 9 Pro 测试清单
 
 > APK：`app-debug.apk`（见仓库根目录说明，debug 版，未签名发布版，仅供测试）
-> 默认中转：`https://censhare.arm.202237.xyz`（公网，NPM + HTTPS）
+> 默认中转：`https://relay.example.com`（公网，NPM + HTTPS）
 > 备用中转（Tailscale 内网）：`http://100.67.229.47:3000`
 > **Pixel 不进 Tailscale**：Google VPN 一直开着，和 Tailscale 冲突（二者同占 Android 的 VPN 位）。
 > Pixel 走：局域网直连（同一 WiFi 时）→ 公网中转。鸿蒙 / Windows 可走 Tailscale 直连。
@@ -13,12 +13,12 @@
 3. 打开 CenShare，允许通知权限（传输进度用）。
 4. 打开 **设置**，确认：
    - 设备名：`Pixel9Pro`（默认就是）
-   - 中转 WSS 地址：`wss://censhare.arm.202237.xyz/ws`（默认已填好，不用改）
-   - 中转 HTTPS 地址：`https://censhare.arm.202237.xyz`（默认已填好，不用改）
+   - 中转 WSS 地址：`wss://relay.example.com/ws`（默认已填好，不用改）
+   - 中转 HTTPS 地址：`https://relay.example.com`（默认已填好，不用改）
    - 我的 Tailscale IP：留空（Pixel 不进 Tailscale）
 5. 回主界面，看顶部中转状态是不是 **已连接中转**。
    - 如果显示“未连接中转”，先在 Pixel 浏览器打开
-     `https://censhare.arm.202237.xyz/health`，应返回
+     `https://relay.example.com/health`，应返回
      `{"ok":true,"service":"censhare-relay",...}`。
      浏览器能打开但 App 显示未连接 → 把 App 里的报错原样发回来。
 
@@ -26,7 +26,7 @@
 
 1. Pixel 不连家里 WiFi，用流量（或连一个和电脑/平板不同的 WiFi）。
 2. 打开 CenShare，主界面应显示 **已连接中转**。
-3. 在浏览器里打开 `https://censhare.arm.202237.xyz/health`，确认能返回 ok。
+3. 在浏览器里打开 `https://relay.example.com/health`，确认能返回 ok。
 
 ## 2. 测分享发送（Pixel → 另一台设备）
 
@@ -62,7 +62,7 @@
 - App 里显示的错误文字原样（截图最好）
 - 当时两台设备分别在什么网络（同一 WiFi / 不同 WiFi / 流量）
 - 中转状态显示什么（已连接 / 未连接 / 未配置）
-- 浏览器打开 `https://censhare.arm.202237.xyz/health` 的结果（截图或文字）
+- 浏览器打开 `https://relay.example.com/health` 的结果（截图或文字）
 
 ## 已知未做（不用报这些）
 
