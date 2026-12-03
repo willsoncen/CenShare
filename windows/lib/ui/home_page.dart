@@ -66,9 +66,25 @@ class _HomePageState extends State<HomePage> {
   /// 配对码弹框是否开着（_onPairCode 里设置）。
   bool _pairCodeDialogOpen = false;
 
+  /// 设置页的输入框控制器：必须作为 State 字段只建一次，
+  /// 不能在 _buildSettingsTab() 里每次重建都 new 一个。
+  /// 之前每次 setState 都会重建控制器并用 settings 里的旧值覆盖，
+  /// 用户在一个格子里输完、没按回车就去另一个格子按回车，
+  /// 回车触发的 setState 会把没保存的那个格子清空
+  ///（比如先填中转地址、再填口令按回车，地址就丢了）。
+  late final TextEditingController _settingsNameController;
+  late final TextEditingController _settingsRelayController;
+  late final TextEditingController _settingsRelayTokenController;
+
   @override
   void initState() {
     super.initState();
+    _settingsNameController =
+        TextEditingController(text: widget.settings.deviceName);
+    _settingsRelayController =
+        TextEditingController(text: widget.settings.relayUrl);
+    _settingsRelayTokenController =
+        TextEditingController(text: widget.settings.relayToken);
     widget.discovery.devicesStream.listen((devices) {
       if (!mounted) return;
       setState(() => _devices = devices);
@@ -566,12 +582,10 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildSettingsTab() {
-    final nameController =
-        TextEditingController(text: widget.settings.deviceName);
-    final relayController =
-        TextEditingController(text: widget.settings.relayUrl);
-    final relayTokenController =
-        TextEditingController(text: widget.settings.relayToken);
+    // 用 State 里的控制器（initState 建好，只建一次），不要在这里 new。
+    final nameController = _settingsNameController;
+    final relayController = _settingsRelayController;
+    final relayTokenController = _settingsRelayTokenController;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -595,7 +609,9 @@ class _HomePageState extends State<HomePage> {
             border: OutlineInputBorder(),
           ),
           onSubmitted: (v) async {
-            await widget.settings.setRelayUrl(v);
+            // 回车保存时把地址和口令一起存：用户可能先填地址、
+            // 再填口令按回车，只存口令会丢地址（之前就是这么丢的）。
+            await widget.settings.setRelayUrl(relayController.text.trim());
             await widget.relay.connect();
             setState(() {});
           },
@@ -610,6 +626,8 @@ class _HomePageState extends State<HomePage> {
             border: OutlineInputBorder(),
           ),
           onSubmitted: (v) async {
+            // 同上：一起存地址和口令，避免只存口令把地址丢了。
+            await widget.settings.setRelayUrl(relayController.text.trim());
             await widget.settings.setRelayToken(v);
             await widget.relay.connect();
             setState(() {});
@@ -672,6 +690,14 @@ class _HomePageState extends State<HomePage> {
       return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
     }
     return '${(bytes / 1024 / 1024 / 1024).toStringAsFixed(2)} GB';
+  }
+
+  @override
+  void dispose() {
+    _settingsNameController.dispose();
+    _settingsRelayController.dispose();
+    _settingsRelayTokenController.dispose();
+    super.dispose();
   }
 }
 
