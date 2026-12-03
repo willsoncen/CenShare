@@ -72,7 +72,7 @@ Future<void> _runApp() async {
   // 发现拿到本机地址后，补发给 Relay 注册（直连地址靠它分发）。
   discovery.localAddressesStream.listen(relay.updateAddresses);
   tailscale.statusStream.listen((st) {
-    unawaited(discovery.setEmbeddedTailscaleIp(st.ip));
+    unawaited(discovery.setEmbeddedTailscale(st.ip, st.proxyPort));
   });
 
   try {

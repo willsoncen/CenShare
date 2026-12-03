@@ -67,6 +67,18 @@ class ReceiverServer(
     }
 
     override fun serve(session: IHTTPSession): Response {
+        if (session.method == Method.GET && session.uri == "/identify") {
+            val reg = cn.cen.censhare.model.DeviceRegistry(appContext)
+            val json = JSONObject().apply {
+                put("deviceId", reg.deviceId)
+                put("deviceName", reg.deviceName)
+                put("platform", "android")
+                put("model", android.os.Build.MODEL)
+                put("osVersion", "Android ${android.os.Build.VERSION.RELEASE}")
+                put("appVersion", Protocol.VERSION)
+            }
+            return newFixedLengthResponse(Response.Status.OK, "application/json", json.toString())
+        }
         if (session.method != Method.POST || session.uri != "/transfer") {
             return newFixedLengthResponse(Response.Status.NOT_FOUND, "application/json",
                 JSONObject().apply { put("ok", false); put("error", "not_found") }.toString())

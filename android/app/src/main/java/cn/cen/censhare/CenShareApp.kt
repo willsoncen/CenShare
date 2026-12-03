@@ -44,8 +44,11 @@ class CenShareApp : Application() {
         tsnetBridge = TsnetBridge(this, registry)
         TsnetBridge.instance = tsnetBridge
         relayClient = RelayClient(this, registry)
-        tsnetBridge.onConnectedIp = { relayClient.refreshAddresses() }
         discovery = Discovery(this, registry, relayClient)
+        tsnetBridge.onConnectedIp = {
+            relayClient.refreshAddresses()
+            discovery.triggerTailscaleProbe()
+        }
         transferManager = TransferManager(this, relayClient)
         receiverServer = ReceiverServer(this)
         history = HistoryStore(this)

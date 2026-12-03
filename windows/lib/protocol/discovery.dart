@@ -27,8 +27,10 @@ class DiscoveryService {
   RawDatagramSocket? _socket;
   Timer? _announceTimer;
   Timer? _sweepTimer;
+  Timer? _tsProbeTimer;
 
   final Map<String, Device> _lanDevices = {};
+  final Map<String, Device> _tailscaleDevices = {};
   final Map<String, Device> _relayDevices = {};
   List<Device> _manualDevices = [];
 
@@ -43,6 +45,7 @@ class DiscoveryService {
 
   List<DeviceAddress> localAddresses = [];
   String? _embeddedTailscaleIp;
+  int? _tsnetProxyPort;
 
   bool get lanActive => _socket != null;
   String? get lanIp => localAddresses
@@ -60,15 +63,27 @@ class DiscoveryService {
         Timer.periodic(announceInterval, (_) => _announce());
     _sweepTimer = Timer.periodic(
         const Duration(seconds: 5), (_) => _sweepStale());
+    _tsProbeTimer = Timer.periodic(
+        const Duration(seconds: 10), (_) => unawaited(_probeTailscalePeers()));
     _emit();
   }
 
-  /// 内嵌 Tailscale 节点拿到 100.x IP 后注入，更新本机地址并触发 Relay 重新注册。
-  Future<void> setEmbeddedTailscaleIp(String? ip) async {
-    final next = (ip != null && ip.startsWith('100.')) ? ip : null;
-    if (next == _embeddedTailscaleIp) return;
-    _embeddedTailscaleIp = next;
-    await _detectLocalAddresses();
+  /// 内嵌 Tailscale 节点拿到 100.x IP 和本地代理端口后注入：
+  /// 更新本机地址触发 Relay 重注册，并立刻探测同 tailnet 下的 CenShare 设备。
+  Future<void> setEmbeddedTailscale(String? ip, int? proxyPort) async {
+    final nextIp = (ip != null && ip.startsWith('100.')) ? ip : null;
+    final changed = nextIp != _embeddedTailscaleIp;
+    _embeddedTailscaleIp = nextIp;
+    _tsnetProxyPort = proxyPort;
+    if (changed) {
+      await _detectLocalAddresses();
+    }
+    if (proxyPort != null && proxyPort > 0) {
+      unawaited(_probeTailscalePeers());
+    } else if (_tailscaleDevices.isNotEmpty) {
+      _tailscaleDevices.clear();
+      _emit();
+    }
   }
 
   /// 枚举本机网卡地址：非回环 IPv4。
@@ -207,7 +222,73 @@ class DiscoveryService {
         changed = true;
       }
     }
+    for (final id in _tailscaleDevices.keys.toList()) {
+      if (now.difference(_tailscaleDevices[id]!.lastSeen) > deviceTimeout) {
+        _tailscaleDevices.remove(id);
+        changed = true;
+      }
+    }
     if (changed) _emit();
+  }
+
+  Future<void> _probeTailscalePeers() async {
+    final port = _tsnetProxyPort;
+    if (port == null || port <= 0) return;
+
+    final directClient = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 2);
+    final proxyClient = HttpClient()
+      ..connectionTimeout = const Duration(seconds: 2)
+      ..findProxy = (_) => 'PROXY 127.0.0.1:$port';
+    try {
+      final req = await directClient
+          .getUrl(Uri.parse('http://127.0.0.1:$port/peers'))
+          .timeout(const Duration(seconds: 2));
+      final resp = await req.close().timeout(const Duration(seconds: 2));
+      if (resp.statusCode != 200) return;
+      final body = await resp.transform(utf8.decoder).join();
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      final peers = (json['peers'] as List? ?? const []).whereType<Map>();
+
+      var changed = false;
+      await Future.wait(peers.map((p) async {
+        final ip = p['ip'] as String? ?? '';
+        if (ip.isEmpty || ip == _embeddedTailscaleIp) return;
+        try {
+          final idReq = await proxyClient
+              .getUrl(Uri.parse('http://$ip:53317/identify'))
+              .timeout(const Duration(seconds: 2));
+          final idResp =
+              await idReq.close().timeout(const Duration(seconds: 2));
+          if (idResp.statusCode != 200) return;
+          final idBody = await idResp.transform(utf8.decoder).join();
+          final info = jsonDecode(idBody) as Map<String, dynamic>;
+          final deviceId = info['deviceId'] as String? ?? '';
+          if (deviceId.isEmpty || deviceId == settings.deviceId) return;
+          final d = Device(
+            deviceId: deviceId,
+            deviceName: info['deviceName'] as String? ?? ip,
+            platform: info['platform'] as String? ?? '',
+            model: info['model'] as String? ?? '',
+            addresses: [
+              DeviceAddress(kind: AddressKind.tailscale, ip: ip),
+            ],
+            online: true,
+            lastSeen: DateTime.now(),
+            source: DeviceSource.tailscale,
+          );
+          _tailscaleDevices[deviceId] = d;
+          changed = true;
+        } catch (_) {
+          // Peer might not be running CenShare; ignore.
+        }
+      }));
+      if (changed) _emit();
+    } catch (_) {
+    } finally {
+      directClient.close(force: true);
+      proxyClient.close(force: true);
+    }
   }
 
   /// 三路合并去重：同一 deviceId 只留一条，来源优先级
@@ -245,6 +326,9 @@ class DiscoveryService {
     for (final d in _manualDevices) {
       merge(d.copyWith(source: DeviceSource.manual));
     }
+    for (final d in _tailscaleDevices.values) {
+      merge(d);
+    }
     for (final d in _lanDevices.values) {
       merge(d);
     }
@@ -273,6 +357,7 @@ class DiscoveryService {
   Future<void> dispose() async {
     _announceTimer?.cancel();
     _sweepTimer?.cancel();
+    _tsProbeTimer?.cancel();
     _socket?.close();
     await _devicesController.close();
     await _localAddressesController.close();

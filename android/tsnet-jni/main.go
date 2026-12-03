@@ -365,6 +365,10 @@ func startHTTPProxy(ctx context.Context, srv *tsnet.Server) (*net.TCPAddr, error
 				handleConnect(w, r, srv)
 				return
 			}
+			if r.URL.Host == "" && r.URL.Path == "/peers" {
+				handlePeers(w, r, srv)
+				return
+			}
 			handleHTTPForward(w, r, transport)
 		}),
 	}
@@ -372,6 +376,49 @@ func startHTTPProxy(ctx context.Context, srv *tsnet.Server) (*net.TCPAddr, error
 		_ = httpSrv.Serve(ln)
 	}()
 	return ln.Addr().(*net.TCPAddr), nil
+}
+
+func handlePeers(w http.ResponseWriter, r *http.Request, srv *tsnet.Server) {
+	type peerInfo struct {
+		IP       string `json:"ip"`
+		Hostname string `json:"hostname"`
+		Online   bool   `json:"online"`
+	}
+	lc, err := srv.LocalClient()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	st, err := lc.Status(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	peers := make([]peerInfo, 0, len(st.Peer))
+	for _, p := range st.Peer {
+		if !p.Online {
+			continue
+		}
+		ip := ""
+		for _, addr := range p.TailscaleIPs {
+			if addr.Is4() {
+				ip = addr.String()
+				break
+			}
+		}
+		if ip == "" && len(p.TailscaleIPs) > 0 {
+			ip = p.TailscaleIPs[0].String()
+		}
+		if ip != "" {
+			peers = append(peers, peerInfo{
+				IP:       ip,
+				Hostname: p.HostName,
+				Online:   p.Online,
+			})
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{"peers": peers})
 }
 
 func handleConnect(w http.ResponseWriter, r *http.Request, srv *tsnet.Server) {

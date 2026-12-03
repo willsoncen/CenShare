@@ -37,6 +37,7 @@ class Discovery(
 
     private var multicastThread: Thread? = null
     private var announceThread: Thread? = null
+    private var tailscaleThread: Thread? = null
     private var running = false
 
     fun start() {
@@ -50,6 +51,7 @@ class Discovery(
         // A 路：组播收发
         startMulticastListener()
         startAnnounce()
+        startTailscaleProbe()
         pushUpdate()
     }
 
@@ -57,9 +59,19 @@ class Discovery(
         running = false
         multicastThread?.interrupt()
         announceThread?.interrupt()
+        tailscaleThread?.interrupt()
         multicastThread = null
         announceThread = null
+        tailscaleThread = null
         relayClient.disconnect()
+    }
+
+    fun triggerTailscaleProbe() {
+        if (!running) return
+        Thread { runCatching { probeTailscaleOnce() } }.apply {
+            isDaemon = true
+            start()
+        }
     }
 
     /** 当前合并去重后的设备列表（按在线、层级、名字排序） */
@@ -279,6 +291,86 @@ class Discovery(
                 try { lock?.release() } catch (_: Exception) { }
             }
         }.also { it.start() }
+    }
+
+    private fun startTailscaleProbe() {
+        tailscaleThread = Thread {
+            try {
+                while (running) {
+                    runCatching { probeTailscaleOnce() }
+                    Thread.sleep(10_000)
+                }
+            } catch (_: InterruptedException) {
+            }
+        }.apply {
+            name = "censhare-ts-probe"
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun probeTailscaleOnce() {
+        val proxyPort = TsnetBridge.instance?.currentProxyPort() ?: 0
+        if (proxyPort <= 0) return
+        val myTsIp = TsnetBridge.instance?.currentIp()
+
+        val directClient = okhttp3.OkHttpClient.Builder()
+            .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+        val proxyClient = okhttp3.OkHttpClient.Builder()
+            .proxy(java.net.Proxy(java.net.Proxy.Type.HTTP, java.net.InetSocketAddress("127.0.0.1", proxyPort)))
+            .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+            .readTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+
+        val peersReq = okhttp3.Request.Builder()
+            .url("http://127.0.0.1:$proxyPort/peers")
+            .build()
+        val peersJson = directClient.newCall(peersReq).execute().use { resp ->
+            if (!resp.isSuccessful) return
+            JSONObject(resp.body?.string() ?: return)
+        }
+        val arr = peersJson.optJSONArray("peers") ?: return
+        var changed = false
+        for (i in 0 until arr.length()) {
+            val p = arr.optJSONObject(i) ?: continue
+            val ip = p.optString("ip")
+            if (ip.isBlank() || ip == myTsIp) continue
+            runCatching {
+                val idReq = okhttp3.Request.Builder()
+                    .url("http://$ip:${Protocol.PORT}/identify")
+                    .build()
+                proxyClient.newCall(idReq).execute().use { idResp ->
+                    if (!idResp.isSuccessful) return@use
+                    val info = JSONObject(idResp.body?.string() ?: return@use)
+                    val deviceId = info.optString("deviceId")
+                    if (deviceId.isBlank() || deviceId == registry.deviceId) return@use
+                    val device = Device(
+                        deviceId = deviceId,
+                        deviceName = info.optString("deviceName").ifBlank { ip },
+                        platform = info.optString("platform", ""),
+                        model = info.optString("model", ""),
+                        osVersion = info.optString("osVersion", ""),
+                        appVersion = info.optString("appVersion", Protocol.VERSION),
+                        addresses = listOf(
+                            cn.cen.censhare.model.DeviceAddress(
+                                cn.cen.censhare.model.AddressKind.TAILSCALE,
+                                ip,
+                                Protocol.PORT,
+                            )
+                        ),
+                        online = true,
+                        lastSeenMs = System.currentTimeMillis(),
+                        source = DiscoverySource.TAILSCALE,
+                        paired = registry.isPaired(deviceId),
+                    )
+                    mergeDevice(device)
+                    changed = true
+                }
+            }
+        }
+        if (changed) pushUpdate()
     }
 
     companion object {

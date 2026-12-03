@@ -95,7 +95,16 @@ class ReceiveServer {
 
   Future<void> _handleRequest(HttpRequest request) async {
     try {
-      if (request.method == 'POST' &&
+      if (request.method == 'GET' && request.uri.path == '/identify') {
+        _reply(request, 200, {
+          'deviceId': settings.deviceId,
+          'deviceName': settings.deviceName,
+          'platform': 'windows',
+          'model': 'Windows PC',
+          'osVersion': 'Windows 11',
+          'appVersion': '1.0.0',
+        });
+      } else if (request.method == 'POST' &&
           request.uri.path == '/transfer') {
         await _handleChunk(request);
       } else {
