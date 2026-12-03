@@ -159,13 +159,26 @@ IslandBridge::IslandBridge(HWND window, HWND drop_hwnd,
   RevokeDragDrop(drop_hwnd_);
   const HRESULT reg_hr = RegisterDragDrop(drop_hwnd_, drop_target_);
   if (FAILED(reg_hr)) {
-    LogNative(L"IslandBridge RegisterDragDrop FAILED");
+    wchar_t buf[128];
+    swprintf_s(buf, L"IslandBridge RegisterDragDrop(drop_hwnd) FAILED hr=0x%08X",
+               static_cast<unsigned int>(reg_hr));
+    LogNative(buf);
     // Drag-and-drop unavailable: the island still works as a clickable
     // pill (opens the full window); dropping files just won't expand it.
     drop_target_->Release();
     drop_target_ = nullptr;
   } else {
     LogNative(L"IslandBridge RegisterDragDrop ok");
+    if (window_ != drop_hwnd_) {
+      RevokeDragDrop(window_);
+      const HRESULT win_hr = RegisterDragDrop(window_, drop_target_);
+      if (FAILED(win_hr)) {
+        wchar_t buf[128];
+        swprintf_s(buf, L"IslandBridge RegisterDragDrop(window) hr=0x%08X",
+                   static_cast<unsigned int>(win_hr));
+        LogNative(buf);
+      }
+    }
   }
   SetTimer(window_, kProximityTimerId, 100, nullptr);
 }
@@ -173,6 +186,9 @@ IslandBridge::IslandBridge(HWND window, HWND drop_hwnd,
 IslandBridge::~IslandBridge() {
   KillTimer(window_, kProximityTimerId);
   if (drop_target_ != nullptr) {
+    if (window_ != drop_hwnd_) {
+      RevokeDragDrop(window_);
+    }
     RevokeDragDrop(drop_hwnd_);
     drop_target_->Release();
     drop_target_ = nullptr;

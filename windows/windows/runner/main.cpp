@@ -1,5 +1,6 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <ole2.h>
 #include <windows.h>
 
 #include "flutter_window.h"
@@ -13,10 +14,10 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     CreateAndAttachConsole();
   }
 
-  // Initialize COM, so that it is available for use in the library and/or
-  // plugins.
-  ::CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-  LogNative(L"wWinMain enter, COM init ok");
+  // Initialize OLE (includes STA COM + OLE drag-and-drop / clipboard).
+  // RegisterDragDrop fails without OleInitialize.
+  ::OleInitialize(nullptr);
+  LogNative(L"wWinMain enter, OLE init ok");
 
   flutter::DartProject project(L"data");
   LogNative(L"DartProject created");
@@ -56,6 +57,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     ::DispatchMessage(&msg);
   }
 
-  ::CoUninitialize();
+  ::OleUninitialize();
   return EXIT_SUCCESS;
 }
