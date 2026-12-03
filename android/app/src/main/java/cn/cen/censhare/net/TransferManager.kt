@@ -32,6 +32,7 @@ import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * 传输管理器：发送方核心。
@@ -181,7 +182,7 @@ class TransferManager(
         val channel = Channel<Pair<Int, ByteArray>>(capacity = MAX_CONCURRENT_CHUNKS)
         val failed = AtomicBoolean(false)
         val sentBytes = AtomicLong(0L)
-        @Volatile var failError: String? = null
+        val failError = AtomicReference<String?>(null)
 
         val producer = launch(Dispatchers.IO) {
             try {
@@ -194,7 +195,7 @@ class TransferManager(
                     while (read < toRead) {
                         val n = stream.read(buf, read, toRead - read)
                         if (n < 0) {
-                            failError = "读取文件失败"
+                            failError.compareAndSet(null, "读取文件失败")
                             failed.set(true)
                             return@launch
                         }
@@ -216,7 +217,7 @@ class TransferManager(
                     if (failed.get()) break
                     val ok = postChunk(client, baseUrl, file, token, index, chunk, tier == TransferTier.RELAY)
                     if (!ok) {
-                        if (failError == null) failError = "第 ${index + 1} 块发送失败"
+                        failError.compareAndSet(null, "第 ${index + 1} 块发送失败")
                         failed.set(true)
                         break
                     }
@@ -231,7 +232,7 @@ class TransferManager(
         workers.awaitAll()
         producer.cancel()
         if (failed.get()) {
-            return@coroutineScope TransferResult(tier, false, failError ?: "发送失败")
+            return@coroutineScope TransferResult(tier, false, failError.get() ?: "发送失败")
         }
         // 全部块发完，通知 Relay 完成
         relayClient.notifyTransferDone(file.transferId, file.sha256, true)
