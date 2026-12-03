@@ -187,7 +187,11 @@ export class TransferManager {
     if (Date.now() > session.tokenExpiresMs) {
       throw new RelayError('token_expired', 'one-time token expired', 401);
     }
-    if (session.status !== 'accepted' && session.status !== 'relaying') {
+    if (
+      session.status !== 'accepted' &&
+      session.status !== 'relaying' &&
+      !(session.status === 'done' && session.pendingFrames.length > 0)
+    ) {
       throw new RelayError('transfer_not_found', `transfer ${transferId} is ${session.status}`, 409);
     }
     return session;
@@ -221,6 +225,17 @@ export class TransferManager {
     res.on('close', () => {
       if (session.receiverStream === res) session.receiverStream = null;
     });
+    if (session.status === 'done') {
+      try {
+        res.write(eofFrame());
+        res.end();
+      } catch {
+        // Receiver already gone.
+      }
+      session.receiverStream = null;
+      session.token = null;
+      this.sessions.delete(transferId);
+    }
     return session;
   }
 
@@ -321,6 +336,13 @@ export class TransferManager {
 
   private closeSession(session: TransferSession, status: 'done' | 'cancelled'): void {
     session.status = status;
+    if (status === 'done' && !session.receiverStream && session.pendingFrames.length > 0) {
+      log('info', 'transfer done before receiver stream attached, keeping queued frames', {
+        transferId: shortId(session.transferId),
+        queuedFrames: session.pendingFrames.length,
+      });
+      return;
+    }
     session.token = null; // one-time token is consumed
     session.pendingFrames = [];
     if (session.receiverStream) {

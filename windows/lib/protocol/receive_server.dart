@@ -172,19 +172,6 @@ class ReceiveServer {
       // 重发的块：幂等，直接回成功，不重复写。
       return null;
     }
-    // 临时文件：接收目录下的 .censhare-part，避免半成品被用户误打开。
-    final tempFile = await session.tempFile(null);
-    final raf = await tempFile.open(mode: FileMode.append);
-    try {
-      await raf.setPosition(chunkIndex * session.meta.chunkSize);
-      await raf.writeFrom(bytes);
-    } finally {
-      await raf.close();
-    }
-    session.receivedChunks.add(chunkIndex);
-    debugPrint(
-        '[CenShare RX] chunk $chunkIndex ok (${session.receivedChunks.length}/${session.meta.chunkCount}) transfer=${session.meta.transferId}');
-
     // 校验本块 SHA-256（协议 §5.1：逐块校验；这里校验块字节本身）。
     final chunkHash = sha256.convert(bytes).toString();
     if (session.chunkHashes.containsKey(chunkIndex) &&
@@ -193,6 +180,18 @@ class ReceiveServer {
       return 'checksum_mismatch';
     }
     session.chunkHashes[chunkIndex] = chunkHash;
+
+    // 临时文件放在接收目录下，避免跨盘 rename 失败；
+    // 通过 _ReceiveSession 串行写入（FileMode.write + setPosition），
+    // 避免 FileMode.append 在并发/乱序到达时忽略 setPosition 写错偏移。
+    final tempFile = await session.writeChunk(
+      receiveDir: settings.receiveDir,
+      offset: chunkIndex * session.meta.chunkSize,
+      bytes: bytes,
+    );
+    session.receivedChunks.add(chunkIndex);
+    debugPrint(
+        '[CenShare RX] chunk $chunkIndex ok (${session.receivedChunks.length}/${session.meta.chunkCount}) transfer=${session.meta.transferId}');
 
     if (session.receivedChunks.length >= session.meta.chunkCount) {
       debugPrint(
@@ -276,6 +275,7 @@ class ReceiveServer {
 
   Future<void> _finish(_ReceiveSession session, File tempFile,
       String headerSha256) async {
+    await session.closeWriter();
     final expected =
         headerSha256.isNotEmpty ? headerSha256 : session.meta.sha256;
     final actual = await _hashFile(tempFile);
@@ -294,14 +294,20 @@ class ReceiveServer {
 
     final destDir = Directory(settings.receiveDir);
     await destDir.create(recursive: true);
-    final dest = await _uniqueFile(
-        destDir, session.meta.fileName);
-    await tempFile.rename(dest.path);
+    final safeName = _sanitizeFileName(session.meta.fileName);
+    final dest = await _uniqueFile(destDir, safeName);
+    try {
+      await tempFile.rename(dest.path);
+    } on FileSystemException {
+      // 跨磁盘/卷时 rename 会失败，回退到复制再删临时文件。
+      await tempFile.copy(dest.path);
+      await tempFile.delete().catchError((_) => tempFile);
+    }
     debugPrint('[CenShare RX] saved to ${dest.path}');
 
     final entry = HistoryEntry(
       transferId: session.meta.transferId,
-      fileName: session.meta.fileName,
+      fileName: safeName,
       fileSize: session.meta.fileSize,
       peerName: session.fromDeviceName,
       direction: 'receive',
@@ -317,20 +323,27 @@ class ReceiveServer {
     onFileReceived?.call(entry);
   }
 
+  String _sanitizeFileName(String raw) {
+    final base = raw.split(RegExp(r'[/\\]')).last.trim();
+    if (base.isEmpty || base == '.' || base == '..') return 'censhare-file';
+    return base;
+  }
+
   String _tierForSender(String? ip) {
     if (ip == null) return 'lan';
     return ip.startsWith('100.') ? 'tailscale' : 'lan';
   }
 
   Future<File> _uniqueFile(Directory dir, String fileName) async {
-    var candidate = File('${dir.path}\\$fileName');
+    final sep = Platform.pathSeparator;
+    var candidate = File('${dir.path}$sep$fileName');
     if (!await candidate.exists()) return candidate;
     final dot = fileName.lastIndexOf('.');
     final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
     final ext = dot > 0 ? fileName.substring(dot) : '';
     var i = 1;
     while (await candidate.exists()) {
-      candidate = File('${dir.path}\\$stem($i)$ext');
+      candidate = File('${dir.path}$sep$stem($i)$ext');
       i++;
     }
     return candidate;
@@ -350,6 +363,9 @@ class ReceiveServer {
   }
 
   Future<void> stop() async {
+    for (final session in _sessions.values) {
+      await session.closeWriter();
+    }
     await _server?.close(force: true);
     _server = null;
   }
@@ -367,6 +383,8 @@ class _ReceiveSession {
   /// 实际走的层：直连时由发送方 IP 定（lan/tailscale），中转流置为 relay。
   String tier = 'lan';
   File? _tempFile;
+  RandomAccessFile? _raf;
+  Future<void> _writeChain = Future.value();
 
   _ReceiveSession({
     required this.meta,
@@ -376,9 +394,34 @@ class _ReceiveSession {
     required this.startedAt,
   });
 
-  Future<File> tempFile(String? headerFileName) async {
-    _tempFile ??= File(
-        '${Directory.systemTemp.path}\\censhare-${meta.transferId}.part');
-    return _tempFile!;
+  Future<File> writeChunk({
+    required String receiveDir,
+    required int offset,
+    required List<int> bytes,
+  }) {
+    final completer = Completer<File>();
+    _writeChain = _writeChain.then((_) async {
+      try {
+        if (_tempFile == null) {
+          final dir = Directory(receiveDir);
+          await dir.create(recursive: true);
+          _tempFile = File(
+              '${dir.path}${Platform.pathSeparator}.censhare-${meta.transferId}.part');
+          _raf = await _tempFile!.open(mode: FileMode.write);
+        }
+        await _raf!.setPosition(offset);
+        await _raf!.writeFrom(bytes);
+        completer.complete(_tempFile!);
+      } catch (e, st) {
+        completer.completeError(e, st);
+      }
+    });
+    return completer.future;
+  }
+
+  Future<void> closeWriter() async {
+    await _writeChain.catchError((_) {});
+    await _raf?.close();
+    _raf = null;
   }
 }

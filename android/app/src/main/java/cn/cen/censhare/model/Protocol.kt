@@ -73,6 +73,16 @@ class DeviceRegistry(context: Context) {
         get() = prefs.getString("tailscale_ip", "") ?: ""
         set(value) { prefs.edit().putString("tailscale_ip", value).apply() }
 
+    /** 是否启用内嵌 Tailscale（userspace tsnet，默认开） */
+    var tailscaleEnabled: Boolean
+        get() = prefs.getBoolean("tailscale_enabled", true)
+        set(value) { prefs.edit().putBoolean("tailscale_enabled", value).apply() }
+
+    /** 可选：内嵌 Tailscale Auth Key（留空则走浏览器登录一次） */
+    var tailscaleAuthKey: String
+        get() = prefs.getString("tailscale_auth_key", "") ?: ""
+        set(value) { prefs.edit().putString("tailscale_auth_key", value).apply() }
+
     /** 信任设备后自动接收（默认关：每次接收都要点“接收”） */
     var autoAcceptTrusted: Boolean
         get() = prefs.getBoolean("auto_accept_trusted", false)

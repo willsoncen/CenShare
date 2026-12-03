@@ -27,7 +27,7 @@ data class DeviceAddress(
         put("port", port)
     }
 
-    fun baseUrl(): String = "https://$ip:$port"
+    fun baseUrl(): String = "http://$ip:$port"
 
     companion object {
         fun fromJson(json: JSONObject): DeviceAddress = DeviceAddress(

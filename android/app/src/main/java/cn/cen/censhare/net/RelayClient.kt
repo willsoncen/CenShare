@@ -110,6 +110,10 @@ class RelayClient(
         connected.set(false)
     }
 
+    fun refreshAddresses() {
+        if (connected.get()) sendRegister()
+    }
+
     /** 注册本机（协议 §4.1） */
     private fun sendRegister() {
         val device = JSONObject().apply {

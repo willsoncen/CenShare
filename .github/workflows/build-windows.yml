@@ -42,6 +42,10 @@ jobs:
         working-directory: windows
         run: flutter build windows --release
 
+      - name: Build embedded Tailscale helper (tsnet)
+        working-directory: windows/tsnet-helper
+        run: go build -ldflags="-s -w" -o ../build/windows/x64/runner/Release/censhare-tsnet.exe .
+
       - name: Zip Release output
         working-directory: windows
         run: >

@@ -12,6 +12,7 @@ import 'protocol/transfer_manager.dart';
 import 'relay_client.dart';
 import 'services/history_service.dart';
 import 'services/settings_service.dart';
+import 'services/tailscale_service.dart';
 import 'ui/home_page.dart';
 import 'ui/island.dart';
 
@@ -56,12 +57,13 @@ void main() async {
 /// discovery.start() / relay.connect() 一旦抛未捕获异常，runApp 就到不了，
 /// 窗口永远不显示。现在每步都单独包住、记日志、继续往下走。
 Future<void> _runApp() async {
-  // 本地服务按顺序启动：设置 → Relay 信令 → 发现 → 接收服务。
+  // 本地服务按顺序启动：设置 → Relay 信令 → 发现 → 接收服务 → 内嵌 Tailscale。
   final settings = await SettingsService.load();
   final history = await HistoryService.load();
+  final tailscale = TailscaleService(settings);
   final relay = RelayClient(settings);
-  final transfers =
-      TransferManager(relay: relay, settings: settings, history: history);
+  final transfers = TransferManager(
+      relay: relay, settings: settings, history: history, tailscale: tailscale);
   final receiver =
       ReceiveServer(settings: settings, relay: relay, history: history);
   final discovery = DiscoveryService(settings);
@@ -69,6 +71,9 @@ Future<void> _runApp() async {
 
   // 发现拿到本机地址后，补发给 Relay 注册（直连地址靠它分发）。
   discovery.localAddressesStream.listen(relay.updateAddresses);
+  tailscale.statusStream.listen((st) {
+    unawaited(discovery.setEmbeddedTailscaleIp(st.ip));
+  });
 
   try {
     await discovery.start();
@@ -87,6 +92,8 @@ Future<void> _runApp() async {
     // 发现对方并发起发送（发送走出站连接，不需要监听端口）。
     await _logStartupError(e, st);
   }
+  // 内嵌 Tailscale 异步启动，不阻塞窗口首帧显示。
+  unawaited(tailscale.start());
 
   runApp(CenShareApp(
     settings: settings,
@@ -95,6 +102,7 @@ Future<void> _runApp() async {
     transfers: transfers,
     receiver: receiver,
     history: history,
+    tailscale: tailscale,
     bridge: bridge,
   ));
 }
@@ -106,6 +114,7 @@ class CenShareApp extends StatelessWidget {
   final TransferManager transfers;
   final ReceiveServer receiver;
   final HistoryService history;
+  final TailscaleService tailscale;
   final WindowBridge bridge;
 
   const CenShareApp({
@@ -116,6 +125,7 @@ class CenShareApp extends StatelessWidget {
     required this.transfers,
     required this.receiver,
     required this.history,
+    required this.tailscale,
     required this.bridge,
   });
 
@@ -135,6 +145,7 @@ class CenShareApp extends StatelessWidget {
         transfers: transfers,
         receiver: receiver,
         history: history,
+        tailscale: tailscale,
         bridge: bridge,
       ),
     );
@@ -160,6 +171,7 @@ class _Shell extends StatefulWidget {
   final TransferManager transfers;
   final ReceiveServer receiver;
   final HistoryService history;
+  final TailscaleService tailscale;
   final WindowBridge bridge;
 
   const _Shell({
@@ -169,6 +181,7 @@ class _Shell extends StatefulWidget {
     required this.transfers,
     required this.receiver,
     required this.history,
+    required this.tailscale,
     required this.bridge,
   });
 
@@ -770,6 +783,7 @@ class _ShellState extends State<_Shell> {
       discovery: widget.discovery,
       transfers: widget.transfers,
       history: widget.history,
+      tailscale: widget.tailscale,
       historyTick: _historyTick,
       onRequestSend: requestSend,
       onCollapseToIsland: _switchToIsland,

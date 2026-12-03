@@ -10,6 +10,7 @@ import '../protocol/transfer_manager.dart';
 import '../relay_client.dart';
 import '../services/history_service.dart';
 import '../services/settings_service.dart';
+import '../services/tailscale_service.dart';
 
 /// 完整窗口：设备列表 / 发送 / 接收 / 设置（中文 UI）。
 ///
@@ -30,6 +31,7 @@ class HomePage extends StatefulWidget {
   final DiscoveryService discovery;
   final TransferManager transfers;
   final HistoryService history;
+  final TailscaleService tailscale;
 
   /// 历史刷新信号：shell 收到/发完文件就 +1，这里听到就重读历史。
   final ValueNotifier<int> historyTick;
@@ -54,6 +56,7 @@ class HomePage extends StatefulWidget {
     required this.discovery,
     required this.transfers,
     required this.history,
+    required this.tailscale,
     required this.historyTick,
     required this.onRequestSend,
     required this.onCollapseToIsland,
@@ -455,6 +458,61 @@ class _HomePageState extends State<HomePage> {
           onChanged: (v) async {
             await widget.settings.setIslandEnabled(v);
             setState(() {});
+          },
+        ),
+        const Divider(),
+        const Text('内嵌 Tailscale（免装客户端）',
+            style: TextStyle(fontWeight: FontWeight.bold)),
+        const Text('内置 userspace 节点，不占系统 VPN；首次需浏览器授权一次或填 Auth Key。'),
+        StreamBuilder<TailscaleStatus>(
+          stream: widget.tailscale.statusStream,
+          initialData: widget.tailscale.status,
+          builder: (context, snap) {
+            final st = snap.data ?? widget.tailscale.status;
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                SwitchListTile(
+                  title: const Text('启用内嵌 Tailscale'),
+                  subtitle: Text('状态：${st.label}'),
+                  value: widget.settings.tailscaleEnabled,
+                  onChanged: (v) async {
+                    await widget.settings.setTailscaleEnabled(v);
+                    await widget.tailscale.start();
+                    setState(() {});
+                  },
+                ),
+                if (st.state == TailscaleState.needsAuth &&
+                    st.authUrl != null &&
+                    st.authUrl!.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 8),
+                    child: FilledButton.icon(
+                      icon: const Icon(Icons.open_in_browser),
+                      label: const Text('打开浏览器授权登录 Tailscale'),
+                      onPressed: () => Process.run(
+                        'rundll32',
+                        ['url.dll,FileProtocolHandler', st.authUrl!],
+                      ),
+                    ),
+                  ),
+                TextField(
+                  obscureText: true,
+                  decoration: InputDecoration(
+                    labelText: 'Tailscale Auth Key（可选）',
+                    hintText: widget.settings.tailscaleAuthKey.isEmpty
+                        ? '留空则走浏览器登录'
+                        : '已保存（输入新值按回车覆盖）',
+                    border: const OutlineInputBorder(),
+                  ),
+                  onSubmitted: (v) async {
+                    await widget.settings.setTailscaleAuthKey(v);
+                    await widget.tailscale.start();
+                    setState(() {});
+                  },
+                ),
+              ],
+            );
           },
         ),
         const Divider(),

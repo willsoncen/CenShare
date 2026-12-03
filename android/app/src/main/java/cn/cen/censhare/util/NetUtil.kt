@@ -50,11 +50,13 @@ object NetUtil {
         }
     }
 
-    /** 本机全部上报地址：局域网 + Tailscale（有则上报） */
+    /** 本机全部上报地址：局域网 + Tailscale（内嵌 tsnet 优先，其次系统接口/手填） */
     fun myAddresses(context: Context, manualTailscaleIp: String): List<DeviceAddress> {
         val list = mutableListOf<DeviceAddress>()
         lanIp(context)?.let { list += DeviceAddress(AddressKind.LAN, it) }
-        val ts = tailscaleIp() ?: manualTailscaleIp.ifBlank { null }
+        val ts = cn.cen.censhare.net.TsnetBridge.instance?.currentIp()
+            ?: tailscaleIp()
+            ?: manualTailscaleIp.ifBlank { null }
         ts?.let { list += DeviceAddress(AddressKind.TAILSCALE, it) }
         return list
     }

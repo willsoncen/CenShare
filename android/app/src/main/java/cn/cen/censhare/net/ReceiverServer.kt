@@ -102,7 +102,10 @@ class ReceiverServer(
         }
         return try {
             // 读请求体（原始字节）。不用 readNBytes（需 API 33+），手动按长度读满。
-            val contentLength = session.headers["content-length"]?.toLongOrNull() ?: 0L
+            val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
+            if (contentLength < 0 || contentLength > 2L * 1024 * 1024) {
+                return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
+            }
             val body = readFully(session.inputStream, contentLength)
             ingestChunk(transferId, headerIndex, body)
 
@@ -224,11 +227,12 @@ class ReceiverServer(
 
     /** 文件名冲突自动加 (1)、(2) 后缀 */
     private fun uniqueFile(dir: File, name: String): File {
-        var file = File(dir, name)
+        val safeName = File(name).name.ifBlank { "censhare-file" }
+        var file = File(dir, safeName)
         if (!file.exists()) return file
-        val dot = name.lastIndexOf('.')
-        val base = if (dot > 0) name.substring(0, dot) else name
-        val ext = if (dot > 0) name.substring(dot) else ""
+        val dot = safeName.lastIndexOf('.')
+        val base = if (dot > 0) safeName.substring(0, dot) else safeName
+        val ext = if (dot > 0) safeName.substring(dot) else ""
         var i = 1
         while (file.exists()) {
             file = File(dir, "$base ($i)$ext")

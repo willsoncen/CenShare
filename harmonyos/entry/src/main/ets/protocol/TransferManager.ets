@@ -104,7 +104,7 @@ export class TransferManager {
     // 第 1 层：局域网直连（3 秒超时）
     if (lanAddr) {
       this.onTierChange?.('lan');
-      const r = await this.uploadInChunks(filePath, meta, token, `https://${lanAddr.ip}:${lanAddr.port}/transfer`, 'lan', DIRECT_TIMEOUT_MS);
+      const r = await this.uploadInChunks(filePath, meta, token, `http://${lanAddr.ip}:${lanAddr.port}/transfer`, 'lan', DIRECT_TIMEOUT_MS);
       if (r.ok) {
         return this.finishOk(meta, target, 'lan');
       }
@@ -116,7 +116,7 @@ export class TransferManager {
     // 第 2 層：Tailscale 直连（3 秒超时）
     if (tsAddr) {
       this.onTierChange?.('tailscale');
-      const r = await this.uploadInChunks(filePath, meta, token, `https://${tsAddr.ip}:${tsAddr.port}/transfer`, 'tailscale', DIRECT_TIMEOUT_MS);
+      const r = await this.uploadInChunks(filePath, meta, token, `http://${tsAddr.ip}:${tsAddr.port}/transfer`, 'tailscale', DIRECT_TIMEOUT_MS);
       if (r.ok) {
         return this.finishOk(meta, target, 'tailscale');
       }

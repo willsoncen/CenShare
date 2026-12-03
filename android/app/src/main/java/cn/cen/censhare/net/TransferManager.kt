@@ -13,6 +13,11 @@ import cn.cen.censhare.util.HashUtil
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -21,8 +26,12 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.InputStream
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.UUID
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 传输管理器：发送方核心。
@@ -129,10 +138,18 @@ class TransferManager(
                 Log.i(TAG, "局域网直连失败，降级: ${r.error}")
             } ?: return TransferResult(TransferTier.LAN, false, "无法打开文件")
         }
-        // 2. Tailscale 直连
+        // 2. Tailscale 直连（优先走内嵌 tsnet 本地代理，与谷歌 VPN 共存）
         target.tailscaleAddress()?.let { addr ->
+            val proxyPort = TsnetBridge.instance?.currentProxyPort() ?: 0
+            val tsClient = if (proxyPort > 0) {
+                directClient.newBuilder()
+                    .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
+                    .build()
+            } else {
+                directClient
+            }
             context.contentResolver.openInputStream(uri)?.use { stream ->
-                val r = sendChunks(stream, file, token, addr.baseUrl(), TransferTier.TAILSCALE, directClient)
+                val r = sendChunks(stream, file, token, addr.baseUrl(), TransferTier.TAILSCALE, tsClient)
                 if (r.ok) return r
                 Log.i(TAG, "Tailscale 直连失败，降级: ${r.error}")
             } ?: return TransferResult(TransferTier.TAILSCALE, false, "无法打开文件")
@@ -152,7 +169,7 @@ class TransferManager(
         return TransferResult(TransferTier.UNKNOWN, false, "无法打开文件")
     }
 
-    /** 逐块 POST，chunkIndex 从 0 开始；任一块失败即整层失败（由上层降级） */
+    /** 4 路并发分块 POST，chunkIndex 从 0 开始；任一块失败即整层失败（由上层降级） */
     private suspend fun sendChunks(
         stream: InputStream,
         file: FileMeta,
@@ -160,63 +177,109 @@ class TransferManager(
         baseUrl: String,
         tier: TransferTier,
         client: OkHttpClient,
-    ): TransferResult {
-        val buf = ByteArray(Protocol.CHUNK_SIZE)
-        var sent = 0L
-        var index = 0
-        while (sent < file.fileSize) {
-            val toRead = minOf(Protocol.CHUNK_SIZE.toLong(), file.fileSize - sent).toInt()
-            var read = 0
-            while (read < toRead) {
-                val n = stream.read(buf, read, toRead - read)
-                if (n < 0) return TransferResult(tier, false, "读取文件失败")
-                read += n
+    ): TransferResult = coroutineScope {
+        val channel = Channel<Pair<Int, ByteArray>>(capacity = MAX_CONCURRENT_CHUNKS)
+        val failed = AtomicBoolean(false)
+        val sentBytes = AtomicLong(0L)
+        @Volatile var failError: String? = null
+
+        val producer = launch(Dispatchers.IO) {
+            try {
+                val buf = ByteArray(Protocol.CHUNK_SIZE)
+                var offset = 0L
+                var index = 0
+                while (offset < file.fileSize && !failed.get()) {
+                    val toRead = minOf(Protocol.CHUNK_SIZE.toLong(), file.fileSize - offset).toInt()
+                    var read = 0
+                    while (read < toRead) {
+                        val n = stream.read(buf, read, toRead - read)
+                        if (n < 0) {
+                            failError = "读取文件失败"
+                            failed.set(true)
+                            return@launch
+                        }
+                        read += n
+                    }
+                    channel.send(index to buf.copyOf(read))
+                    offset += read
+                    index++
+                }
+            } finally {
+                channel.close()
             }
-            val chunk = buf.copyOf(read)
-            val ok = postChunk(client, baseUrl, file, token, index, chunk)
-            if (!ok) return TransferResult(tier, false, "第 ${index + 1} 块发送失败")
-            sent += read
-            index++
-            val sentNow = sent
-            withContext(Dispatchers.Main) {
-                listener?.onProgress(file.transferId, sentNow, file.fileSize, tier)
+        }
+
+        val workerCount = minOf(MAX_CONCURRENT_CHUNKS, maxOf(1, file.chunkCount))
+        val workers = List(workerCount) {
+            async(Dispatchers.IO) {
+                for ((index, chunk) in channel) {
+                    if (failed.get()) break
+                    val ok = postChunk(client, baseUrl, file, token, index, chunk, tier == TransferTier.RELAY)
+                    if (!ok) {
+                        if (failError == null) failError = "第 ${index + 1} 块发送失败"
+                        failed.set(true)
+                        break
+                    }
+                    val sentNow = sentBytes.addAndGet(chunk.size.toLong())
+                    withContext(Dispatchers.Main) {
+                        listener?.onProgress(file.transferId, sentNow, file.fileSize, tier)
+                    }
+                }
             }
+        }
+
+        workers.awaitAll()
+        producer.cancel()
+        if (failed.get()) {
+            return@coroutineScope TransferResult(tier, false, failError ?: "发送失败")
         }
         // 全部块发完，通知 Relay 完成
         relayClient.notifyTransferDone(file.transferId, file.sha256, true)
-        return TransferResult(tier, true, null)
+        TransferResult(tier, true, null)
     }
 
-    /** 单块 POST（协议 §5.1 / §5.2） */
-    private fun postChunk(
+    /** 单块 POST（协议 §5.1 / §5.2），Relay 遇 503 receiver_not_ready 时短暂退避重试 */
+    private suspend fun postChunk(
         client: OkHttpClient,
         baseUrl: String,
         file: FileMeta,
         token: String,
         chunkIndex: Int,
         chunk: ByteArray,
+        retryOn503: Boolean,
     ): Boolean {
         val sep = if (baseUrl.contains("?")) "&" else "?"
         val url = "$baseUrl${sep}transferId=${file.transferId}&token=$token&chunkIndex=$chunkIndex"
-        val body = chunk.toRequestBody("application/octet-stream".toMediaType())
-        val request = Request.Builder()
-            .url(url)
-            .post(body)
-            .header("X-CenShare-Chunk-Index", chunkIndex.toString())
-            .header("X-CenShare-Chunk-Count", file.chunkCount.toString())
-            .header("X-CenShare-File-Sha256", file.sha256)
-            .build()
-        return try {
-            client.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) return false
-                val json = runCatching { JSONObject(resp.body?.string() ?: "") }.getOrNull()
-                json?.optBoolean("ok", false) == true &&
-                    json.optInt("chunkIndex", -1) == chunkIndex
+        val maxAttempts = if (retryOn503) 20 else 1
+        for (attempt in 0 until maxAttempts) {
+            val body = chunk.toRequestBody("application/octet-stream".toMediaType())
+            val request = Request.Builder()
+                .url(url)
+                .post(body)
+                .header("X-CenShare-Chunk-Index", chunkIndex.toString())
+                .header("X-CenShare-Chunk-Count", file.chunkCount.toString())
+                .header("X-CenShare-File-Sha256", file.sha256)
+                .build()
+            val outcome = try {
+                client.newCall(request).execute().use { resp ->
+                    if (resp.code == 503 && retryOn503) {
+                        null // retry
+                    } else if (!resp.isSuccessful) {
+                        false
+                    } else {
+                        val json = runCatching { JSONObject(resp.body?.string() ?: "") }.getOrNull()
+                        json?.optBoolean("ok", false) == true &&
+                            json.optInt("chunkIndex", -1) == chunkIndex
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "块 $chunkIndex 发送失败: ${e.message}")
+                false
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "块 $chunkIndex 发送失败: ${e.message}")
-            false
+            if (outcome != null) return outcome
+            delay(300)
         }
+        return false
     }
 
     private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
@@ -235,5 +298,6 @@ class TransferManager(
 
     companion object {
         private const val TAG = "TransferManager"
+        private const val MAX_CONCURRENT_CHUNKS = 4
     }
 }

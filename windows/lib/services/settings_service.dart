@@ -20,6 +20,8 @@ class SettingsService {
   static const _kReceiveDir = 'receive_dir';
   static const _kIslandPosition = 'island_position';
   static const _kIslandEnabled = 'island_enabled';
+  static const _kTailscaleEnabled = 'tailscale_enabled';
+  static const _kTailscaleAuthKey = 'tailscale_auth_key';
 
   /// 默认 Relay 地址：空串。服务器信息缺省就是空白，用户在设置里
   /// 自己填中转根地址（形如 https://host），存在本地设置里。
@@ -175,4 +177,16 @@ class SettingsService {
 
   Future<void> setIslandEnabled(bool value) =>
       _prefs.setBool(_kIslandEnabled, value);
+
+  /// 是否启用内嵌 Tailscale（userspace tsnet，默认开）。
+  bool get tailscaleEnabled => _prefs.getBool(_kTailscaleEnabled) ?? true;
+
+  Future<void> setTailscaleEnabled(bool value) =>
+      _prefs.setBool(_kTailscaleEnabled, value);
+
+  /// 可选：Tailscale 可复用 Auth Key（留空则走浏览器 URL 登录一次，state 持久化）。
+  String get tailscaleAuthKey => _prefs.getString(_kTailscaleAuthKey) ?? '';
+
+  Future<void> setTailscaleAuthKey(String key) =>
+      _prefs.setString(_kTailscaleAuthKey, key.trim());
 }

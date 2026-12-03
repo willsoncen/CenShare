@@ -9,6 +9,7 @@ import '../models/device.dart';
 import '../relay_client.dart';
 import '../services/history_service.dart';
 import '../services/settings_service.dart';
+import '../services/tailscale_service.dart';
 
 /// 传输进度回调。
 class TransferProgress {
@@ -49,6 +50,7 @@ class TransferManager {
   final RelayClient relay;
   final SettingsService settings;
   final HistoryService history;
+  final TailscaleService? tailscale;
 
   final _progressController =
       StreamController<TransferProgress>.broadcast();
@@ -62,6 +64,7 @@ class TransferManager {
     required this.relay,
     required this.settings,
     required this.history,
+    this.tailscale,
   }) {
     relay.acceptStream.listen((accept) {
       _pendingAccepts.remove(accept.transferId)?.complete(accept);
@@ -240,7 +243,9 @@ class TransferManager {
     return TransferTier.relay;
   }
 
-  /// 直连一层：逐块 POST，任一块失败（超时 / 非 200 / 校验失败）即整层失败，
+  static const int _maxConcurrentChunks = 4;
+
+  /// 直连一层：4 路并发分块 POST，任一块失败（超时 / 非 200 / 校验失败）即整层失败，
   /// 由上层降级到下一层。单块失败不重试本层——按协议 §5，降级比重试优先。
   Future<bool> _tryDirect({
     required File file,
@@ -251,36 +256,44 @@ class TransferManager {
   }) async {
     final client = HttpClient();
     client.connectionTimeout = directTimeout;
+    client.maxConnectionsPerHost = _maxConcurrentChunks;
+    if (tier == TransferTier.tailscale) {
+      final proxyPort = tailscale?.proxyPort;
+      if (proxyPort != null) {
+        client.findProxy = (_) => 'PROXY 127.0.0.1:$proxyPort';
+      }
+    }
     try {
       final raf = await file.open();
       try {
-        for (var i = 0; i < meta.chunkCount; i++) {
-          final chunk = await _readChunk(raf, i, meta.chunkSize);
-          final uri = Uri.parse(
-              'http://${address.ip}:${address.port}/transfer'
-              '?transferId=${meta.transferId}&token=$token&chunkIndex=$i');
-          final request = await client
-              .postUrl(uri)
-              .timeout(directTimeout);
-          // 必须显式写 Content-Length：不写时 Dart 默认用 chunked 编码，
-          // 对方 NanoHTTPD 读不到 Content-Length 会认为 body 是空的，
-          // 收到的文件是 0 字节，SHA 校验报 checksum_mismatch。
-          request.contentLength = chunk.length;
-          request.headers.set('Content-Type', 'application/octet-stream');
-          request.headers.set('X-CenShare-Chunk-Index', '$i');
-          request.headers
-              .set('X-CenShare-Chunk-Count', '${meta.chunkCount}');
-          request.headers.set('X-CenShare-File-Sha256', meta.sha256);
-          request.add(chunk);
-          final response =
-              await request.close().timeout(directTimeout);
-          final body = await response.transform(utf8.decoder).join();
-          if (response.statusCode != 200) return false;
-          final json = jsonDecode(body) as Map<String, dynamic>;
-          if (json['ok'] != true) return false;
-          _emit(meta.transferId, i + 1, tier, 'sending', totalChunks: meta.chunkCount);
-        }
-        return true;
+        return await _uploadChunksConcurrently(
+          raf: raf,
+          meta: meta,
+          tier: tier,
+          uploadOne: (index, chunk) async {
+            final uri = Uri.parse(
+                'http://${address.ip}:${address.port}/transfer'
+                '?transferId=${meta.transferId}&token=$token&chunkIndex=$index');
+            final request = await client
+                .postUrl(uri)
+                .timeout(directTimeout);
+            // 必须显式写 Content-Length：不写时 Dart 默认用 chunked 编码，
+            // 对方 NanoHTTPD 读不到 Content-Length 会认为 body 是空的。
+            request.contentLength = chunk.length;
+            request.headers.set('Content-Type', 'application/octet-stream');
+            request.headers.set('X-CenShare-Chunk-Index', '$index');
+            request.headers
+                .set('X-CenShare-Chunk-Count', '${meta.chunkCount}');
+            request.headers.set('X-CenShare-File-Sha256', meta.sha256);
+            request.add(chunk);
+            final response =
+                await request.close().timeout(directTimeout);
+            final body = await response.transform(utf8.decoder).join();
+            if (response.statusCode != 200) return false;
+            final json = jsonDecode(body) as Map<String, dynamic>;
+            return json['ok'] == true;
+          },
+        );
       } finally {
         await raf.close();
       }
@@ -291,7 +304,8 @@ class TransferManager {
     }
   }
 
-  /// 中转：逐块 POST 到 Relay，单块 30 秒超时（协议 §2）。
+  /// 中转：4 路并发分块 POST 到 Relay，单块 30 秒超时（协议 §2）。
+  /// 遇到 503 receiver_not_ready（接收方尚未连上流）时短暂退避重试，避免大/多块并发误判失败。
   Future<bool> _tryRelay({
     required File file,
     required TransferFileMeta meta,
@@ -300,37 +314,46 @@ class TransferManager {
   }) async {
     final client = HttpClient();
     client.connectionTimeout = relayChunkTimeout;
+    client.maxConnectionsPerHost = _maxConcurrentChunks;
     try {
       final raf = await file.open();
       try {
-        for (var i = 0; i < meta.chunkCount; i++) {
-          final chunk = await _readChunk(raf, i, meta.chunkSize);
-          final uri = Uri.parse(
-              '$relayUrl/relay/${meta.transferId}'
-              '?token=$token&chunkIndex=$i');
-          final request = await client
-              .postUrl(uri)
-              .timeout(relayChunkTimeout);
-          // 同上：显式 Content-Length，避免 chunked 编码。
-          request.contentLength = chunk.length;
-          request.headers.set('Content-Type', 'application/octet-stream');
-          request.headers.set('X-CenShare-Chunk-Index', '$i');
-          request.headers
-              .set('X-CenShare-Chunk-Count', '${meta.chunkCount}');
-          request.headers.set('X-CenShare-File-Sha256', meta.sha256);
-          request.add(chunk);
-          final response = await request
-              .close()
-              .timeout(relayChunkTimeout);
-          final body = await response.transform(utf8.decoder).join();
-          debugPrint(
-              '[CenShare TX] relay chunk $i POST ${response.statusCode} $body');
-          if (response.statusCode != 200) return false;
-          final json = jsonDecode(body) as Map<String, dynamic>;
-          if (json['ok'] != true) return false;
-          _emit(meta.transferId, i + 1, TransferTier.relay, 'sending', totalChunks: meta.chunkCount);
-        }
-        return true;
+        return await _uploadChunksConcurrently(
+          raf: raf,
+          meta: meta,
+          tier: TransferTier.relay,
+          uploadOne: (index, chunk) async {
+            final uri = Uri.parse(
+                '$relayUrl/relay/${meta.transferId}'
+                '?token=$token&chunkIndex=$index');
+            for (var attempt = 0; attempt < 20; attempt++) {
+              final request = await client
+                  .postUrl(uri)
+                  .timeout(relayChunkTimeout);
+              request.contentLength = chunk.length;
+              request.headers.set('Content-Type', 'application/octet-stream');
+              request.headers.set('X-CenShare-Chunk-Index', '$index');
+              request.headers
+                  .set('X-CenShare-Chunk-Count', '${meta.chunkCount}');
+              request.headers.set('X-CenShare-File-Sha256', meta.sha256);
+              request.add(chunk);
+              final response = await request
+                  .close()
+                  .timeout(relayChunkTimeout);
+              final body = await response.transform(utf8.decoder).join();
+              debugPrint(
+                  '[CenShare TX] relay chunk $index POST ${response.statusCode} $body');
+              if (response.statusCode == 503) {
+                await Future.delayed(const Duration(milliseconds: 300));
+                continue;
+              }
+              if (response.statusCode != 200) return false;
+              final json = jsonDecode(body) as Map<String, dynamic>;
+              return json['ok'] == true;
+            }
+            return false;
+          },
+        );
       } finally {
         await raf.close();
       }
@@ -340,6 +363,56 @@ class TransferManager {
     } finally {
       client.close(force: true);
     }
+  }
+
+  /// 并发分块上传调度：最多 _maxConcurrentChunks 个 worker 同时在飞，
+  /// 串行读文件避免 RandomAccessFile.setPosition 竞态，任一块失败立即中止其余块。
+  Future<bool> _uploadChunksConcurrently({
+    required RandomAccessFile raf,
+    required TransferFileMeta meta,
+    required TransferTier tier,
+    required Future<bool> Function(int index, List<int> chunk) uploadOne,
+  }) async {
+    var nextIndex = 0;
+    var completed = 0;
+    var failed = false;
+    Future<void> readLock = Future.value();
+
+    Future<List<int>> readLocked(int idx) {
+      final c = Completer<List<int>>();
+      readLock = readLock.then((_) async {
+        try {
+          c.complete(await _readChunk(raf, idx, meta.chunkSize));
+        } catch (e, st) {
+          c.completeError(e, st);
+        }
+      });
+      return c.future;
+    }
+
+    Future<void> worker() async {
+      while (!failed) {
+        final idx = nextIndex;
+        if (idx >= meta.chunkCount) return;
+        nextIndex++;
+        final chunk = await readLocked(idx);
+        if (failed) return;
+        final ok = await uploadOne(idx, chunk);
+        if (!ok) {
+          failed = true;
+          return;
+        }
+        completed++;
+        _emit(meta.transferId, completed, tier, 'sending',
+            totalChunks: meta.chunkCount);
+      }
+    }
+
+    final workerCount = meta.chunkCount < _maxConcurrentChunks
+        ? meta.chunkCount
+        : _maxConcurrentChunks;
+    await Future.wait(List.generate(workerCount, (_) => worker()));
+    return !failed;
   }
 
   Future<List<int>> _readChunk(

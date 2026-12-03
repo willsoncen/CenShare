@@ -79,6 +79,37 @@
             android:maxLines="1" />
 
         <CheckBox
+            android:id="@+id/cb_tsnet_enabled"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:text="启用内嵌 Tailscale（免装客户端，与谷歌 VPN 共存）" />
+
+        <TextView
+            android:id="@+id/tv_tsnet_status"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="内嵌 Tailscale：未连接"
+            android:textSize="13sp" />
+
+        <Button
+            android:id="@+id/btn_tsnet_auth"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="打开浏览器授权登录 Tailscale"
+            android:visibility="gone" />
+
+        <EditText
+            android:id="@+id/et_tsnet_auth_key"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="Tailscale Auth Key（可选，留空走浏览器登录）"
+            android:inputType="textPassword"
+            android:maxLines="1" />
+
+        <CheckBox
             android:id="@+id/cb_auto_accept"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

@@ -42,6 +42,7 @@ class DiscoveryService {
       _localAddressesController.stream;
 
   List<DeviceAddress> localAddresses = [];
+  String? _embeddedTailscaleIp;
 
   DiscoveryService(this.settings);
 
@@ -56,10 +57,19 @@ class DiscoveryService {
     _emit();
   }
 
+  /// 内嵌 Tailscale 节点拿到 100.x IP 后注入，更新本机地址并触发 Relay 重新注册。
+  Future<void> setEmbeddedTailscaleIp(String? ip) async {
+    final next = (ip != null && ip.startsWith('100.')) ? ip : null;
+    if (next == _embeddedTailscaleIp) return;
+    _embeddedTailscaleIp = next;
+    await _detectLocalAddresses();
+  }
+
   /// 枚举本机网卡地址：非回环 IPv4。
   /// 100.x 段识别为 Tailscale 地址，其余私网段识别为局域网地址。
   Future<void> _detectLocalAddresses() async {
     final addrs = <DeviceAddress>[];
+    final seenIps = <String>{};
     try {
       final interfaces = await NetworkInterface.list(
         includeLoopback: false,
@@ -69,14 +79,22 @@ class DiscoveryService {
         for (final addr in iface.addresses) {
           final ip = addr.address;
           if (ip.startsWith('100.')) {
-            addrs.add(DeviceAddress(kind: AddressKind.tailscale, ip: ip));
+            if (seenIps.add(ip)) {
+              addrs.add(DeviceAddress(kind: AddressKind.tailscale, ip: ip));
+            }
           } else if (_isPrivateLan(ip)) {
-            addrs.add(DeviceAddress(kind: AddressKind.lan, ip: ip));
+            if (seenIps.add(ip)) {
+              addrs.add(DeviceAddress(kind: AddressKind.lan, ip: ip));
+            }
           }
         }
       }
     } catch (_) {
       // 网卡枚举失败不致命：组播与 Relay 仍可工作，只是直连地址缺失。
+    }
+    if (_embeddedTailscaleIp != null && seenIps.add(_embeddedTailscaleIp!)) {
+      addrs.add(DeviceAddress(
+          kind: AddressKind.tailscale, ip: _embeddedTailscaleIp!));
     }
     localAddresses = addrs;
     _localAddressesController.add(List.unmodifiable(addrs));
