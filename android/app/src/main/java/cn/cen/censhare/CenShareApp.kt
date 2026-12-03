@@ -31,6 +31,15 @@ class CenShareApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val sw = java.io.StringWriter()
+                throwable.printStackTrace(java.io.PrintWriter(sw))
+                java.io.File(filesDir, "last-crash.txt").writeText(sw.toString())
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
         registry = DeviceRegistry(this)
         tsnetBridge = TsnetBridge(this, registry)
         TsnetBridge.instance = tsnetBridge
@@ -40,6 +49,13 @@ class CenShareApp : Application() {
         transferManager = TransferManager(this, relayClient)
         receiverServer = ReceiverServer(this)
         history = HistoryStore(this)
-        tsnetBridge.start()
+        Thread {
+            runCatching { Thread.sleep(500) }
+            runCatching { tsnetBridge.start() }
+        }.apply {
+            name = "censhare-tsnet-boot"
+            isDaemon = true
+            start()
+        }
     }
 }

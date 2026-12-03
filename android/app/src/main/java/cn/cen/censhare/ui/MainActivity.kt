@@ -65,6 +65,19 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         app = application as CenShareApp
 
+        val crashFile = java.io.File(filesDir, "last-crash.txt")
+        if (crashFile.exists()) {
+            val trace = runCatching { crashFile.readText() }.getOrNull()
+            crashFile.delete()
+            if (!trace.isNullOrBlank()) {
+                AlertDialog.Builder(this)
+                    .setTitle("上次运行异常详情")
+                    .setMessage(trace.take(3000))
+                    .setPositiveButton("确定", null)
+                    .show()
+            }
+        }
+
         requestNotificationPermission()
 
         // 本机信息

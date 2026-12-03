@@ -98,6 +98,11 @@ func Java_cn_cen_censhare_net_TsnetBridge_nativeSetInterfaces(
 	jJson C.jstring,
 ) {
 	_ = obj
+	defer func() {
+		if r := recover(); r != nil {
+			setSnap(statusSnapshot{State: "error", Error: fmt.Sprintf("iface panic: %v", r)})
+		}
+	}()
 	cJson := C.getJString(env, jJson)
 	if cJson == nil {
 		return
@@ -121,7 +126,7 @@ func Java_cn_cen_censhare_net_TsnetBridge_nativeSetInterfaces(
 		if d.Multicast {
 			flags |= net.FlagMulticast
 		}
-		var altAddrs []net.Addr
+		altAddrs := make([]net.Addr, 0, len(d.Addrs))
 		for _, a := range d.Addrs {
 			if p, err := netip.ParsePrefix(a); err == nil {
 				ip := net.IP(p.Addr().AsSlice())
@@ -242,6 +247,11 @@ func stopInternal() {
 }
 
 func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string, forwardPort int) {
+	defer func() {
+		if r := recover(); r != nil {
+			setSnap(statusSnapshot{State: "error", Error: fmt.Sprintf("panic: %v", r)})
+		}
+	}()
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
 		setSnap(statusSnapshot{State: "error", Error: err.Error()})
 		return
