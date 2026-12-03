@@ -72,6 +72,7 @@ class IslandBridge {
   void OnDragOver(double x, double y);
   void OnDragLeave();
   void OnDrop(const std::vector<std::string>& paths, double x, double y);
+  void ScreenPointToLogical(POINTL pt, double* out_x, double* out_y) const;
 
  private:
   static constexpr UINT_PTR kProximityTimerId = 1001;
@@ -100,7 +101,6 @@ class IslandBridge {
   void ApplyIslandGeometry();
   void ApplyWindowStyles(bool island);
   void Invoke(const std::string& method, flutter::EncodableValue args);
-  void ScreenPointToLogical(POINTL pt, double* out_x, double* out_y) const;
 
   static double DpiScale(HWND window);
   static bool GetStringArg(const flutter::EncodableMap& args,
