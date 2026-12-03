@@ -1,7 +1,46 @@
 #include <napi/native_api.h>
+#include <dlfcn.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "libtsnet.h"
+
+typedef void (*fn_set_ifaces)(const char*);
+typedef void (*fn_start)(const char*, const char*, const char*, const char*, int);
+typedef void (*fn_stop)(void);
+typedef char* (*fn_status_json)(void);
+typedef void (*fn_free)(char*);
+
+static void* g_handle = NULL;
+static char g_dl_err[512] = {0};
+static fn_set_ifaces p_set_ifaces = NULL;
+static fn_start p_start = NULL;
+static fn_stop p_stop = NULL;
+static fn_status_json p_status_json = NULL;
+static fn_free p_free = NULL;
+
+static int ensure_loaded(void) {
+    if (g_handle != NULL && p_start != NULL) {
+        return 1;
+    }
+    g_handle = dlopen("libtsnet.so", RTLD_LAZY | RTLD_GLOBAL);
+    if (!g_handle) {
+        const char* e = dlerror();
+        snprintf(g_dl_err, sizeof(g_dl_err), "dlopen libtsnet.so failed: %s", e ? e : "unknown");
+        return 0;
+    }
+    p_set_ifaces = (fn_set_ifaces)dlsym(g_handle, "TsnetSetInterfaces");
+    p_start = (fn_start)dlsym(g_handle, "TsnetStart");
+    p_stop = (fn_stop)dlsym(g_handle, "TsnetStop");
+    p_status_json = (fn_status_json)dlsym(g_handle, "TsnetStatusJson");
+    p_free = (fn_free)dlsym(g_handle, "TsnetFree");
+    if (!p_start || !p_status_json) {
+        const char* e = dlerror();
+        snprintf(g_dl_err, sizeof(g_dl_err), "dlsym failed: %s", e ? e : "missing symbol");
+        return 0;
+    }
+    g_dl_err[0] = '\0';
+    return 1;
+}
 
 static char* get_utf8_arg(napi_env env, napi_value val) {
     size_t len = 0;
@@ -20,10 +59,10 @@ static napi_value SetInterfaces(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1];
     napi_get_cb_info(env, info, &argc, args, NULL, NULL);
-    if (argc >= 1) {
+    if (argc >= 1 && ensure_loaded() && p_set_ifaces) {
         char* json = get_utf8_arg(env, args[0]);
         if (json) {
-            TsnetSetInterfaces(json);
+            p_set_ifaces(json);
             free(json);
         }
     }
@@ -36,14 +75,14 @@ static napi_value Start(napi_env env, napi_callback_info info) {
     size_t argc = 5;
     napi_value args[5];
     napi_get_cb_info(env, info, &argc, args, NULL, NULL);
-    if (argc >= 5) {
+    if (argc >= 5 && ensure_loaded() && p_start) {
         char* stateDir = get_utf8_arg(env, args[0]);
         char* hostname = get_utf8_arg(env, args[1]);
         char* authKey = get_utf8_arg(env, args[2]);
         char* controlURL = get_utf8_arg(env, args[3]);
         int32_t port = 53317;
         napi_get_value_int32(env, args[4], &port);
-        TsnetStart(stateDir, hostname, authKey, controlURL, (int)port);
+        p_start(stateDir, hostname, authKey, controlURL, (int)port);
         if (stateDir) free(stateDir);
         if (hostname) free(hostname);
         if (authKey) free(authKey);
@@ -56,7 +95,9 @@ static napi_value Start(napi_env env, napi_callback_info info) {
 
 static napi_value Stop(napi_env env, napi_callback_info info) {
     (void)info;
-    TsnetStop();
+    if (g_handle && p_stop) {
+        p_stop();
+    }
     napi_value undef;
     napi_get_undefined(env, &undef);
     return undef;
@@ -64,11 +105,18 @@ static napi_value Stop(napi_env env, napi_callback_info info) {
 
 static napi_value StatusJson(napi_env env, napi_callback_info info) {
     (void)info;
-    char* json = TsnetStatusJson();
     napi_value res;
+    if (!ensure_loaded() || !p_status_json) {
+        char errJson[640];
+        snprintf(errJson, sizeof(errJson), "{\"state\":\"error\",\"error\":\"%s\"}",
+                 g_dl_err[0] ? g_dl_err : "libtsnet.so not loaded");
+        napi_create_string_utf8(env, errJson, strlen(errJson), &res);
+        return res;
+    }
+    char* json = p_status_json();
     if (json) {
         napi_create_string_utf8(env, json, strlen(json), &res);
-        TsnetFree(json);
+        if (p_free) p_free(json);
     } else {
         napi_create_string_utf8(env, "{\"state\":\"stopped\"}", NAPI_AUTO_LENGTH, &res);
     }

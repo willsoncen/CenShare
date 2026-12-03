@@ -35,22 +35,23 @@ jobs:
         with:
           go-version: '1.24'
 
-      - name: Build embedded Tailscale (libtsnet_napi.so arm64-v8a)
+      - name: Build embedded Tailscale (libtsnet.so + libtsnet_napi.so arm64-v8a)
         working-directory: harmonyos/tsnet-ohos
         run: |
           CLANG="$OHOS_NDK_HOME/native/llvm/bin/aarch64-unknown-linux-ohos-clang"
           SYSROOT="$OHOS_NDK_HOME/native/sysroot"
           mkdir -p ../entry/libs/arm64-v8a
           CGO_ENABLED=1 GOOS=linux GOARCH=arm64 CC="$CLANG" \
-            go build -buildmode=c-archive -ldflags="-s -w" -o libtsnet.a .
+            go build -buildmode=c-shared -ldflags="-s -w" \
+            -o ../entry/libs/arm64-v8a/libtsnet.so .
+          rm -f ../entry/libs/arm64-v8a/libtsnet.h
           "$CLANG" -shared -fPIC -O2 \
-            -I. -I"$SYSROOT/usr/include" \
-            napi/napi_bridge.c libtsnet.a \
+            -I"$SYSROOT/usr/include" \
+            napi/napi_bridge.c \
             -L"$SYSROOT/usr/lib/aarch64-linux-ohos" \
-            -lace_napi.z -lpthread -ldl -lm \
+            -lace_napi.z -ldl \
             -Wl,-soname,libtsnet_napi.so \
             -o ../entry/libs/arm64-v8a/libtsnet_napi.so
-          rm -f libtsnet.a libtsnet.h
 
       - name: Build unsigned HAP (debug)
         working-directory: harmonyos
