@@ -365,7 +365,7 @@ class Discovery(
                         source = DiscoverySource.TAILSCALE,
                         paired = registry.isPaired(deviceId),
                     )
-                    mergeDevice(device)
+                    merge(device)
                     changed = true
                 }
             }
