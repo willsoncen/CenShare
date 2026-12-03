@@ -1,6 +1,7 @@
 package cn.cen.censhare.net
 
 import android.content.Context
+import android.media.MediaScannerConnection
 import android.os.Environment
 import android.util.Log
 import cn.cen.censhare.model.Protocol
@@ -214,6 +215,10 @@ class ReceiverServer(
         pending.remove(transferId)
         receivedChunks.remove(transferId)
         tempFiles.remove(transferId)
+        // 通知系统媒体库扫描新文件，这样图片马上就能在相册里看到，
+        // 不用等系统自己发现。
+        MediaScannerConnection.scanFile(
+            appContext, arrayOf(dest.absolutePath), null, null)
         onFileReceived?.invoke(dest.name, pendingTransfer.fileSize, pendingTransfer.fromDeviceName)
     }
 
