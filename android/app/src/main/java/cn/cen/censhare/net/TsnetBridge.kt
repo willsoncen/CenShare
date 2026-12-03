@@ -37,6 +37,7 @@ class TsnetBridge(
     }
 
     var onConnectedIp: ((String) -> Unit)? = null
+    var onStatusChanged: ((Status) -> Unit)? = null
 
     @Volatile
     var latestStatus: Status = Status("stopped")
@@ -140,7 +141,11 @@ class TsnetBridge(
                                 authUrl = json.optString("authUrl").ifBlank { null },
                                 error = json.optString("error").ifBlank { null },
                             )
+                            val prev = latestStatus
                             latestStatus = st
+                            if (st != prev) {
+                                onStatusChanged?.invoke(st)
+                            }
                             if (st.state == "connected" && st.ip != null && st.ip != lastReportedIp) {
                                 lastReportedIp = st.ip
                                 onConnectedIp?.invoke(st.ip)

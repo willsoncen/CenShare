@@ -227,15 +227,62 @@ class _HomePageState extends State<HomePage> {
           ]),
           actions: [
             Padding(
-              padding: const EdgeInsets.only(right: 16),
+              padding: const EdgeInsets.only(right: 12),
               child: Row(
+                mainAxisSize: MainAxisSize.min,
                 children: [
-                  Icon(
-                    _relayConnected ? Icons.cloud_done : Icons.cloud_off,
-                    size: 18,
+                  _StatusChip(
+                    color: widget.discovery.lanActive
+                        ? Colors.green
+                        : Colors.grey,
+                    label: widget.discovery.lanActive
+                        ? (widget.discovery.lanIp != null
+                            ? '局域网 ${widget.discovery.lanIp}'
+                            : '局域网 已开启')
+                        : '局域网 未就绪',
                   ),
-                  const SizedBox(width: 4),
-                  Text(_relayConnected ? '中转：已连接' : '中转：未连接'),
+                  const SizedBox(width: 8),
+                  StreamBuilder<TailscaleStatus>(
+                    stream: widget.tailscale.statusStream,
+                    initialData: widget.tailscale.status,
+                    builder: (context, snap) {
+                      final st = snap.data ?? widget.tailscale.status;
+                      final color = switch (st.state) {
+                        TailscaleState.connected => Colors.green,
+                        TailscaleState.needsAuth ||
+                        TailscaleState.starting =>
+                          Colors.orange,
+                        _ => Colors.grey,
+                      };
+                      final label = switch (st.state) {
+                        TailscaleState.connected => 'Tailscale ${st.ip ?? ''}',
+                        TailscaleState.needsAuth => 'Tailscale 点此授权',
+                        TailscaleState.starting => 'Tailscale 连接中…',
+                        TailscaleState.disabled => 'Tailscale 已关闭',
+                        TailscaleState.unavailable => 'Tailscale 未内置',
+                        TailscaleState.error => 'Tailscale 异常',
+                      };
+                      final chip = _StatusChip(color: color, label: label);
+                      if (st.state == TailscaleState.needsAuth &&
+                          st.authUrl != null &&
+                          st.authUrl!.isNotEmpty) {
+                        return InkWell(
+                          borderRadius: BorderRadius.circular(12),
+                          onTap: () => Process.run(
+                            'rundll32',
+                            ['url.dll,FileProtocolHandler', st.authUrl!],
+                          ),
+                          child: chip,
+                        );
+                      }
+                      return chip;
+                    },
+                  ),
+                  const SizedBox(width: 8),
+                  _StatusChip(
+                    color: _relayConnected ? Colors.green : Colors.grey,
+                    label: _relayConnected ? '中转 已连接' : '中转 未连接',
+                  ),
                 ],
               ),
             ),
@@ -782,6 +829,37 @@ class _UpdateSectionState extends State<_UpdateSection> {
           ],
         ),
       ],
+    );
+  }
+}
+
+class _StatusChip extends StatelessWidget {
+  final Color color;
+  final String label;
+
+  const _StatusChip({required this.color, required this.label});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.12),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: color.withValues(alpha: 0.4)),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+          ),
+          const SizedBox(width: 5),
+          Text(label, style: const TextStyle(fontSize: 12)),
+        ],
+      ),
     );
   }
 }

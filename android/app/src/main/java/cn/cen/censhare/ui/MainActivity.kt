@@ -471,6 +471,25 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateRelayStatus() {
+        val lanIp = cn.cen.censhare.util.NetUtil.lanIp(this)
+        val tvLan = findViewById<TextView>(R.id.tv_lan_status)
+        tvLan.text = if (lanIp != null) "局域网：已开启（$lanIp）" else "局域网：未连接 WiFi"
+
+        val tsStatus = app.tsnetBridge.latestStatus
+        val tvTs = findViewById<TextView>(R.id.tv_tsnet_status)
+        tvTs.text = if (tsStatus.state == "needs_auth" && !tsStatus.authUrl.isNullOrBlank()) {
+            "Tailscale：需要授权（点此打开浏览器登录）"
+        } else {
+            "Tailscale：${tsStatus.label()}"
+        }
+        if (tsStatus.state == "needs_auth" && !tsStatus.authUrl.isNullOrBlank()) {
+            tvTs.setOnClickListener {
+                startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse(tsStatus.authUrl)))
+            }
+        } else {
+            tvTs.setOnClickListener(null)
+        }
+
         // 直接读 RelayClient 的实时状态，不要只信 relayConnected 变量：
         // 前台服务可能在 MainActivity 设监听之前就已经连上中转，
         // 那次 onConnectionChanged(true) 会被错过，变量一直是 false。

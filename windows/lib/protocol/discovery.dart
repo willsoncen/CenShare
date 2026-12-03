@@ -44,6 +44,12 @@ class DiscoveryService {
   List<DeviceAddress> localAddresses = [];
   String? _embeddedTailscaleIp;
 
+  bool get lanActive => _socket != null;
+  String? get lanIp => localAddresses
+      .where((a) => a.kind == AddressKind.lan)
+      .map((a) => a.ip)
+      .firstOrNull;
+
   DiscoveryService(this.settings);
 
   Future<void> start() async {
