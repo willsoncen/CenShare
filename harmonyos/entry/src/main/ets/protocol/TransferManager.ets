@@ -33,6 +33,7 @@ import {
 } from './Types';
 import { sha256OfFile } from './CryptoUtil';
 import { addHistory, getDeviceId, getDeviceName } from './DeviceStore';
+import { TsnetBridge } from './TsnetBridge';
 
 export type ProgressHandler = (p: TransferProgress) => void;
 export type TierChangeHandler = (tier: TransferTier) => void;
@@ -115,12 +116,12 @@ export class TransferManager {
     // 第 1 层：局域网直连（建连 3 秒，读写 15 秒）
     if (lanAddr) {
       this.onTierChange?.('lan');
-      const offerOk = token ? true : await this.sendDirectOffer(`http://${lanAddr.ip}:${lanAddr.port}/offer`, meta);
+      const offerOk = token ? true : await this.sendDirectOffer(`http://${lanAddr.ip}:${lanAddr.port}/offer`, meta, '');
       if (offerOk === false) {
         return { ok: false, tier: 'lan', error: 'transfer_cancelled', message: '对方拒绝接收' };
       }
       if (offerOk === true) {
-        const r = await this.uploadInChunks(filePath, meta, token, `http://${lanAddr.ip}:${lanAddr.port}/transfer`, 'lan', 15000, false);
+        const r = await this.uploadInChunks(filePath, meta, token, `http://${lanAddr.ip}:${lanAddr.port}/transfer`, 'lan', 15000, false, '');
         if (r.ok) {
           return this.finishOk(meta, target, 'lan');
         }
@@ -130,15 +131,23 @@ export class TransferManager {
       }
     }
 
-    // 第 2 层：Tailscale 直连（建连 3 秒，读写 15 秒）
+    // 第 2 层：Tailscale 直连（优先走内嵌 tsnet 本地代理）
     if (tsAddr) {
       this.onTierChange?.('tailscale');
-      const offerOk = token ? true : await this.sendDirectOffer(`http://${tsAddr.ip}:${tsAddr.port}/offer`, meta);
+      const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
+      const tsTarget = proxyPort > 0 ? `${tsAddr.ip}:${tsAddr.port}` : '';
+      const offerUrl = proxyPort > 0
+        ? `http://127.0.0.1:${proxyPort}/offer`
+        : `http://${tsAddr.ip}:${tsAddr.port}/offer`;
+      const transferUrl = proxyPort > 0
+        ? `http://127.0.0.1:${proxyPort}/transfer`
+        : `http://${tsAddr.ip}:${tsAddr.port}/transfer`;
+      const offerOk = token ? true : await this.sendDirectOffer(offerUrl, meta, tsTarget);
       if (offerOk === false) {
         return { ok: false, tier: 'tailscale', error: 'transfer_cancelled', message: '对方拒绝接收' };
       }
       if (offerOk === true) {
-        const r = await this.uploadInChunks(filePath, meta, token, `http://${tsAddr.ip}:${tsAddr.port}/transfer`, 'tailscale', 15000, false);
+        const r = await this.uploadInChunks(filePath, meta, token, transferUrl, 'tailscale', 15000, false, tsTarget);
         if (r.ok) {
           return this.finishOk(meta, target, 'tailscale');
         }
@@ -151,7 +160,7 @@ export class TransferManager {
     // 第 3 层：Relay 中转（仅当两层直连都失败）
     if (relayUrl) {
       this.onTierChange?.('relay');
-      const r = await this.uploadInChunks(filePath, meta, token, relayUrl, 'relay', RELAY_CHUNK_TIMEOUT_MS, true);
+      const r = await this.uploadInChunks(filePath, meta, token, relayUrl, 'relay', RELAY_CHUNK_TIMEOUT_MS, true, '');
       if (r.ok) {
         return this.finishOk(meta, target, 'relay');
       }
@@ -168,7 +177,7 @@ export class TransferManager {
     };
   }
 
-  private async sendDirectOffer(offerUrl: string, meta: FileMeta): Promise<boolean | null> {
+  private async sendDirectOffer(offerUrl: string, meta: FileMeta, tsTarget: string): Promise<boolean | null> {
     const req = http.createHttp();
     const body: DirectOfferRequest = {
       transferId: meta.transferId,
@@ -181,11 +190,12 @@ export class TransferManager {
       chunkCount: meta.chunkCount
     };
     try {
+      const headers: Record<string, string> = tsTarget
+        ? { 'Content-Type': 'application/json', 'X-Tsnet-Target': tsTarget }
+        : { 'Content-Type': 'application/json' };
       const resp = await req.request(offerUrl, {
         method: http.RequestMethod.POST,
-        header: {
-          'Content-Type': 'application/json'
-        },
+        header: headers,
         extraData: JSON.stringify(body),
         connectTimeout: DIRECT_TIMEOUT_MS,
         readTimeout: 65000
@@ -227,7 +237,8 @@ export class TransferManager {
     baseUrl: string,
     tier: TransferTier,
     readTimeoutMs: number,
-    retryOn503: boolean
+    retryOn503: boolean,
+    tsTarget: string
   ): Promise<UploadResult> {
     const file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
     try {
@@ -241,7 +252,7 @@ export class TransferManager {
         fs.readSync(file.fd, buf, { offset: offset, length: len });
 
         const url = `${baseUrl}?transferId=${meta.transferId}&token=${encodeURIComponent(token)}&chunkIndex=${chunkIndex}`;
-        const ok = await this.postChunk(url, buf, meta, chunkIndex, readTimeoutMs, retryOn503);
+        const ok = await this.postChunk(url, buf, meta, chunkIndex, readTimeoutMs, retryOn503, tsTarget);
         if (!ok) {
           return { ok: false, error: 'timeout' };
         }
@@ -269,20 +280,30 @@ export class TransferManager {
     meta: FileMeta,
     chunkIndex: number,
     readTimeoutMs: number,
-    retryOn503: boolean
+    retryOn503: boolean,
+    tsTarget: string
   ): Promise<boolean> {
     const maxAttempts = retryOn503 ? 20 : 1;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const req = http.createHttp();
       try {
+        const headers: Record<string, string> = tsTarget
+          ? {
+              'Content-Type': 'application/octet-stream',
+              'X-CenShare-Chunk-Index': String(chunkIndex),
+              'X-CenShare-Chunk-Count': String(meta.chunkCount),
+              'X-CenShare-File-Sha256': meta.sha256,
+              'X-Tsnet-Target': tsTarget
+            }
+          : {
+              'Content-Type': 'application/octet-stream',
+              'X-CenShare-Chunk-Index': String(chunkIndex),
+              'X-CenShare-Chunk-Count': String(meta.chunkCount),
+              'X-CenShare-File-Sha256': meta.sha256
+            };
         const resp = await req.request(url, {
           method: http.RequestMethod.POST,
-          header: {
-            'Content-Type': 'application/octet-stream',
-            'X-CenShare-Chunk-Index': String(chunkIndex),
-            'X-CenShare-Chunk-Count': String(meta.chunkCount),
-            'X-CenShare-File-Sha256': meta.sha256
-          },
+          header: headers,
           extraData: body,
           connectTimeout: retryOn503 ? readTimeoutMs : DIRECT_TIMEOUT_MS,
           readTimeout: readTimeoutMs

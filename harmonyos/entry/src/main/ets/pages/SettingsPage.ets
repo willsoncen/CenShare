@@ -6,11 +6,15 @@
  * 应用无法直接读取 ClashBox 的 Tailscale IP，请在这里填一次
  * 本机的 100.x 地址；对方的 Tailscale IP 用“手动添加设备”填。
  */
+import common from '@ohos.app.ability.common';
+import Want from '@ohos.app.ability.Want';
 import { AppState } from '../common/AppState';
 import {
   getDeviceName, setDeviceName, getRelayUrl, setRelayUrl,
   getRelayToken, setRelayToken,
   getTailscaleIp, setTailscaleIp,
+  getTailscaleEnabled, setTailscaleEnabled,
+  getTailscaleAuthKey, setTailscaleAuthKey,
   getTailscaleControlUrl, setTailscaleControlUrl,
   getTrustedAutoReceive,
   setTrustedAutoReceive, getManualDevices, saveManualDevices,
@@ -25,7 +29,11 @@ struct SettingsPage {
   @State relayUrl: string = '';
   @State relayToken: string = '';
   @State tailscaleIp: string = '';
+  @State tailscaleEnabled: boolean = true;
+  @State tailscaleAuthKey: string = '';
   @State tailscaleControlUrl: string = '';
+  @State tsnetLabel: string = '未启动';
+  @State tsnetAuthUrl: string = '';
   @State autoReceive: boolean = false;
   @State deviceId: string = '';
   @State manualDevices: DiscoveredDevice[] = [];
@@ -38,10 +46,28 @@ struct SettingsPage {
     this.relayUrl = getRelayUrl();
     this.relayToken = getRelayToken();
     this.tailscaleIp = getTailscaleIp();
+    this.tailscaleEnabled = getTailscaleEnabled();
+    this.tailscaleAuthKey = getTailscaleAuthKey();
     this.tailscaleControlUrl = getTailscaleControlUrl();
     this.autoReceive = getTrustedAutoReceive();
     this.deviceId = getDeviceId();
     this.manualDevices = getManualDevices();
+    this.refreshTsnetStatus();
+    AppState.tsnet?.addListener(() => {
+      this.refreshTsnetStatus();
+    });
+  }
+
+  refreshTsnetStatus(): void {
+    const bridge = AppState.tsnet;
+    if (bridge) {
+      this.tsnetLabel = bridge.statusLabel();
+      this.tsnetAuthUrl = bridge.latestStatus.state === 'needs_auth' ? (bridge.latestStatus.authUrl ?? '') : '';
+      const ip = bridge.currentIp();
+      if (ip) {
+        this.tailscaleIp = ip;
+      }
+    }
   }
 
   addManualDevice(): void {
@@ -143,27 +169,63 @@ struct SettingsPage {
           .backgroundColor('#FFFFFF')
           .borderRadius(10)
 
-          // Tailscale
+          // 内嵌 Tailscale
           Column({ space: 8 }) {
-            Text('Tailscale')
-              .fontSize(16)
-              .fontWeight(FontWeight.Medium)
+            Row() {
+              Text('内嵌 Tailscale（独立节点）')
+                .fontSize(16)
+                .fontWeight(FontWeight.Medium)
+                .layoutWeight(1)
+              Toggle({ type: ToggleType.Switch, isOn: this.tailscaleEnabled })
+                .onChange((isOn: boolean) => {
+                  this.tailscaleEnabled = isOn;
+                  setTailscaleEnabled(isOn);
+                  AppState.tsnet?.start();
+                })
+            }
+            .width('100%')
+
+            Text(`状态：${this.tsnetLabel}`)
+              .fontSize(13)
+              .fontColor(this.tsnetLabel.startsWith('已连接') ? '#0A7D32' : '#666666')
               .width('100%')
-            Text('鸿蒙上 Tailscale 由 ClashBox 出站提供，应用读不到 ClashBox 的 IP，请在这里填一次本机的 100.x 地址。')
-              .fontSize(12)
-              .fontColor('#888888')
-              .width('100%')
-            TextInput({ text: this.tailscaleIp, placeholder: '本机 Tailscale IP，如 100.64.0.10' })
-              .width('100%')
-              .onChange((v: string) => {
-                this.tailscaleIp = v;
-                setTailscaleIp(v);
-              })
+
+            if (this.tsnetAuthUrl) {
+              Button('点此打开浏览器授权 Tailscale')
+                .width('100%')
+                .onClick(() => {
+                  const ctx = getContext(this) as common.UIAbilityContext;
+                  const want: Want = {
+                    action: 'ohos.want.action.viewData',
+                    uri: this.tsnetAuthUrl
+                  };
+                  ctx.startAbility(want).catch(() => {});
+                })
+            }
+
             TextInput({ text: this.tailscaleControlUrl, placeholder: '控制服务器地址（留空走官方，填 Headscale 地址）' })
               .width('100%')
               .onChange((v: string) => {
                 this.tailscaleControlUrl = v;
                 setTailscaleControlUrl(v);
+              })
+            TextInput({ text: this.tailscaleAuthKey, placeholder: 'Auth Key（可选，留空走浏览器授权）' })
+              .width('100%')
+              .type(InputType.Password)
+              .onChange((v: string) => {
+                this.tailscaleAuthKey = v;
+                setTailscaleAuthKey(v);
+              })
+            TextInput({ text: this.tailscaleIp, placeholder: '本机 Tailscale IP（连接后自动获取）' })
+              .width('100%')
+              .onChange((v: string) => {
+                this.tailscaleIp = v;
+                setTailscaleIp(v);
+              })
+            Button('重启内嵌 Tailscale 节点')
+              .width('100%')
+              .onClick(() => {
+                AppState.tsnet?.start();
               })
           }
           .width('100%')

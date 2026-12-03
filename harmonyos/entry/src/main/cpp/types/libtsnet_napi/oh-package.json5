@@ -1,0 +1,6 @@
+{
+  "name": "libtsnet_napi.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "Embedded Tailscale (tsnet) native bridge"
+}

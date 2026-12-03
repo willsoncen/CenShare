@@ -9,6 +9,7 @@ import { RelayClient } from '../protocol/RelayClient';
 import { TransferManager } from '../protocol/TransferManager';
 import { ReceiveServer } from '../protocol/ReceiveServer';
 import { PairingManager } from '../protocol/PairingManager';
+import { TsnetBridge } from '../protocol/TsnetBridge';
 import { DiscoveredDevice, PendingOffer, PendingShareFile } from '../protocol/Types';
 
 export class AppState {
@@ -17,6 +18,7 @@ export class AppState {
   static transfer = new TransferManager();
   static receiveServer: ReceiveServer | null = null;
   static pairing = new PairingManager();
+  static tsnet: TsnetBridge | null = null;
 
   /** 分享入口带进来的待发送文件（ShareExtensionAbility 写入） */
   static pendingShareFiles: PendingShareFile[] = [];
@@ -36,6 +38,12 @@ export class AppState {
   static initReceiveServer(downloadDir: string): void {
     if (!AppState.receiveServer) {
       AppState.receiveServer = new ReceiveServer(downloadDir);
+    }
+  }
+
+  static initTsnet(context: common.Context): void {
+    if (!AppState.tsnet) {
+      AppState.tsnet = new TsnetBridge(context);
     }
   }
 }

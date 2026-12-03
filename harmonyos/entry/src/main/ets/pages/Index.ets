@@ -14,6 +14,9 @@ struct Index {
   @State devices: DiscoveredDevice[] = [];
   @State deviceName: string = '';
   @State relayOnline: boolean = false;
+  @State tsnetLabel: string = 'Tailscale 未连接';
+  @State tsnetConnected: boolean = false;
+  @State lanLabel: string = '局域网';
   @State pendingOfferName: string = '';
   @State pendingOfferFile: string = '';
   @State historyCount: number = 0;
@@ -22,6 +25,13 @@ struct Index {
     this.deviceName = getDeviceName();
     this.devices = AppState.discovery.getDevices();
     this.historyCount = getHistory().length;
+    const lanIp = AppState.discovery.getLanIp();
+    this.lanLabel = lanIp ? `局域网 ${lanIp}` : '局域网 未就绪';
+    this.relayOnline = AppState.relay?.isConnected() ?? false;
+    this.refreshTsnet();
+    AppState.tsnet?.addListener(() => {
+      this.refreshTsnet();
+    });
     AppState.discovery.onDeviceList((list: DiscoveredDevice[]) => {
       this.devices = list;
     });
@@ -33,18 +43,43 @@ struct Index {
     });
   }
 
+  refreshTsnet(): void {
+    const st = AppState.tsnet?.latestStatus;
+    this.tsnetConnected = st?.state === 'connected';
+    this.tsnetLabel = st?.state === 'connected'
+      ? `Tailscale ${st.ip ?? ''}`.trim()
+      : `Tailscale ${AppState.tsnet?.statusLabel() ?? '未启动'}`;
+  }
+
   build(): void {
     Navigation() {
       Column() {
-        // 顶部：本机身份
+        // 顶部：本机身份 + 三路状态指示
         Row() {
-          Column({ space: 2 }) {
+          Column({ space: 4 }) {
             Text(this.deviceName)
               .fontSize(22)
               .fontWeight(FontWeight.Bold)
-            Text(AppState.relay?.isConnected() ? '已连接中转 · 可跨网发现' : '未连接中转 · 仅局域网 / Tailscale 发现')
-              .fontSize(12)
-              .fontColor('#888888')
+            Row({ space: 6 }) {
+              Text(this.lanLabel)
+                .fontSize(11)
+                .fontColor(AppState.discovery.getLanIp() ? '#0A7D32' : '#888888')
+                .backgroundColor(AppState.discovery.getLanIp() ? '#E6F4EA' : '#F2F2F2')
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(8)
+              Text(this.tsnetLabel)
+                .fontSize(11)
+                .fontColor(this.tsnetConnected ? '#0B5FFF' : '#888888')
+                .backgroundColor(this.tsnetConnected ? '#E8F0FE' : '#F2F2F2')
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(8)
+              Text(AppState.relay?.isConnected() ? '中转 已连' : '中转 未连')
+                .fontSize(11)
+                .fontColor(AppState.relay?.isConnected() ? '#0A7D32' : '#888888')
+                .backgroundColor(AppState.relay?.isConnected() ? '#E6F4EA' : '#F2F2F2')
+                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
+                .borderRadius(8)
+            }
           }
           .alignItems(HorizontalAlign.Start)
           Blank()

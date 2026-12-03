@@ -1,1 +1,12 @@
-{"author":"cen","dependencies":{},"description":"CenShare entry module (HAP)","license":"UNLICENSED","main":"","modelVersion":"5.0.5","name":"entry","version":"1.0.0"}
+{
+  "author": "cen",
+  "dependencies": {
+    "libtsnet_napi.so": "file:./src/main/cpp/types/libtsnet_napi"
+  },
+  "description": "CenShare entry module (HAP)",
+  "license": "UNLICENSED",
+  "main": "",
+  "modelVersion": "5.0.5",
+  "name": "entry",
+  "version": "1.0.0"
+}

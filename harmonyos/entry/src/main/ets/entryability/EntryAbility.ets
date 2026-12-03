@@ -27,7 +27,16 @@ export default class EntryAbility extends UIAbility {
     const lanIp = addrs.lanIp;
     AppState.initReceiveServer(`${this.context.filesDir}/Download/CenShare`);
     await AppState.receiveServer?.start();
+    AppState.initTsnet(this.context);
+    AppState.tsnet?.addListener((st) => {
+      if (st.state === 'connected') {
+        AppState.discovery.refreshLocalAddresses();
+        AppState.discovery.triggerTailscaleProbe();
+      }
+    });
+    AppState.tsnet?.start();
     await AppState.discovery.startLanDiscovery();
+    AppState.discovery.startTailscaleProbe();
     AppState.discovery.loadManualDevices();
     setInterval(() => AppState.discovery.sweepOffline(), 10000);
 

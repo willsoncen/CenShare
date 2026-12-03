@@ -30,6 +30,28 @@ jobs:
         with:
           cache: true
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Build embedded Tailscale (libtsnet_napi.so arm64-v8a)
+        working-directory: harmonyos/tsnet-ohos
+        run: |
+          CLANG="$OHOS_NDK_HOME/native/llvm/bin/aarch64-unknown-linux-ohos-clang"
+          SYSROOT="$OHOS_NDK_HOME/native/sysroot"
+          mkdir -p ../entry/libs/arm64-v8a
+          CGO_ENABLED=1 GOOS=linux GOARCH=arm64 CC="$CLANG" \
+            go build -buildmode=c-archive -ldflags="-s -w" -o libtsnet.a .
+          "$CLANG" -shared -fPIC -O2 \
+            -I. -I"$SYSROOT/usr/include" \
+            napi_bridge.c libtsnet.a \
+            -L"$SYSROOT/usr/lib/aarch64-linux-ohos" \
+            -lace_napi.z -lpthread -ldl -lm \
+            -Wl,-soname,libtsnet_napi.so \
+            -o ../entry/libs/arm64-v8a/libtsnet_napi.so
+          rm -f libtsnet.a libtsnet.h
+
       - name: Build unsigned HAP (debug)
         working-directory: harmonyos
         run: |

@@ -22,9 +22,30 @@
  *   @ohos.net.wifi 的 getLinkedInfo（需 GET_WIFI_INFO 权限）。
  */
 import socket from '@ohos.net.socket';
+import http from '@ohos.net.http';
 import wifiManager from '@ohos.wifi';
-import { DiscoveredDevice, DeviceInfo, LocalAddresses, PeerAddress, MULTICAST_ADDR, MULTICAST_PORT } from './Types';
+import { DiscoveredDevice, DeviceInfo, LocalAddresses, PeerAddress, Platform, MULTICAST_ADDR, MULTICAST_PORT, TRANSFER_PORT } from './Types';
 import { getManualDevices, getPairedDeviceIds, getTailscaleIp, buildSelfDevice } from './DeviceStore';
+import { TsnetBridge } from './TsnetBridge';
+
+interface PeerItem {
+  ip?: string;
+  hostname?: string;
+  online?: boolean;
+}
+
+interface PeersResponse {
+  peers?: PeerItem[];
+}
+
+interface IdentifyInfo {
+  deviceId?: string;
+  deviceName?: string;
+  platform?: string;
+  model?: string;
+  osVersion?: string;
+  appVersion?: string;
+}
 
 export type DeviceListHandler = (devices: DiscoveredDevice[]) => void;
 
@@ -45,6 +66,7 @@ export class DiscoveryManager {
   private handlers: DeviceListHandler[] = [];
   private lanIp = '';
   private tailscaleIp = '';
+  private tsProbeTimer: number = -1;
 
   onDeviceList(handler: DeviceListHandler): void {
     this.handlers.push(handler);
@@ -69,9 +91,7 @@ export class DiscoveryManager {
     } catch {
       this.lanIp = '';
     }
-    // Tailscale IP 由 ClashBox 出站提供，应用读不到 ClashBox 内部接口，
-    // 取用户在设置里填的值（DeviceStore.getTailscaleIp）。
-    this.tailscaleIp = getTailscaleIp();
+    this.tailscaleIp = TsnetBridge.instance?.currentIp() || getTailscaleIp();
     return { lanIp: this.lanIp, tailscaleIp: this.tailscaleIp };
   }
 
@@ -222,7 +242,95 @@ export class DiscoveryManager {
     this.handlers.forEach((h: DeviceListHandler) => h(list));
   }
 
+  startTailscaleProbe(): void {
+    if (this.tsProbeTimer >= 0) {
+      return;
+    }
+    this.tsProbeTimer = setInterval(() => {
+      this.triggerTailscaleProbe();
+    }, 10000);
+    this.triggerTailscaleProbe();
+  }
+
+  triggerTailscaleProbe(): void {
+    this.probeTailscaleOnce().catch(() => {
+      // ignore probe errors
+    });
+  }
+
+  private async probeTailscaleOnce(): Promise<void> {
+    const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
+    if (proxyPort <= 0) {
+      return;
+    }
+    const myTsIp = TsnetBridge.instance?.currentIp() ?? '';
+    const peersReq = http.createHttp();
+    let peers: PeerItem[] = [];
+    try {
+      const resp = await peersReq.request(`http://127.0.0.1:${proxyPort}/peers`, {
+        method: http.RequestMethod.GET,
+        connectTimeout: 2000,
+        readTimeout: 2000
+      });
+      if (resp.responseCode !== 200) {
+        return;
+      }
+      const parsed = JSON.parse(resp.result as string) as PeersResponse;
+      peers = parsed.peers ?? [];
+    } finally {
+      peersReq.destroy();
+    }
+
+    for (const p of peers) {
+      const ip = p.ip ?? '';
+      if (!ip || ip === myTsIp) {
+        continue;
+      }
+      const idReq = http.createHttp();
+      try {
+        const idResp = await idReq.request(`http://127.0.0.1:${proxyPort}/identify`, {
+          method: http.RequestMethod.GET,
+          header: {
+            'X-Tsnet-Target': `${ip}:${TRANSFER_PORT}`
+          },
+          connectTimeout: 2000,
+          readTimeout: 2000
+        });
+        if (idResp.responseCode !== 200) {
+          continue;
+        }
+        const info = JSON.parse(idResp.result as string) as IdentifyInfo;
+        const deviceId = info.deviceId ?? '';
+        if (!deviceId || deviceId === this.getSelfId()) {
+          continue;
+        }
+        const plat: Platform =
+          info.platform === 'windows' || info.platform === 'android' || info.platform === 'harmonyos'
+            ? info.platform
+            : 'android';
+        const peerDevice: DeviceInfo = {
+          deviceId: deviceId,
+          deviceName: info.deviceName || ip,
+          platform: plat,
+          model: info.model ?? '',
+          osVersion: info.osVersion ?? '',
+          appVersion: info.appVersion ?? '1.0.0',
+          addresses: [{ kind: 'tailscale', ip: ip, port: TRANSFER_PORT }]
+        };
+        this.upsert(peerDevice, 'tailscale');
+      } catch {
+        // peer not running CenShare
+      } finally {
+        idReq.destroy();
+      }
+    }
+  }
+
   async stop(): Promise<void> {
+    if (this.tsProbeTimer >= 0) {
+      clearInterval(this.tsProbeTimer);
+      this.tsProbeTimer = -1;
+    }
     if (this.udpSocket) {
       await this.udpSocket.close();
       this.udpSocket = null;
