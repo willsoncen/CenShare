@@ -1,0 +1,177 @@
+/**
+ * Relay 信令客户端：WebSocket 长连到 a1-01 Relay。
+ * 职责：注册本机、收在线设备列表、心跳、配对信令、传输请求/接受。
+ * 不传输文件字节——文件走 TransferManager（直连或 Relay 中转 HTTPS）。
+ *
+ * HarmonyOS API：@ohos.net.webSocket。
+ * 注意：生产必须用 wss://，本地开发才用 ws://127.0.0.1:3000/ws。
+ * 默认中转：wss://censhare.arm.202237.xyz/ws（DeviceStore.DEFAULT_RELAY_WS_URL）。
+ */
+import webSocket from '@ohos.net.webSocket';
+import { BusinessError } from '@ohos.base';
+import { DeviceInfo, FileMeta, SignalMessage, TransferAcceptMessage, AcceptResult, HEARTBEAT_INTERVAL_MS } from './Types';
+import { buildSelfDevice } from './DeviceStore';
+
+export type SignalHandler = (msg: SignalMessage) => void;
+
+export class RelayClient {
+  private ws: webSocket.WebSocket | null = null;
+  private relayUrl = '';
+  private heartbeatTimer: number = -1;
+  private connected = false;
+  private handlers: SignalHandler[] = [];
+  private acceptWaiters: Map<string, (msg: TransferAcceptMessage) => void> = new Map();
+  private lanIp = '';
+
+  constructor(relayWsUrl: string, lanIp: string) {
+    this.relayUrl = relayWsUrl; // 形如 wss://censhare.arm.202237.xyz/ws
+    this.lanIp = lanIp;
+  }
+
+  onMessage(handler: SignalHandler): void {
+    this.handlers.push(handler);
+  }
+
+  isConnected(): boolean {
+    return this.connected;
+  }
+
+  async connect(): Promise<void> {
+    if (!this.relayUrl) {
+      throw new Error('未配置 Relay 地址，请在设置里填写（部署细节待用户最终确认）');
+    }
+    this.ws = webSocket.createWebSocket();
+    // WebSocket 回调签名是 AsyncCallback：(err: BusinessError, value) => void；
+    // open → Object，message → string | ArrayBuffer，close → CloseResult，error → 仅 err。
+    this.ws.on('open', (_err: BusinessError, _value: Object) => {
+      this.connected = true;
+      this.register();
+      this.startHeartbeat();
+    });
+    this.ws.on('message', (_err: BusinessError, value: string | ArrayBuffer) => {
+      try {
+        const msg = JSON.parse(value as string) as SignalMessage;
+        if (msg.type === 'transfer_accept') {
+          const waiter = this.acceptWaiters.get(msg.transferId);
+          if (waiter) {
+            waiter(msg);
+          }
+        }
+        this.handlers.forEach((h: SignalHandler) => h(msg));
+      } catch {
+        // 非 JSON 帧忽略
+      }
+    });
+    this.ws.on('close', (_err: BusinessError, _value: webSocket.CloseResult) => {
+      this.connected = false;
+      this.stopHeartbeat();
+    });
+    this.ws.on('error', (_err: BusinessError) => {
+      this.connected = false;
+    });
+    await this.ws.connect(this.relayUrl);
+  }
+
+  async disconnect(): Promise<void> {
+    this.stopHeartbeat();
+    if (this.ws) {
+      await this.ws.close();
+      this.ws = null;
+    }
+    this.connected = false;
+  }
+
+  private send(msg: SignalMessage): void {
+    if (this.ws && this.connected) {
+      this.ws.send(JSON.stringify(msg));
+    }
+  }
+
+  private register(): void {
+    const device: DeviceInfo = buildSelfDevice(this.lanIp);
+    this.send({ type: 'register', device: device, timestampMs: Date.now() });
+  }
+
+  private startHeartbeat(): void {
+    this.stopHeartbeat();
+    this.heartbeatTimer = setInterval(() => {
+      this.send({ type: 'ping', timestampMs: Date.now() });
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer >= 0) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = -1;
+    }
+  }
+
+  /** 等待 Relay 回 transfer_accept（发送方用）。超时或对方拒绝时返回 null / accepted=false。 */
+  waitForAccept(transferId: string, timeoutMs: number): Promise<AcceptResult | null> {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.acceptWaiters.delete(transferId);
+        resolve(null);
+      }, timeoutMs);
+      this.acceptWaiters.set(transferId, (msg: TransferAcceptMessage) => {
+        clearTimeout(timer);
+        this.acceptWaiters.delete(transferId);
+        if (!msg.accepted) {
+          const refused: AcceptResult = { accepted: false, token: '', relayUrl: '' };
+          resolve(refused);
+          return;
+        }
+        const accepted: AcceptResult = {
+          accepted: true,
+          token: msg.oneTimeToken ?? '',
+          relayUrl: msg.relayUrl ?? ''
+        };
+        resolve(accepted);
+      });
+    });
+  }
+
+  /** 发起传输请求（协议 §4.4） */
+  requestTransfer(transferId: string, toDeviceId: string, file: FileMeta): void {
+    this.send({
+      type: 'request_transfer',
+      transferId: transferId,
+      fromDeviceId: buildSelfDevice(this.lanIp).deviceId,
+      toDeviceId: toDeviceId,
+      file: file,
+      timestampMs: Date.now()
+    });
+  }
+
+  /** 接收方：接受 / 拒绝传输 */
+  acceptTransfer(transferId: string, accepted: boolean): void {
+    this.send({ type: 'transfer_accept', transferId: transferId, accepted: accepted });
+  }
+
+  /** 传输完成 / 取消通知 */
+  transferDone(transferId: string, sha256: string, ok: boolean): void {
+    this.send({ type: 'transfer_done', transferId: transferId, sha256: sha256, ok: ok });
+  }
+
+  transferCancel(transferId: string, reason: string): void {
+    this.send({ type: 'transfer_cancel', transferId: transferId, reason: reason });
+  }
+
+  /** 发起配对：发送方出码前先发 pair_request */
+  pairRequest(toDeviceName: string): void {
+    this.send({
+      type: 'pair_request',
+      fromDeviceId: buildSelfDevice(this.lanIp).deviceId,
+      toDeviceName: toDeviceName
+    });
+  }
+
+  pairConfirm(toDeviceId: string, code: string): void {
+    this.send({
+      type: 'pair_confirm',
+      fromDeviceId: buildSelfDevice(this.lanIp).deviceId,
+      toDeviceId: toDeviceId,
+      code: code
+    });
+  }
+}

@@ -1,0 +1,10 @@
+# Flutter / Dart 构建产物
+.dart_tool/
+.build/
+build/
+.pub-cache/
+.pub/
+# Windows 构建产物
+windows/flutter/ephemeral/
+# 本地调试文件
+*.log

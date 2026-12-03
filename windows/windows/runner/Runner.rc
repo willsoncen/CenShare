@@ -1,0 +1,69 @@
+// Microsoft Visual C++ generated resource script.
+//
+#include "resource.h"
+
+#define APSTUDIO_READONLY_SYMBOLS
+/////////////////////////////////////////////////////////////////////////////
+//
+// Generated from the TEXTINCLUDE 2 resource.
+//
+#include "winres.h"
+/////////////////////////////////////////////////////////////////////////////
+#undef APSTUDIO_READONLY_SYMBOLS
+
+// NOTE: this skeleton ships without app_icon.ico, so the ICON line
+// is removed. Run `flutter create . --platforms=windows` on Windows
+// to regenerate a Runner.rc with the default icon, or drop a
+// resources\app_icon.ico in place and add back:
+//   IDI_APP_ICON ICON "resources\\app_icon.ico"
+
+#if defined(_M_IX86)
+/////////////////////////////////////////////////////////////////////////////
+//
+// Manifest
+//
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "runner.exe.manifest"
+#endif
+
+/////////////////////////////////////////////////////////////////////////////
+//
+// Version
+//
+
+#if !defined(AFX_RESOURCE_DLL) || defined(AFX_TARG_ENU)
+LANGUAGE 0x0409, 0x01
+#pragma code_page(1252)
+#endif
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION 1, 0, 0, 0
+PRODUCTVERSION 1, 0, 0, 0
+FILEFLAGSMASK 0x3fL
+#ifdef _DEBUG
+FILEFLAGS 0x1L
+#else
+FILEFLAGS 0x0L
+#endif
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", "CenShare"
+            VALUE "FileDescription", "CenShare"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "censhare"
+            VALUE "LegalCopyright", "Copyright (C) 2026 CenShare"
+            VALUE "OriginalFilename", "censhare.exe"
+            VALUE "ProductName", "CenShare"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1252
+    END
+END

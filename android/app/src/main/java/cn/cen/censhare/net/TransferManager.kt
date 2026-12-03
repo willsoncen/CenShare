@@ -1,0 +1,239 @@
+package cn.cen.censhare.net
+
+import android.content.ContentResolver
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.util.Log
+import cn.cen.censhare.model.Device
+import cn.cen.censhare.model.FileMeta
+import cn.cen.censhare.model.Protocol
+import cn.cen.censhare.model.TransferTier
+import cn.cen.censhare.util.HashUtil
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONObject
+import java.io.InputStream
+import java.util.UUID
+import java.util.concurrent.TimeUnit
+
+/**
+ * 传输管理器：发送方核心。
+ * 三层优先级（协议 §5，必须按顺序试，任何一步成功即停，不跳级）：
+ *   1. 局域网直连：POST https://<对方局域网 IP>:53317/transfer（3 秒超时）
+ *   2. Tailscale 直连：POST https://<对方 100.x IP>:53317/transfer（3 秒超时）
+ *   3. a1-01 中转：POST https://<relay>/relay/<transferId>（单块 30 秒）
+ * 文件分 1 MiB 块，逐块发，接收方逐块校验，全部到齐后校验整文件 SHA-256。
+ *
+ * 注意：直连走 HTTPS 需要对端证书。MVP 阶段：
+ *  - 局域网 / Tailscale 直连使用自签证书，OkHttp 需配置信任本机证书；
+ *    这里用宽松的 HostnameVerifier + 信任所有自签证书的 TrustManager，
+ *    仅限直连到已配对设备（配对时已校验对方身份），生产应改为证书 pinning。
+ *  - Relay 中转走正规 CA 证书，不走宽松校验。
+ */
+class TransferManager(
+    private val context: Context,
+    private val relayClient: RelayClient,
+) {
+    interface Listener {
+        /** 进度：已发字节 / 总字节 / 当前层级 */
+        fun onProgress(transferId: String, sentBytes: Long, totalBytes: Long, tier: TransferTier)
+        /** 传输完成（成功或失败） */
+        fun onDone(transferId: String, tier: TransferTier, ok: Boolean, error: String?)
+    }
+
+    var listener: Listener? = null
+
+    private val scope = CoroutineScope(Dispatchers.IO + Job())
+
+    /** 直连用：信任自签证书（仅限已配对设备直连） */
+    private val directClient: OkHttpClient by lazy {
+        val trustAll = TrustAllCerts.create()
+        OkHttpClient.Builder()
+            .sslSocketFactory(trustAll.socketFactory, trustAll.trustManager)
+            .hostnameVerifier { _, _ -> true }
+            .connectTimeout(Protocol.DIRECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(Protocol.DIRECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(Protocol.DIRECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    /** 中转用：正规 CA 校验，单块 30 秒 */
+    private val relayHttpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(Protocol.RELAY_CHUNK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .readTimeout(Protocol.RELAY_CHUNK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .writeTimeout(Protocol.RELAY_CHUNK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+            .build()
+    }
+
+    /**
+     * 发送一个文件给目标设备。
+     * 流程：算 SHA-256 → 向 Relay 发 request_transfer → 等对方接受（拿一次性 Token）
+     * → 按三层顺序逐块发。对方接受的回调由调用方在拿到 token 后调 [sendWithToken]。
+     */
+    fun prepareFile(uri: Uri): FileMeta? {
+        val resolver = context.contentResolver
+        val name = queryDisplayName(resolver, uri) ?: "未命名文件"
+        val mime = resolver.getType(uri) ?: "application/octet-stream"
+        val size = querySize(resolver, uri)
+        if (size < 0 || size > Protocol.MAX_FILE_SIZE) return null
+        val sha256 = resolver.openInputStream(uri)?.use { HashUtil.sha256Hex(it) } ?: return null
+        return FileMeta(
+            transferId = UUID.randomUUID().toString(),
+            fileName = name,
+            fileSize = size,
+            mimeType = mime,
+            sha256 = sha256,
+        )
+    }
+
+    /** 对方接受后，用一次性 Token 开始三层传输 */
+    fun sendWithToken(
+        uri: Uri,
+        target: Device,
+        file: FileMeta,
+        token: String,
+        relayUrl: String?,
+    ) {
+        scope.launch {
+            val result = runTransfer(uri, target, file, token, relayUrl)
+            withContext(Dispatchers.Main) {
+                listener?.onDone(file.transferId, result.tier, result.ok, result.error)
+            }
+        }
+    }
+
+    private data class TransferResult(val tier: TransferTier, val ok: Boolean, val error: String?)
+
+    private suspend fun runTransfer(
+        uri: Uri,
+        target: Device,
+        file: FileMeta,
+        token: String,
+        relayUrl: String?,
+    ): TransferResult {
+        // 每层尝试都重新打开输入流：上一层可能已读走部分字节，流无法回退
+        // 1. 局域网直连
+        target.lanAddress()?.let { addr ->
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val r = sendChunks(stream, file, token, addr.baseUrl(), TransferTier.LAN, directClient)
+                if (r.ok) return r
+                Log.i(TAG, "局域网直连失败，降级: ${r.error}")
+            } ?: return TransferResult(TransferTier.LAN, false, "无法打开文件")
+        }
+        // 2. Tailscale 直连
+        target.tailscaleAddress()?.let { addr ->
+            context.contentResolver.openInputStream(uri)?.use { stream ->
+                val r = sendChunks(stream, file, token, addr.baseUrl(), TransferTier.TAILSCALE, directClient)
+                if (r.ok) return r
+                Log.i(TAG, "Tailscale 直连失败，降级: ${r.error}")
+            } ?: return TransferResult(TransferTier.TAILSCALE, false, "无法打开文件")
+        }
+        // 3. Relay 中转（兜底）：地址来自 transfer_accept 回包的 relayUrl
+        val relayBase = relayUrl?.substringBefore("/relay/")
+        if (relayBase.isNullOrBlank()) {
+            return TransferResult(TransferTier.UNKNOWN, false, "直连失败且未收到中转地址")
+        }
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            return sendChunks(
+                stream, file, token,
+                "$relayBase/relay/${file.transferId}",
+                TransferTier.RELAY, relayHttpClient,
+            )
+        }
+        return TransferResult(TransferTier.UNKNOWN, false, "无法打开文件")
+    }
+
+    /** 逐块 POST，chunkIndex 从 0 开始；任一块失败即整层失败（由上层降级） */
+    private suspend fun sendChunks(
+        stream: InputStream,
+        file: FileMeta,
+        token: String,
+        baseUrl: String,
+        tier: TransferTier,
+        client: OkHttpClient,
+    ): TransferResult {
+        val buf = ByteArray(Protocol.CHUNK_SIZE)
+        var sent = 0L
+        var index = 0
+        while (sent < file.fileSize) {
+            val toRead = minOf(Protocol.CHUNK_SIZE.toLong(), file.fileSize - sent).toInt()
+            var read = 0
+            while (read < toRead) {
+                val n = stream.read(buf, read, toRead - read)
+                if (n < 0) return TransferResult(tier, false, "读取文件失败")
+                read += n
+            }
+            val chunk = buf.copyOf(read)
+            val ok = postChunk(client, baseUrl, file, token, index, chunk)
+            if (!ok) return TransferResult(tier, false, "第 ${index + 1} 块发送失败")
+            sent += read
+            index++
+            val sentNow = sent
+            withContext(Dispatchers.Main) {
+                listener?.onProgress(file.transferId, sentNow, file.fileSize, tier)
+            }
+        }
+        // 全部块发完，通知 Relay 完成
+        relayClient.notifyTransferDone(file.transferId, file.sha256, true)
+        return TransferResult(tier, true, null)
+    }
+
+    /** 单块 POST（协议 §5.1 / §5.2） */
+    private fun postChunk(
+        client: OkHttpClient,
+        baseUrl: String,
+        file: FileMeta,
+        token: String,
+        chunkIndex: Int,
+        chunk: ByteArray,
+    ): Boolean {
+        val sep = if (baseUrl.contains("?")) "&" else "?"
+        val url = "$baseUrl${sep}transferId=${file.transferId}&token=$token&chunkIndex=$chunkIndex"
+        val body = chunk.toRequestBody("application/octet-stream".toMediaType())
+        val request = Request.Builder()
+            .url(url)
+            .post(body)
+            .header("X-CenShare-Chunk-Index", chunkIndex.toString())
+            .header("X-CenShare-Chunk-Count", file.chunkCount.toString())
+            .header("X-CenShare-File-Sha256", file.sha256)
+            .build()
+        return try {
+            client.newCall(request).execute().use { resp ->
+                if (!resp.isSuccessful) return false
+                val json = runCatching { JSONObject(resp.body?.string() ?: "") }.getOrNull()
+                json?.optBoolean("ok", false) == true &&
+                    json.optInt("chunkIndex", -1) == chunkIndex
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "块 $chunkIndex 发送失败: ${e.message}")
+            false
+        }
+    }
+
+    private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
+        resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) return c.getString(0)
+        }
+        return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    private fun querySize(resolver: ContentResolver, uri: Uri): Long {
+        resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
+            if (c.moveToFirst()) return c.getLong(0)
+        }
+        return -1
+    }
+
+    companion object {
+        private const val TAG = "TransferManager"
+    }
+}

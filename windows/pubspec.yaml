@@ -1,0 +1,28 @@
+name: censhare
+description: CenShare —— 一次性文件分享（Windows 客户端，Flutter）。局域网直连 > Tailscale 直连 > a1-01 中转。
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+  flutter: '>=3.22.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  # 文件选择
+  file_picker: ^8.1.2
+  # Relay 信令 WebSocket
+  web_socket_channel: ^3.0.1
+  # SHA-256 校验
+  crypto: ^3.0.3
+  # 本地设置持久化（设备 ID、设备名、中转地址、信任设备、手动添加的 Tailscale 设备）
+  shared_preferences: ^2.2.3
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true

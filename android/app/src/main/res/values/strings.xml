@@ -1,0 +1,90 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">CenShare</string>
+    <string name="share_title">用 CenShare 发送</string>
+    <string name="settings_title">设置</string>
+    <string name="pairing_title">配对设备</string>
+
+    <string name="my_device">我的设备</string>
+    <string name="online_devices">在线设备</string>
+    <string name="no_devices">暂未发现设备\n请确认对方已打开 CenShare，或检查网络 / Tailscale</string>
+    <string name="send_history">发送历史</string>
+    <string name="no_history">暂无发送记录</string>
+    <string name="settings">设置</string>
+    <string name="add_device">添加设备</string>
+    <string name="refresh">刷新</string>
+    <string name="relay_connected">已连接中转</string>
+    <string name="relay_not_connected">未连接中转（仅局域网 / Tailscale 发现）</string>
+    <string name="relay_not_configured">未配置中转地址（设置里填写）</string>
+
+    <string name="device_online">在线</string>
+    <string name="device_offline">离线</string>
+    <string name="device_paired">已配对</string>
+    <string name="device_not_paired">未配对</string>
+    <string name="tap_to_send">点一下发送给这台设备</string>
+    <string name="tap_to_pair">点一下配对</string>
+
+    <string name="share_choose_device">选择接收设备</string>
+    <string name="share_files">待发送文件</string>
+    <string name="share_no_file">没有收到文件</string>
+    <string name="share_sending">正在发送…</string>
+    <string name="share_sent">发送完成</string>
+    <string name="share_failed">发送失败</string>
+    <string name="share_wait_accept">已发出请求，等待对方接受…</string>
+    <string name="share_rejected">对方拒绝了接收</string>
+    <string name="share_need_pair">请先配对这台设备</string>
+
+    <string name="receive_offer_title">收到文件</string>
+    <string name="receive_offer_message">%1$s 要发给你：%2$s（%3$s）\n是否接收？</string>
+    <string name="receive">接收</string>
+    <string name="reject">拒绝</string>
+    <string name="receive_done">已保存到 下载/%1$s</string>
+    <string name="receive_done_notify">已收到 %1$s，保存在 下载/</string>
+    <string name="receive_offer_notify_text">%1$s 要发给你：%2$s（%3$s）</string>
+    <string name="relay_disconnected_title">中转未连接</string>
+    <string name="relay_disconnected_text">点一下打开 CenShare，重连后请对方重新发送</string>
+    <string name="receive_failed">接收失败：%1$s</string>
+
+    <string name="pair_offer_title">配对请求</string>
+    <string name="pair_offer_message">%1$s 请求配对，配对码是：%2$s\n请核对对方屏幕上的码是否一致，一致就点确认配对。</string>
+    <string name="pair_input_hint">输入 6 位配对码</string>
+    <string name="pair_confirm">确认配对</string>
+    <string name="pair_success">配对成功</string>
+    <string name="pair_failed">配对失败，请检查配对码</string>
+    <string name="pair_invalid_code">请输入 6 位数字配对码</string>
+    <string name="pair_request_sent">已发送配对请求，稍等一下会弹出 6 位配对码</string>
+
+    <string name="settings_device_name">设备名</string>
+    <string name="settings_device_name_hint">例如 Pixel9Pro</string>
+    <string name="settings_relay_ws">中转 WebSocket 地址</string>
+    <string name="settings_relay_ws_hint">wss://relay.example.com:3000/ws</string>
+    <string name="settings_relay_http">中转 HTTPS 地址</string>
+    <string name="settings_relay_http_hint">https://relay.example.com:3000</string>
+    <string name="settings_tailscale_ip">我的 Tailscale IP（100.x）</string>
+    <string name="settings_tailscale_ip_hint">读不到时手动填，如 100.64.0.5</string>
+    <string name="settings_auto_accept">信任设备后自动接收</string>
+    <string name="settings_auto_accept_desc">开启后，已配对设备发来的文件不再弹窗确认（默认关闭）</string>
+    <string name="settings_clear_history">清空发送历史</string>
+    <string name="settings_saved">已保存</string>
+    <string name="settings_save">保存</string>
+
+    <string name="add_device_title">手动添加设备</string>
+    <string name="add_device_name_hint">设备名，如 nova14pro</string>
+    <string name="add_device_ip_hint">Tailscale IP，如 100.64.0.10</string>
+    <string name="add_device_port_hint">端口（默认 53317）</string>
+    <string name="add_device_save">添加</string>
+    <string name="add_device_invalid">请填写设备名和正确的 IP</string>
+    <string name="add_device_saved">已添加 %1$s</string>
+
+    <string name="notification_channel_name">文件传输</string>
+    <string name="notification_channel_desc">CenShare 文件发送 / 接收进度通知</string>
+    <string name="notification_channel_receive_name">文件接收提醒</string>
+    <string name="notification_channel_receive_desc">收到文件邀请、接收完成与中转断开提醒</string>
+    <string name="receiver_running">CenShare 运行中，随时可接收文件</string>
+    <string name="receiver_stop">停止</string>
+
+    <string name="history_send">发送给 %1$s</string>
+    <string name="history_receive">收到来自 %1$s 的文件</string>
+    <string name="history_ok">成功</string>
+    <string name="history_fail">失败</string>
+</resources>

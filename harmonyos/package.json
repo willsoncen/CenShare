@@ -1,0 +1,1 @@
+{"author":"cen","description":"CenShare 一次性文件分享 · HarmonyOS 客户端骨架（ArkTS，API 12+，HarmonyOS 7）","name":"CenShare HarmonyOS 客户端","scripts":{"build":"hvigorw assembleHap --mode release","debug":"hvigorw assembleHap --mode debug"},"version":"1.0.0"}

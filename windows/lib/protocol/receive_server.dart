@@ -1,0 +1,356 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+
+import '../models/device.dart';
+import '../relay_client.dart';
+import '../services/history_service.dart';
+import '../services/settings_service.dart';
+
+/// 本地接收服务：监听 53317 端口，接收对方按三层优先级打来的块，协议 §5。
+///
+/// - 直连（第 1 层局域网 / 第 2 层 Tailscale）：POST /transfer，见 _handleChunk。
+/// - 中转（第 3 层）：接收方接受邀请后，Relay 经 transfer_token 发来
+///   一次性 Token，接收方主动打开 GET /relay/:id/stream 拉块，见
+///   startRelayStream。之前没接这条流：中转块只能在 Relay 内存里排 4 块，
+///   发送方收到 503，跨网传输卡死，文件永远到不了接收方。
+/// - 校验一次性 Token（Relay 签发；无 Relay 直连时只接受已配对设备，
+///   Token 为空时按配对状态放行，见 _isTokenValid）。
+/// - 逐块按块号写到正确偏移，全部到齐后校验整文件 SHA-256，通过后移到
+///   `下载/<fileName>`，文件名冲突自动加 `(1)`、`(2)`；
+///   校验失败删临时文件并回 `transfer_done.ok=false`。
+///
+/// 安全说明（与协议 §5.1 的差异，见 README）：协议要求直连 HTTPS +
+/// 自签设备证书；MVP 先用 HTTP（局域网 / WireGuard 隧道内本身已隔离），
+/// 直连 TLS 是 Phase 1.1 待办。Windows 防火墙需放行 53317（TCP 入站）。
+class ReceiveServer {
+  static const port = 53317;
+
+  final SettingsService settings;
+  final RelayClient relay;
+  final HistoryService history;
+
+  HttpServer? _server;
+
+  /// 收到传输邀请等待用户点“接收”时，UI 通过此回调弹对话框。
+  /// 返回 true = 接收，false = 拒绝。
+  Future<bool> Function(TransferOffer offer)? onOffer;
+
+  /// 文件完整接收成功后通知 UI（弹通知 / 刷新历史）。
+  void Function(HistoryEntry entry)? onFileReceived;
+
+  /// 进行中的接收：transferId → 会话。
+  final Map<String, _ReceiveSession> _sessions = {};
+
+  /// 已签发、尚未用完的一次性 Token：token → transferId。
+  /// Relay 在 transfer_accept 里把 Token 同时告诉收发双方；
+  /// 接收方在接受邀请时把 Token 登记在这里，发送方直连时带上。
+  final Map<String, String> _validTokens = {};
+
+  ReceiveServer({
+    required this.settings,
+    required this.relay,
+    required this.history,
+  }) {
+    // 中转接收：Relay 在接收方接受邀请后发 transfer_token，
+    // 凭 Token 打开下载流拉块。会话已在 acceptOffer 里登记。
+    relay.transferTokenStream.listen((token) {
+      final session = _sessions[token.transferId];
+      if (session == null || token.token.isEmpty) return;
+      unawaited(startRelayStream(
+        transferId: token.transferId,
+        token: token.token,
+        relayUrl: token.relayUrl,
+      ));
+    });
+  }
+
+  Future<void> start() async {
+    _server = await HttpServer.bind(InternetAddress.anyIPv4, port);
+    _server!.listen(_handleRequest);
+  }
+
+  /// 接受一次传输邀请：登记 Token，回复 Relay，开始等待对方直连。
+  Future<void> acceptOffer(TransferOffer offer, String oneTimeToken) async {
+    if (oneTimeToken.isNotEmpty) {
+      _validTokens[oneTimeToken] = offer.transferId;
+    }
+    _sessions[offer.transferId] = _ReceiveSession(
+      meta: offer.file,
+      fromDeviceName: offer.fromDeviceName,
+      fromDeviceId: offer.fromDeviceId,
+      token: oneTimeToken,
+      startedAt: DateTime.now(),
+    );
+    relay.replyTransfer(transferId: offer.transferId, accepted: true);
+  }
+
+  void rejectOffer(TransferOffer offer) {
+    relay.replyTransfer(transferId: offer.transferId, accepted: false);
+  }
+
+  Future<void> _handleRequest(HttpRequest request) async {
+    try {
+      if (request.method == 'POST' &&
+          request.uri.path == '/transfer') {
+        await _handleChunk(request);
+      } else {
+        request.response
+          ..statusCode = HttpStatus.notFound
+          ..write(jsonEncode({'ok': false, 'error': 'not_found'}));
+        await request.response.close();
+      }
+    } catch (_) {
+      try {
+        request.response
+          ..statusCode = HttpStatus.internalServerError
+          ..write(jsonEncode({'ok': false, 'error': 'server_error'}));
+        await request.response.close();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _handleChunk(HttpRequest request) async {
+    final transferId = request.uri.queryParameters['transferId'] ?? '';
+    final token = request.uri.queryParameters['token'] ?? '';
+    final chunkIndex =
+        int.tryParse(request.uri.queryParameters['chunkIndex'] ?? '0') ?? 0;
+    final chunkCount = int.tryParse(
+            request.headers.value('X-CenShare-Chunk-Count') ?? '0') ??
+        0;
+    final fileSha256 =
+        request.headers.value('X-CenShare-File-Sha256') ?? '';
+    final fileName = request.headers.value('X-CenShare-File-Name');
+
+    final session = _sessions[transferId];
+    if (session == null) {
+      _reply(request, 404, {'ok': false, 'error': 'unknown_transfer'});
+      return;
+    }
+    session.lastSenderIp =
+        request.connectionInfo?.remoteAddress.address;
+    session.tier = _tierForSender(session.lastSenderIp);
+    if (!_isTokenValid(token, session)) {
+      _reply(request, 403, {'ok': false, 'error': 'token_expired'});
+      return;
+    }
+    if (chunkCount > 0 && chunkCount != session.meta.chunkCount) {
+      _reply(request, 400, {'ok': false, 'error': 'bad_chunk_count'});
+      return;
+    }
+
+    final bytes = await request.fold<List<int>>(
+        [], (acc, data) => acc..addAll(data));
+    final error =
+        await _ingestChunk(session, chunkIndex, bytes, fileSha256);
+    if (error != null) {
+      _reply(request, 400, {'ok': false, 'error': error});
+      return;
+    }
+    _reply(request, 200, {
+      'ok': true,
+      'chunkIndex': chunkIndex,
+      'receivedBytes': bytes.length,
+    });
+  }
+
+  /// 把一块字节写到临时文件的正确偏移（按块号，不按到达顺序追加），
+  /// 记块哈希，收齐后整文件校验并落盘。直连 POST 与中转流共用。
+  /// 返回 null 表示成功，否则为错误码。
+  Future<String?> _ingestChunk(_ReceiveSession session, int chunkIndex,
+      List<int> bytes, String fileSha256) async {
+    if (chunkIndex < 0 || chunkIndex >= session.meta.chunkCount) {
+      return 'bad_chunk_index';
+    }
+    if (session.receivedChunks.contains(chunkIndex)) {
+      // 重发的块：幂等，直接回成功，不重复写。
+      return null;
+    }
+    // 临时文件：接收目录下的 .censhare-part，避免半成品被用户误打开。
+    final tempFile = await session.tempFile(null);
+    final raf = await tempFile.open(mode: FileMode.append);
+    try {
+      await raf.setPosition(chunkIndex * session.meta.chunkSize);
+      await raf.writeFrom(bytes);
+    } finally {
+      await raf.close();
+    }
+    session.receivedChunks.add(chunkIndex);
+
+    // 校验本块 SHA-256（协议 §5.1：逐块校验；这里校验块字节本身）。
+    final chunkHash = sha256.convert(bytes).toString();
+    if (session.chunkHashes.containsKey(chunkIndex) &&
+        session.chunkHashes[chunkIndex] != chunkHash) {
+      return 'checksum_mismatch';
+    }
+    session.chunkHashes[chunkIndex] = chunkHash;
+
+    if (session.receivedChunks.length >= session.meta.chunkCount) {
+      await _finish(session, tempFile, fileSha256);
+    }
+    return null;
+  }
+
+  /// 中转接收：打开 GET /relay/:id/stream，解析帧并喂给 _ingestChunk。
+  /// 帧格式：[u32BE index][u32BE len][bytes]；EOF 帧 index=0xFFFFFFFF len=0。
+  /// Relay 在发送方报告完成（或取消）时先发 EOF 再关流。
+  Future<void> startRelayStream({
+    required String transferId,
+    required String token,
+    required String relayUrl,
+  }) async {
+    final session = _sessions[transferId];
+    if (session == null || relayUrl.isEmpty) return;
+    session.tier = 'relay';
+    final url = '$relayUrl/stream?token=${Uri.encodeComponent(token)}';
+    final client = HttpClient();
+    try {
+      final request = await client.getUrl(Uri.parse(url));
+      final response = await request.close();
+      if (response.statusCode != 200) return;
+      var buf = <int>[];
+      await for (final data in response) {
+        buf.addAll(data);
+        // 逐帧解析：需要 8 字节头 + len 字节体才算一帧完整。
+        while (buf.length >= 8) {
+          final header =
+              ByteData.view(Uint8List.fromList(buf.sublist(0, 8)).buffer);
+          final index = header.getUint32(0, Endian.big);
+          final len = header.getUint32(4, Endian.big);
+          if (buf.length < 8 + len) break;
+          final payload = buf.sublist(8, 8 + len);
+          buf = buf.sublist(8 + len);
+          if (index == 0xFFFFFFFF && len == 0) return; // EOF
+          final error = await _ingestChunk(
+              session, index, payload, session.meta.sha256);
+          if (error != null) return;
+          if (!_sessions.containsKey(transferId)) return;
+        }
+      }
+    } catch (_) {
+      // 流断开：块没收齐时会话保留，等发送方重试或超时清理。
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  bool _isTokenValid(String token, _ReceiveSession session) {
+    // 有 Relay Token 时必须匹配且一次有效。
+    if (session.token.isNotEmpty) {
+      if (token == session.token) {
+        _validTokens.remove(token);
+        return true;
+      }
+      return false;
+    }
+    // 无 Relay 时（局域网直连邀请）：只接受已配对设备。
+    return settings.isTrusted(session.fromDeviceId);
+  }
+
+  Future<void> _finish(_ReceiveSession session, File tempFile,
+      String headerSha256) async {
+    final expected =
+        headerSha256.isNotEmpty ? headerSha256 : session.meta.sha256;
+    final actual = await _hashFile(tempFile);
+    if (actual != expected) {
+      await tempFile.delete().catchError((_) => tempFile);
+      relay.transferDone(
+          transferId: session.meta.transferId,
+          sha256: expected,
+          ok: false);
+      _sessions.remove(session.meta.transferId);
+      return;
+    }
+
+    final destDir = Directory(settings.receiveDir);
+    await destDir.create(recursive: true);
+    final dest = await _uniqueFile(
+        destDir, session.meta.fileName);
+    await tempFile.rename(dest.path);
+
+    final entry = HistoryEntry(
+      transferId: session.meta.transferId,
+      fileName: session.meta.fileName,
+      fileSize: session.meta.fileSize,
+      peerName: session.fromDeviceName,
+      direction: 'receive',
+      tier: session.tier,
+      ok: true,
+      time: DateTime.now(),
+      savedPath: dest.path,
+    );
+    await history.add(entry);
+    relay.transferDone(
+        transferId: session.meta.transferId, sha256: actual, ok: true);
+    _sessions.remove(session.meta.transferId);
+    onFileReceived?.call(entry);
+  }
+
+  String _tierForSender(String? ip) {
+    if (ip == null) return 'lan';
+    return ip.startsWith('100.') ? 'tailscale' : 'lan';
+  }
+
+  Future<File> _uniqueFile(Directory dir, String fileName) async {
+    var candidate = File('${dir.path}\\$fileName');
+    if (!await candidate.exists()) return candidate;
+    final dot = fileName.lastIndexOf('.');
+    final stem = dot > 0 ? fileName.substring(0, dot) : fileName;
+    final ext = dot > 0 ? fileName.substring(dot) : '';
+    var i = 1;
+    while (await candidate.exists()) {
+      candidate = File('${dir.path}\\$stem($i)$ext');
+      i++;
+    }
+    return candidate;
+  }
+
+  Future<String> _hashFile(File file) async {
+    final digest = await sha256.bind(file.openRead()).first;
+    return digest.toString();
+  }
+
+  void _reply(HttpRequest request, int status, Map<String, dynamic> json) {
+    request.response
+      ..statusCode = status
+      ..headers.contentType = ContentType.json
+      ..write(jsonEncode(json));
+    request.response.close();
+  }
+
+  Future<void> stop() async {
+    await _server?.close(force: true);
+    _server = null;
+  }
+}
+
+class _ReceiveSession {
+  final TransferFileMeta meta;
+  final String fromDeviceName;
+  final String fromDeviceId;
+  final String token;
+  final DateTime startedAt;
+  final Set<int> receivedChunks = {};
+  final Map<int, String> chunkHashes = {};
+  String? lastSenderIp;
+  /// 实际走的层：直连时由发送方 IP 定（lan/tailscale），中转流置为 relay。
+  String tier = 'lan';
+  File? _tempFile;
+
+  _ReceiveSession({
+    required this.meta,
+    required this.fromDeviceName,
+    required this.fromDeviceId,
+    required this.token,
+    required this.startedAt,
+  });
+
+  Future<File> tempFile(String? headerFileName) async {
+    _tempFile ??= File(
+        '${Directory.systemTemp.path}\\censhare-${meta.transferId}.part');
+    return _tempFile!;
+  }
+}

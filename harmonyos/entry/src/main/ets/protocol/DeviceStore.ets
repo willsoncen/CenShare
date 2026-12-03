@@ -1,0 +1,173 @@
+/**
+ * 本机设备身份与本地持久化。
+ * deviceId 为 UUID v4，首次生成后保存在 Preferences 里，不变。
+ * 配对过的设备、手动添加的 Tailscale 收藏设备、传输历史都存在本地，
+ * 不上传 Relay（Relay 只做内存注册表，重启即清空）。
+ */
+import preferences from '@ohos.data.preferences';
+import common from '@ohos.app.ability.common';
+import { DeviceInfo, DiscoveredDevice, PeerAddress, TransferHistoryItem } from './Types';
+import { PROTOCOL_VERSION } from './Types';
+import deviceInfo from '@ohos.deviceInfo';
+
+const STORE_NAME = 'censhare';
+const KEY_DEVICE_ID = 'deviceId';
+const KEY_DEVICE_NAME = 'deviceName';
+const KEY_RELAY_URL = 'relayUrl';
+const KEY_TAILSCALE_IP = 'tailscaleIp';
+const KEY_TRUSTED_AUTO_RECEIVE = 'trustedAutoReceive';
+const KEY_MANUAL_DEVICES = 'manualDevices';
+const KEY_PAIRED_DEVICES = 'pairedDevices';
+const KEY_HISTORY = 'history';
+
+let store: preferences.Preferences | null = null;
+
+export async function initStore(context: common.Context): Promise<void> {
+  if (store) {
+    return;
+  }
+  store = await preferences.getPreferences(context, STORE_NAME);
+}
+
+function uuidV4(): string {
+  // HarmonyOS 没有 crypto.randomUUID() 的稳定等价物时，用时间戳 + 随机数拼 UUID v4 格式。
+  const hex = (n: number): string => {
+    let s = '';
+    for (let i = 0; i < n; i++) {
+      s += Math.floor(Math.random() * 16).toString(16);
+    }
+    return s;
+  };
+  return `${hex(8)}-${hex(4)}-4${hex(3)}-${['8', '9', 'a', 'b'][Math.floor(Math.random() * 4)]}${hex(3)}-${hex(12)}`;
+}
+
+export function getDeviceId(): string {
+  let id = store?.getSync(KEY_DEVICE_ID, '') as string;
+  if (!id) {
+    id = uuidV4();
+    store?.putSync(KEY_DEVICE_ID, id);
+    store?.flush();
+  }
+  return id;
+}
+
+export function getDeviceName(): string {
+  return (store?.getSync(KEY_DEVICE_NAME, '') as string) || 'nova14pro';
+}
+
+export function setDeviceName(name: string): void {
+  store?.putSync(KEY_DEVICE_NAME, name);
+  store?.flush();
+}
+
+/** 默认中转（2026-12-02 已上线，NPM + HTTPS，Force SSL + WebSocket 已开） */
+export const DEFAULT_RELAY_WS_URL = 'wss://censhare.arm.202237.xyz/ws';
+export const DEFAULT_RELAY_HTTP_URL = 'https://censhare.arm.202237.xyz';
+
+export function getRelayUrl(): string {
+  // 默认公网中转 wss://censhare.arm.202237.xyz/ws；用户可在设置里改。
+  // 首次安装时 Preferences 里还没有值，返回默认值而非空串。
+  return (store?.getSync(KEY_RELAY_URL, '') as string) || DEFAULT_RELAY_WS_URL;
+}
+
+export function getRelayHttpUrl(): string {
+  return DEFAULT_RELAY_HTTP_URL;
+}
+
+export function setRelayUrl(url: string): void {
+  store?.putSync(KEY_RELAY_URL, url);
+  store?.flush();
+}
+
+/**
+ * 本机 Tailscale IP（100.x）。
+ * HarmonyOS 上 Tailscale 由 ClashBox 出站提供，应用无法直接读取 ClashBox 的
+ * Tailscale 接口地址，因此默认由用户在设置里填一次；以后若 ClashBox 暴露
+ * 本地查询接口，可在此改为自动读取。
+ */
+export function getTailscaleIp(): string {
+  return (store?.getSync(KEY_TAILSCALE_IP, '') as string) || '';
+}
+
+export function setTailscaleIp(ip: string): void {
+  store?.putSync(KEY_TAILSCALE_IP, ip);
+  store?.flush();
+}
+
+/** 信任设备后自动接收（默认关） */
+export function getTrustedAutoReceive(): boolean {
+  return (store?.getSync(KEY_TRUSTED_AUTO_RECEIVE, false) as boolean) || false;
+}
+
+export function setTrustedAutoReceive(v: boolean): void {
+  store?.putSync(KEY_TRUSTED_AUTO_RECEIVE, v);
+  store?.flush();
+}
+
+export function getManualDevices(): DiscoveredDevice[] {
+  const raw = (store?.getSync(KEY_MANUAL_DEVICES, '[]') as string) || '[]';
+  try {
+    return JSON.parse(raw) as DiscoveredDevice[];
+  } catch {
+    return [];
+  }
+}
+
+export function saveManualDevices(list: DiscoveredDevice[]): void {
+  store?.putSync(KEY_MANUAL_DEVICES, JSON.stringify(list));
+  store?.flush();
+}
+
+export function getPairedDeviceIds(): string[] {
+  const raw = (store?.getSync(KEY_PAIRED_DEVICES, '[]') as string) || '[]';
+  try {
+    return JSON.parse(raw) as string[];
+  } catch {
+    return [];
+  }
+}
+
+export function addPairedDevice(deviceId: string): void {
+  const list = getPairedDeviceIds();
+  if (!list.includes(deviceId)) {
+    list.push(deviceId);
+    store?.putSync(KEY_PAIRED_DEVICES, JSON.stringify(list));
+    store?.flush();
+  }
+}
+
+export function getHistory(): TransferHistoryItem[] {
+  const raw = (store?.getSync(KEY_HISTORY, '[]') as string) || '[]';
+  try {
+    return JSON.parse(raw) as TransferHistoryItem[];
+  } catch {
+    return [];
+  }
+}
+
+export function addHistory(item: TransferHistoryItem): void {
+  const list = getHistory();
+  list.unshift(item);
+  store?.putSync(KEY_HISTORY, JSON.stringify(list.slice(0, 100)));
+  store?.flush();
+}
+
+export function buildSelfDevice(lanIp: string): DeviceInfo {
+  const addresses: PeerAddress[] = [];
+  if (lanIp) {
+    addresses.push({ kind: 'lan', ip: lanIp, port: 53317 });
+  }
+  const tsIp = getTailscaleIp();
+  if (tsIp) {
+    addresses.push({ kind: 'tailscale', ip: tsIp, port: 53317 });
+  }
+  return {
+    deviceId: getDeviceId(),
+    deviceName: getDeviceName(),
+    platform: 'harmonyos',
+    model: deviceInfo.deviceType === 'tablet' ? 'MatePad' : 'nova 14 Pro',
+    osVersion: `HarmonyOS ${deviceInfo.osFullName ?? ''}`.trim(),
+    appVersion: PROTOCOL_VERSION,
+    addresses: addresses
+  };
+}

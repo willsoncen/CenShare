@@ -1,0 +1,147 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:shared_preferences/shared_preferences.dart';
+
+import '../models/device.dart';
+
+/// 本地设置：设备身份、Relay 地址、信任设备、手动添加的 Tailscale 设备。
+/// 全部只存在本机，不上传（Relay 只收注册时必要的设备名与地址，见协议 §4.1）。
+class SettingsService {
+  static const _kDeviceId = 'device_id';
+  static const _kDeviceName = 'device_name';
+  static const _kRelayUrl = 'relay_url';
+  static const _kAutoAcceptTrusted = 'auto_accept_trusted';
+  static const _kTrustedDeviceIds = 'trusted_device_ids';
+  static const _kManualDevices = 'manual_devices_json';
+  static const _kReceiveDir = 'receive_dir';
+
+  /// 默认 Relay 地址：公网中转（NPM + HTTPS，2026-12-02 已上线）。
+  /// Pixel 不进 Tailscale（Google VPN 常开），Windows 也默认走这个公网地址；
+  /// 局域网直连与 Tailscale 直连仍优先，中转只是兜底。
+  static const defaultRelayUrl = 'wss://censhare.arm.202237.xyz/ws';
+
+  final SharedPreferences _prefs;
+
+  SettingsService(this._prefs);
+
+  static Future<SettingsService> load() async =>
+      SettingsService(await SharedPreferences.getInstance());
+
+  /// 设备 ID：UUID v4，首次生成后本地保存，永不改变（协议 §2）。
+  String get deviceId {
+    var id = _prefs.getString(_kDeviceId);
+    if (id == null || id.isEmpty) {
+      id = newUuidV4();
+      _prefs.setString(_kDeviceId, id);
+    }
+    return id;
+  }
+
+  String get deviceName => _prefs.getString(_kDeviceName) ?? 'Windows';
+
+  Future<void> setDeviceName(String name) =>
+      _prefs.setString(_kDeviceName, name.trim().isEmpty ? 'Windows' : name.trim());
+
+  String get relayUrl => _prefs.getString(_kRelayUrl) ?? defaultRelayUrl;
+
+  Future<void> setRelayUrl(String url) =>
+      _prefs.setString(_kRelayUrl, url.trim());
+
+  /// 是否信任已配对设备后自动接收（默认关，协议 §6）。
+  bool get autoAcceptTrusted =>
+      _prefs.getBool(_kAutoAcceptTrusted) ?? false;
+
+  Future<void> setAutoAcceptTrusted(bool value) =>
+      _prefs.setBool(_kAutoAcceptTrusted, value);
+
+  Set<String> get trustedDeviceIds =>
+      _prefs.getStringList(_kTrustedDeviceIds)?.toSet() ?? {};
+
+  Future<void> addTrustedDevice(String deviceId) async {
+    final ids = trustedDeviceIds..add(deviceId);
+    await _prefs.setStringList(_kTrustedDeviceIds, ids.toList());
+  }
+
+  Future<void> removeTrustedDevice(String deviceId) async {
+    final ids = trustedDeviceIds..remove(deviceId);
+    await _prefs.setStringList(_kTrustedDeviceIds, ids.toList());
+  }
+
+  bool isTrusted(String deviceId) => trustedDeviceIds.contains(deviceId);
+
+  /// 手动添加的设备（填对方 Tailscale IP + 端口 53317，跨网保底，协议 §2.1 B）。
+  List<Device> get manualDevices {
+    final raw = _prefs.getString(_kManualDevices);
+    if (raw == null || raw.isEmpty) return [];
+    try {
+      final list = jsonDecode(raw) as List;
+      return list
+          .whereType<Map>()
+          .map((m) => Device.fromJson(
+                Map<String, dynamic>.from(m as Map<dynamic, dynamic>),
+                source: DeviceSource.manual,
+              ))
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<void> saveManualDevices(List<Device> devices) => _prefs.setString(
+        _kManualDevices,
+        jsonEncode(devices.map((d) => d.toJson()).toList()),
+      );
+
+  Future<void> addManualDevice(Device device) async {
+    final list = manualDevices
+      ..removeWhere((d) => d.deviceId == device.deviceId);
+    list.add(device);
+    await saveManualDevices(list);
+  }
+
+  Future<void> removeManualDevice(String deviceId) async {
+    final list = manualDevices
+      ..removeWhere((d) => d.deviceId == deviceId);
+    await saveManualDevices(list);
+  }
+
+  /// 接收目录：默认 %USERPROFILE%\Downloads（下载根目录，协议 §5.3）。
+  /// 2026-12-03 改：之前默认是 Downloads\CenShare 子目录，用户要文件
+  /// 直接进系统“下载”根目录，不用再一层层找。
+  String get receiveDir {
+    final saved = _prefs.getString(_kReceiveDir);
+    if (saved != null && saved.isNotEmpty) {
+      // 迁移：已装版本存的是旧默认 Downloads\CenShare，替换成新默认并保存；
+      // 用户自己改过的自定义目录不动。
+      if (saved == _legacyDefaultReceiveDir) {
+        final dir = defaultReceiveDir;
+        unawaited(_prefs.setString(_kReceiveDir, dir));
+        return dir;
+      }
+      return saved;
+    }
+    return defaultReceiveDir;
+  }
+
+  /// 默认接收目录：%USERPROFILE%\Downloads，取不到 USERPROFILE 时回退
+  /// 到 C:\Users\Public\Downloads。
+  static String get defaultReceiveDir {
+    final home = Platform.environment['USERPROFILE'] ?? '';
+    return home.isEmpty
+        ? r'C:\Users\Public\Downloads'
+        : '$home\\Downloads';
+  }
+
+  /// 旧默认接收目录（2026-12-03 之前）：Downloads\CenShare，仅用于迁移判断。
+  static String get _legacyDefaultReceiveDir {
+    final home = Platform.environment['USERPROFILE'] ?? '';
+    return home.isEmpty
+        ? r'C:\Users\Public\Downloads\CenShare'
+        : '$home\\Downloads\\CenShare';
+  }
+
+  Future<void> setReceiveDir(String dir) =>
+      _prefs.setString(_kReceiveDir, dir);
+}

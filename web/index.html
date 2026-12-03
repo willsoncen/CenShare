@@ -1,0 +1,695 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CenShare 网页版（临时）</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; margin: 0; background: #101418; color: #e8eef4; }
+  header { background: #1b6ef3; color: #fff; padding: 14px 18px; }
+  header h1 { margin: 0; font-size: 20px; }
+  header p { margin: 4px 0 0; font-size: 13px; opacity: .9; }
+  main { max-width: 760px; margin: 0 auto; padding: 16px; }
+  .card { background: #1a212b; border: 1px solid #2b3644; border-radius: 12px; padding: 16px; margin-bottom: 14px; }
+  .card h2 { margin: 0 0 10px; font-size: 16px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  input[type=text], input[type=url] { background: #0e1319; color: #e8eef4; border: 1px solid #33404f; border-radius: 8px; padding: 9px 10px; font-size: 14px; }
+  input[type=text] { flex: 1; min-width: 140px; }
+  button { background: #1b6ef3; color: #fff; border: 0; border-radius: 8px; padding: 9px 16px; font-size: 14px; cursor: pointer; }
+  button:disabled { background: #3a4552; cursor: not-allowed; }
+  button.secondary { background: #2b3644; }
+  button.danger { background: #c0392b; }
+  .status { font-size: 14px; margin-top: 8px; }
+  .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; vertical-align: middle; }
+  .dot.on { background: #2ecc71; } .dot.off { background: #e74c3c; } .dot.busy { background: #f39c12; }
+  .device { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 10px 4px; border-top: 1px solid #2b3644; }
+  .device:first-of-type { border-top: 0; }
+  .badge { font-size: 12px; background: #243447; border-radius: 6px; padding: 2px 7px; margin-left: 6px; white-space: nowrap; }
+  .muted { color: #9fb0c3; font-size: 13px; }
+  .drop { border: 2px dashed #3a4a5e; border-radius: 12px; padding: 26px 12px; text-align: center; color: #9fb0c3; cursor: pointer; }
+  .drop.over { border-color: #1b6ef3; color: #fff; background: #16233a; }
+  .progress { height: 10px; background: #0e1319; border-radius: 6px; overflow: hidden; margin-top: 8px; }
+  .progress > div { height: 100%; background: #1b6ef3; width: 0%; }
+  #log { white-space: pre-wrap; font-size: 13px; line-height: 1.6; max-height: 220px; overflow-y: auto; background: #0e1319; border-radius: 8px; padding: 10px; }
+  .modal { position: fixed; inset: 0; background: rgba(0,0,0,.65); display: none; align-items: center; justify-content: center; z-index: 10; }
+  .modal.open { display: flex; }
+  .modal .box { background: #1a212b; border: 1px solid #33404f; border-radius: 12px; padding: 20px; width: min(92vw, 440px); }
+  .code { font-size: 28px; letter-spacing: 6px; text-align: center; font-weight: 700; margin: 12px 0; }
+  code { background: #0e1319; padding: 1px 6px; border-radius: 5px; }
+  details { font-size: 13px; color: #9fb0c3; }
+  details summary { cursor: pointer; color: #cfe0f2; }
+</style>
+</head>
+<body>
+<header>
+  <h1>CenShare 网页版（临时）</h1>
+  <p>不用安装，浏览器打开就能和 Pixel 互传文件。走中转，走原图原文件，不存服务器。</p>
+</header>
+<main>
+
+  <section class="card">
+    <h2>1. 连接中转</h2>
+    <div class="row">
+      <input id="deviceName" type="text" value="Work-PC" maxlength="24" title="设备名">
+      <button id="btnConnect">连接</button>
+      <button id="btnDisconnect" class="secondary" disabled>断开</button>
+    </div>
+    <div class="status"><span id="connDot" class="dot off"></span><span id="connText">未连接</span></div>
+    <div class="muted" style="margin-top:6px">中转地址：<code id="relayLabel">wss://censhare.arm.202237.xyz/ws</code>（可在下方“高级”里改）</div>
+    <details style="margin-top:8px">
+      <summary>高级：改中转地址</summary>
+      <div class="row" style="margin-top:8px">
+        <input id="wsUrl" type="url" value="wss://censhare.arm.202237.xyz/ws" style="flex:2;min-width:260px">
+        <input id="httpBase" type="url" value="https://censhare.arm.202237.xyz" style="flex:1;min-width:200px">
+      </div>
+      <p class="muted">WS 是信令地址，HTTP 是中转文件地址（一般是同一个域名，WS 多一个 /ws）。改完点“连接”生效。</p>
+    </details>
+  </section>
+
+  <section class="card">
+    <h2>2. 在线设备</h2>
+    <div id="deviceList"><p class="muted">还没连接中转。</p></div>
+    <p class="muted">说明：列表里只显示同样连着中转的设备。Pixel 上的 CenShare 打开并显示“已连接中转”，这里才会出现 Pixel9Pro。徽标说明：<span class="badge">中转</span> 表示经中转发现；<span class="badge">局域网</span> / <span class="badge">Tailscale</span> 是对方上报的直连地址，仅作参考——浏览器发文件走中转，不走直连。</p>
+  </section>
+
+  <section class="card">
+    <h2>3. 发文件给对方</h2>
+    <div class="row" style="margin-bottom:10px">
+      <label class="muted" for="targetSelect">发给：</label>
+      <select id="targetSelect" style="flex:1;background:#0e1319;color:#e8eef4;border:1px solid #33404f;border-radius:8px;padding:9px">
+        <option value="">— 先连接，再选设备 —</option>
+      </select>
+      <button id="btnPair" class="secondary" disabled>配对</button>
+    </div>
+    <div id="drop" class="drop">把文件拖到这里，或点一下选择文件<br><span style="font-size:12px">文档 / 图片都行，原样传输，不压缩</span></div>
+    <input id="fileInput" type="file" hidden>
+    <div id="sendInfo" class="status muted"></div>
+    <div class="progress" id="sendProgressWrap" style="display:none"><div id="sendProgress"></div></div>
+    <div id="sendStatus" class="status"></div>
+  </section>
+
+  <section class="card">
+    <h2>4. 收到的文件</h2>
+    <div id="receiveList"><p class="muted">对方发文件过来时，这里会弹出接收确认。</p></div>
+  </section>
+
+  <section class="card">
+    <h2>日志</h2>
+    <div id="log"></div>
+  </section>
+
+</main>
+
+<!-- 接收确认弹窗 -->
+<div id="offerModal" class="modal">
+  <div class="box">
+    <h3 style="margin-top:0">收到文件</h3>
+    <p id="offerText"></p>
+    <div class="row" style="justify-content:flex-end">
+      <button id="btnReject" class="danger">拒绝</button>
+      <button id="btnAccept">接收</button>
+    </div>
+    <div id="recvProgressWrap" class="progress" style="display:none"><div id="recvProgress"></div></div>
+    <div id="recvStatus" class="status"></div>
+  </div>
+</div>
+
+<!-- 配对弹窗 -->
+<div id="pairModal" class="modal">
+  <div class="box">
+    <h3 style="margin-top:0" id="pairTitle">配对</h3>
+    <p id="pairText"></p>
+    <div id="pairCodeShow" style="display:none">
+      <p class="muted">对方设备上应输入这个 6 位码（10 分钟有效）：</p>
+      <div class="code" id="pairCode"></div>
+    </div>
+    <div id="pairCodeInput" style="display:none">
+      <p class="muted">请在下方输入对方设备上显示的 6 位配对码：</p>
+      <input id="pairCodeField" type="text" inputmode="numeric" maxlength="6" placeholder="6 位数字" style="width:100%;text-align:center;font-size:22px;letter-spacing:6px">
+    </div>
+    <div class="row" style="justify-content:flex-end;margin-top:12px">
+      <button id="pairClose" class="secondary">关闭</button>
+      <button id="pairConfirm" style="display:none">确认配对</button>
+    </div>
+    <div id="pairStatus" class="status"></div>
+  </div>
+</div>
+
+<script>
+'use strict';
+/* =====================================================================
+   CenShare 网页版（临时客户端）— CenShare Protocol v1
+   信令：WSS JSON（见 protocol/PROTOCOL.md §4）
+   文件：HTTPS 中转（§5.2）：POST /relay/<id>?token=..&chunkIndex=..
+         接收：GET  /relay/<id>/stream?token=..，帧 = [u32BE index][u32BE len][bytes]，
+         EOF 帧 index=0xFFFFFFFF len=0。
+   注意（已实测确认的两个中转缺口，见本页底部说明与 server/RELAY_WEB_PATCH.patch）：
+   A. 中转收到 transfer_accept 后只把一次性 Token 发给发送方，不发给接收方，
+      接收方因此无法打开下载流。接收端要等中转下发 transfer_token 消息，
+      没收到会明确报错，而不是静默卡住。
+   B. 浏览器发跨域请求会先做 CORS 预检，中转目前不回 CORS 头，预检会失败。
+      同样需要中转补 CORS（见补丁）。补丁部署前，浏览器端上传/下载都会
+      被浏览器拦截并报 CORS 错误，本页会原样显示。
+   直连：浏览器无法向对方 53317 端口做直连（对方接收服务无 CORS 头，且
+   HTTPS 页面不允许 mixed-content 请求 http 直连地址），所以网页版只走中转。
+   ===================================================================== */
+
+const CHUNK_SIZE = 1048576;            // 1 MiB，协议 §2
+const APP_VERSION = '1.0.0';           // 协议 §8：中转只认 1.0.0
+const HEARTBEAT_MS = 15000;            // 协议 §4.2
+const DIRECT_TIMEOUT_MS = 3000;        // 直连尝试 3 秒（浏览器里基本都会直接失败，见上）
+const TOKEN_WAIT_MS = 15000;           // 等接收方令牌的最长等待
+
+const $ = (id) => document.getElementById(id);
+const logEl = $('log');
+function log(msg) {
+  const t = new Date().toLocaleTimeString('zh-CN', { hour12: false });
+  logEl.textContent += `[${t}] ${msg}\n`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function humanErr(code) {
+  return {
+    ok: '成功', device_offline: '对方不在线', not_paired: '还没配对，请先点“配对”',
+    token_expired: '令牌过期或已失效，请重新发起传输', checksum_mismatch: '校验失败，请重发',
+    transfer_cancelled: '对方取消了', timeout: '直连超时，已改走中转',
+    receiver_not_ready: '对方还没准备好接收，正在重试', version_unsupported: '版本不被中转接受',
+    not_registered: '还没注册，请重新连接', transfer_not_found: '传输已不存在，可能已过期',
+  }[code] || code;
+}
+function uuid() {
+  return (crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, c => {
+    const r = Math.random() * 16 | 0;
+    return (c === 'x' ? r : (r & 0x3 | 0x8)).toString(16);
+  }));
+}
+function fmtSize(n) {
+  if (n < 1024) return n + ' B';
+  if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+  if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+  return (n / 1073741824).toFixed(2) + ' GB';
+}
+
+/* ---- SHA-256：优先用 crypto.subtle（https / file:// 都可用）；不可用时用内置纯 JS 实现 ---- */
+async function sha256Hex(data) { // data: Blob | ArrayBuffer | Uint8Array
+  const buf = data instanceof Blob ? await data.arrayBuffer()
+    : (data instanceof ArrayBuffer ? data : data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength));
+  if (crypto.subtle) {
+    const d = await crypto.subtle.digest('SHA-256', buf);
+    return [...new Uint8Array(d)].map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+  return sha256Js(new Uint8Array(buf));
+}
+function sha256Js(bytes) { // 精简 SHA-256（FIPS 180-4），仅作 crypto.subtle 不可用时的兜底
+  const K = [0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  let h0=0x6a09e667,h1=0xbb67ae85,h2=0x3c6ef372,h3=0xa54ff53a,h4=0x510e527f,h5=0x9b05688c,h6=0x1f83d9ab,h7=0x5be0cd19;
+  const ml = bytes.length * 8;
+  const padded = new Uint8Array((((bytes.length + 9 + 63) >> 6) << 6));
+  padded.set(bytes); padded[bytes.length] = 0x80;
+  const dv = new DataView(padded.buffer);
+  dv.setUint32(padded.length - 4, ml >>> 0); dv.setUint32(padded.length - 8, Math.floor(ml / 4294967296));
+  const w = new Uint32Array(64);
+  const rotr = (x, n) => (x >>> n) | (x << (32 - n));
+  for (let off = 0; off < padded.length; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >>> 3);
+      const s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >>> 10);
+      w[i] = (w[i-16] + s0 + w[i-7] + s1) | 0;
+    }
+    let a=h0,b=h1,c=h2,d=h3,e=h4,f=h5,g=h6,h=h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e,6) ^ rotr(e,11) ^ rotr(e,25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + K[i] + w[i]) | 0;
+      const S0 = rotr(a,2) ^ rotr(a,13) ^ rotr(a,22);
+      const mj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + mj) | 0;
+      h=g; g=f; f=e; e=(d+t1)|0; d=c; c=b; b=a; a=(t1+t2)|0;
+    }
+    h0=(h0+a)|0; h1=(h1+b)|0; h2=(h2+c)|0; h3=(h3+d)|0; h4=(h4+e)|0; h5=(h5+f)|0; h6=(h6+g)|0; h7=(h7+h)|0;
+  }
+  return [h0,h1,h2,h3,h4,h5,h6,h7].map(x => (x>>>0).toString(16).padStart(8,'0')).join('');
+}
+
+/* ---- 状态 ---- */
+let ws = null, connected = false, heartbeatTimer = null, reconnectTimer = null;
+let deviceId = localStorage.getItem('censhare-web-device-id') || null;
+if (!deviceId) { deviceId = uuid(); localStorage.setItem('censhare-web-device-id', deviceId); }
+let devices = [];                 // 在线设备（不含自己）
+let pairedIds = new Set(JSON.parse(localStorage.getItem('censhare-web-paired') || '[]'));
+let pendingSends = new Map();     // transferId -> {file, target, fileMeta}
+let pendingOffer = null;          // 正在处理的 transfer_offer
+let incomingToken = new Map();    // transferId -> {token, relayUrl}（由 transfer_token 消息下发）
+let tokenWaiters = new Map();     // transferId -> resolve(tokenInfo)
+
+function savePaired() { localStorage.setItem('censhare-web-paired', JSON.stringify([...pairedIds])); }
+function setConn(on, text) {
+  connected = on;
+  $('connDot').className = 'dot ' + (on ? 'on' : 'off');
+  $('connText').textContent = text;
+  $('btnConnect').disabled = on;
+  $('btnDisconnect').disabled = !on;
+  $('relayLabel').textContent = $('wsUrl').value;
+}
+function sendWs(obj) {
+  if (ws && ws.readyState === WebSocket.OPEN) { ws.send(JSON.stringify(obj)); return true; }
+  return false;
+}
+function myDevice() {
+  return {
+    deviceId,
+    deviceName: $('deviceName').value.trim() || 'Work-PC',
+    platform: 'windows',
+    model: 'Web (' + (navigator.userAgentData?.platform || navigator.platform || 'Windows') + ')',
+    osVersion: navigator.userAgent.slice(0, 120),
+    appVersion: APP_VERSION,
+    addresses: [], // 浏览器拿不到本机局域网/Tailscale IP，所以不报直连地址
+  };
+}
+
+/* ---- 连接 ---- */
+function connect() {
+  const url = $('wsUrl').value.trim();
+  if (!url) { alert('请先填中转 WS 地址'); return; }
+  if (ws) { try { ws.close(); } catch (e) {} }
+  setConn(false, '正在连接…');
+  log('正在连接中转：' + url);
+  ws = new WebSocket(url);
+  ws.onopen = () => {
+    log('WebSocket 已连接，正在注册…');
+    sendWs({ type: 'register', device: myDevice(), timestampMs: Date.now() });
+    clearInterval(heartbeatTimer);
+    heartbeatTimer = setInterval(() => sendWs({ type: 'ping', timestampMs: Date.now() }), HEARTBEAT_MS);
+  };
+  ws.onmessage = (ev) => {
+    let msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    handleMessage(msg);
+  };
+  ws.onclose = () => {
+    clearInterval(heartbeatTimer);
+    setConn(false, '已断开（点“连接”重试）');
+    log('与中转断开连接');
+    renderDevices();
+  };
+  ws.onerror = () => log('WebSocket 出错（多半是中转地址不对或网络不通）');
+}
+function disconnect() {
+  clearTimeout(reconnectTimer);
+  if (ws) { try { ws.close(); } catch (e) {} }
+  ws = null;
+  setConn(false, '已断开');
+}
+
+/* ---- 信令处理（协议 §4） ---- */
+function handleMessage(msg) {
+  switch (msg.type) {
+    case 'registered':
+      setConn(true, '已连接中转（' + myDevice().deviceName + '）');
+      log('注册成功，deviceId：' + msg.deviceId);
+      break;
+    case 'pong': break;
+    case 'device_list':
+      devices = (msg.devices || []).filter(d => d.deviceId !== deviceId);
+      renderDevices();
+      break;
+    case 'error':
+      log('中转返回错误：' + msg.code + '（' + humanErr(msg.code) + '）' + (msg.message ? ' ' + msg.message : ''));
+      if (msg.code === 'not_paired') alert('还没配对：请先在设备列表里点“配对”，对方确认后再发。');
+      if (msg.code === 'device_offline') alert('对方不在线：请确认对方打开了 CenShare 且显示“已连接中转”。');
+      break;
+    case 'pair_offer': onPairOffer(msg); break;
+    case 'pair_code': onPairCode(msg); break;
+    case 'pair_result': onPairResult(msg); break;
+    case 'transfer_offer': onTransferOffer(msg); break;
+    case 'transfer_accept': onTransferAccept(msg); break;
+    case 'transfer_token': onTransferToken(msg); break; // 补丁下发给接收方的令牌（见文件头说明 A）
+    case 'transfer_done': {
+      log('对方确认传输完成：' + (msg.transferId || '').slice(0, 8));
+      break;
+    }
+    case 'transfer_cancel':
+      log('对方取消了传输：' + (msg.transferId || '').slice(0, 8));
+      alert('对方取消了传输。');
+      break;
+    default:
+      log('收到未处理的消息：' + msg.type);
+  }
+}
+
+/* ---- 设备列表 ---- */
+function badgeFor(d) {
+  const kinds = (d.addresses || []).map(a => a.kind);
+  let b = '<span class="badge">中转</span>';
+  if (kinds.includes('lan')) b += '<span class="badge">局域网</span>';
+  if (kinds.includes('tailscale')) b += '<span class="badge">Tailscale</span>';
+  return b;
+}
+function renderDevices() {
+  const list = $('deviceList');
+  const sel = $('targetSelect');
+  const cur = sel.value;
+  sel.innerHTML = '<option value="">— 选择设备 —</option>';
+  if (!connected) { list.innerHTML = '<p class="muted">还没连接中转。</p>'; $('btnPair').disabled = true; return; }
+  if (!devices.length) {
+    list.innerHTML = '<p class="muted">暂未发现设备。请确认对方已打开 CenShare 且显示“已连接中转”。</p>';
+  } else {
+    list.innerHTML = '';
+    devices.forEach(d => {
+      const div = document.createElement('div');
+      div.className = 'device';
+      const paired = pairedIds.has(d.deviceId);
+      div.innerHTML = '<div><strong></strong>' + badgeFor(d) +
+        '<div class="muted">' + (d.model || d.platform || '') + ' · ' + (paired ? '已配对' : '未配对') + '</div></div>';
+      div.querySelector('strong').textContent = d.deviceName;
+      const btn = document.createElement('button');
+      btn.className = 'secondary'; btn.textContent = '发文件';
+      btn.onclick = () => { sel.value = d.deviceId; $('fileInput').click(); };
+      div.appendChild(btn);
+      list.appendChild(div);
+      const opt = document.createElement('option');
+      opt.value = d.deviceId; opt.textContent = d.deviceName + (paired ? '（已配对）' : '（未配对）');
+      sel.appendChild(opt);
+    });
+  }
+  if ([...sel.options].some(o => o.value === cur)) sel.value = cur;
+  $('btnPair').disabled = !sel.value;
+}
+$('targetSelect').addEventListener('change', () => { $('btnPair').disabled = !$('targetSelect').value; });
+
+/* ---- 配对（协议 §4.3；服务端语义：确认方是收到 pair_offer 的目标设备） ---- */
+let pairPendingTarget = null;
+$('btnPair').onclick = () => {
+  const id = $('targetSelect').value;
+  const d = devices.find(x => x.deviceId === id);
+  if (!d) return;
+  pairPendingTarget = d;
+  if (!sendWs({ type: 'pair_request', fromDeviceId: deviceId, toDeviceName: d.deviceName })) {
+    alert('还没连接中转'); return;
+  }
+  log('已向 ' + d.deviceName + ' 发起配对请求，等对方确认…');
+  $('pairTitle').textContent = '配对：' + d.deviceName;
+  $('pairText').textContent = '已发送配对请求。对方设备上会显示 6 位码，对方告诉你之后，你也可以在这里输入确认。';
+  $('pairCodeShow').style.display = 'none';
+  $('pairCodeInput').style.display = 'none';
+  $('pairConfirm').style.display = 'none';
+  $('pairStatus').textContent = '等待对方回应…';
+  $('pairModal').classList.add('open');
+};
+function onPairCode(msg) { // 我是发起方：中转把码发给我展示
+  $('pairTitle').textContent = '配对码';
+  $('pairText').textContent = '把下面这个 6 位码告诉对方，让对方在它的设备上输入（或对方直接点确认）。10 分钟内有效。';
+  $('pairCodeShow').style.display = 'block';
+  $('pairCodeInput').style.display = 'none';
+  $('pairConfirm').style.display = 'none';
+  $('pairCode').textContent = msg.code || '';
+  $('pairStatus').textContent = '';
+  $('pairModal').classList.add('open');
+  log('收到配对码（展示给对方）：' + (msg.code || ''));
+}
+function onPairOffer(msg) { // 我是接收方：对方请求配对，中转把码也发给了我
+  pairPendingTarget = { deviceId: msg.fromDeviceId, deviceName: msg.fromDeviceName || '对方设备' };
+  $('pairTitle').textContent = '配对请求';
+  $('pairText').textContent = (msg.fromDeviceName || '对方设备') + ' 请求与你配对。下面就是本次配对码，点“确认配对”即可完成（对方那边也会收到结果）。';
+  $('pairCodeShow').style.display = 'block';
+  $('pairCodeInput').style.display = 'none';
+  $('pairConfirm').style.display = '';
+  $('pairCode').textContent = msg.code || '';
+  $('pairStatus').textContent = '';
+  $('pairModal').classList.add('open');
+  log('收到配对请求，来自 ' + (msg.fromDeviceName || msg.fromDeviceId));
+}
+$('pairConfirm').onclick = () => {
+  const code = $('pairCode').textContent.trim();
+  if (!pairPendingTarget || !/^\d{6}$/.test(code)) { $('pairStatus').textContent = '配对码无效'; return; }
+  sendWs({ type: 'pair_confirm', fromDeviceId: pairPendingTarget.deviceId, code });
+  $('pairStatus').textContent = '已发送确认，等中转回结果…';
+  log('已发送配对确认');
+};
+$('pairClose').onclick = () => $('pairModal').classList.remove('open');
+function onPairResult(msg) {
+  const ok = msg.ok === true;
+  const peerId = msg.pairedDeviceId;
+  if (ok && peerId) {
+    pairedIds.add(peerId); savePaired();
+    log('配对成功：' + peerId.slice(0, 8));
+    $('pairStatus').textContent = '配对成功，以后可以直接发文件。';
+    renderDevices();
+  } else {
+    log('配对失败：' + (msg.reason || ''));
+    $('pairStatus').textContent = '配对失败：' + humanErr(msg.reason || '') + '。请重新发起配对（码一次有效）。';
+  }
+}
+
+/* ---- 发送（协议 §4.4 + §5.2） ---- */
+const drop = $('drop'), fileInput = $('fileInput');
+drop.onclick = () => fileInput.click();
+drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
+drop.ondragleave = () => drop.classList.remove('over');
+drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove('over'); if (e.dataTransfer.files.length) startSend(e.dataTransfer.files[0]); };
+fileInput.onchange = () => { if (fileInput.files.length) startSend(fileInput.files[0]); fileInput.value = ''; };
+
+async function startSend(file) {
+  const targetId = $('targetSelect').value;
+  const target = devices.find(d => d.deviceId === targetId);
+  if (!connected) { alert('请先连接中转'); return; }
+  if (!target) { alert('请先在“发给”里选一台在线设备'); return; }
+  if (file.size <= 0) { alert('文件是空的'); return; }
+  if (file.size > 2 * 1024 * 1024 * 1024) { alert('单个文件不能超过 2 GB'); return; }
+  $('sendStatus').textContent = '正在算校验值…';
+  $('sendInfo').textContent = file.name + '（' + fmtSize(file.size) + '）→ ' + target.deviceName;
+  const sha = await sha256Hex(file);
+  const chunkCount = Math.ceil(file.size / CHUNK_SIZE);
+  const transferId = uuid();
+  const fileMeta = { fileName: file.name, fileSize: file.size, mimeType: file.type || 'application/octet-stream', sha256: sha, chunkSize: CHUNK_SIZE, chunkCount };
+  pendingSends.set(transferId, { transferId, file, target, fileMeta });
+  log('发起传输：' + file.name + '（' + chunkCount + ' 块）→ ' + target.deviceName);
+  if (!sendWs({ type: 'request_transfer', transferId, fromDeviceId: deviceId, toDeviceId: target.deviceId, file: fileMeta, timestampMs: Date.now() })) {
+    $('sendStatus').textContent = '发送失败：没连上中转';
+    return;
+  }
+  $('sendStatus').textContent = '已发请求，等对方点“接收”…（对方 15 分钟内没反应会自动过期）';
+}
+
+async function onTransferAccept(msg) {
+  const pending = pendingSends.get(msg.transferId);
+  if (!pending) return; // 不是我发起的传输
+  if (!msg.accepted) {
+    $('sendStatus').textContent = '对方拒绝了接收';
+    log('对方拒绝接收');
+    pendingSends.delete(msg.transferId);
+    return;
+  }
+  const token = msg.oneTimeToken, relayUrl = msg.relayUrl;
+  if (!token || !relayUrl) { $('sendStatus').textContent = '对方接受了，但中转没给令牌，请重试'; return; }
+  log('对方已接受，开始传（中转通道）。直连地址：' + JSON.stringify(msg.directAddresses || []));
+  $('sendStatus').textContent = '对方已接受，正在传输…';
+  $('sendProgressWrap').style.display = 'block';
+  try {
+    await uploadViaRelay(pending, token, relayUrl, msg.directAddresses || []);
+    sendWs({ type: 'transfer_done', transferId: msg.transferId, sha256: pending.fileMeta.sha256, ok: true });
+    $('sendStatus').textContent = '发送完成（中转）';
+    log('发送完成：' + pending.file.name);
+  } catch (err) {
+    $('sendStatus').textContent = '发送失败：' + err.message;
+    log('发送失败：' + err.message);
+    sendWs({ type: 'transfer_cancel', transferId: msg.transferId, reason: 'send_failed' });
+  } finally {
+    pendingSends.delete(msg.transferId);
+  }
+}
+
+async function tryDirectOnce(url, chunk, index, fileMeta, token) {
+  // 浏览器直连基本不可行（对方接收服务无 CORS 头；HTTPS 页还会拦 mixed-content），
+  // 这里只做一次 3 秒尝试，任何失败都立刻降级到中转，不卡住。
+  const ctrl = new AbortController();
+  const t = setTimeout(() => ctrl.abort(), DIRECT_TIMEOUT_MS);
+  try {
+    const res = await fetch(url + '?transferId=' + encodeURIComponent(fileMeta.transferId || '') + '&token=' + encodeURIComponent(token) + '&chunkIndex=' + index, {
+      method: 'POST', mode: 'cors', signal: ctrl.signal,
+      headers: { 'Content-Type': 'application/octet-stream', 'X-CenShare-Chunk-Index': String(index), 'X-CenShare-Chunk-Count': String(fileMeta.chunkCount), 'X-CenShare-File-Sha256': fileMeta.sha256 },
+      body: chunk,
+    });
+    return res.ok;
+  } catch (e) { return false; } finally { clearTimeout(t); }
+}
+
+async function uploadViaRelay(pending, token, relayUrl, directAddresses) {
+  const { file, fileMeta } = pending;
+  const httpBase = relayUrl.replace(/\/relay\/.*$/, '');
+  // 先试直连（按 lan → tailscale 顺序，各 3 秒）。浏览器里通常直接失败，属预期。
+  const sorted = [...directAddresses].sort((a, b) => ({ lan: 0, tailscale: 1, public: 2 }[a.kind] ?? 9) - ({ lan: 0, tailscale: 1, public: 2 }[b.kind] ?? 9));
+  let directOk = false;
+  if (sorted.length) {
+    const first = file.slice(0, Math.min(CHUNK_SIZE, file.size));
+    for (const addr of sorted) {
+      const ok = await tryDirectOnce('http://' + addr.ip + ':' + addr.port + '/transfer', first, 0, { ...fileMeta, transferId: pending.transferId }, token);
+      if (ok) { directOk = true; log('直连可用（' + addr.kind + '），但浏览器续传不可靠，仍改走中转以保证完整'); break; }
+    }
+    if (directOk) { /* 直连只探了第 0 块；为保证整文件完整，统一走中转 */ }
+  }
+  // 中转：逐块 POST，503（对方还没接流）时退避重试
+  for (let i = 0; i < fileMeta.chunkCount; i++) {
+    const chunk = file.slice(i * CHUNK_SIZE, Math.min(file.size, (i + 1) * CHUNK_SIZE));
+    let attempt = 0;
+    for (;;) {
+      attempt++;
+      let res;
+      try {
+        res = await fetch(httpBase + '/relay/' + pending.transferId + '?token=' + encodeURIComponent(token) + '&chunkIndex=' + i, {
+          method: 'POST', mode: 'cors',
+          headers: { 'Content-Type': 'application/octet-stream', 'X-CenShare-Chunk-Index': String(i), 'X-CenShare-Chunk-Count': String(fileMeta.chunkCount), 'X-CenShare-File-Sha256': fileMeta.sha256 },
+          body: chunk,
+        });
+      } catch (e) {
+        throw new Error('连不上中转（可能是浏览器 CORS 预检被拦：中转还没部署 CORS 补丁。错误：' + (e.message || e) + '）');
+      }
+      if (res.status === 503 && attempt < 12) {
+        $('sendStatus').textContent = '对方还没接上中转流，第 ' + (i + 1) + ' 块重试中（' + attempt + '/12）…';
+        await new Promise(r => setTimeout(r, 1000));
+        continue;
+      }
+      if (!res.ok) {
+        let body = ''; try { body = await res.text(); } catch (e) {}
+        let code = ''; try { code = JSON.parse(body).code || ''; } catch (e) {}
+        throw new Error('中转拒绝第 ' + (i + 1) + ' 块：HTTP ' + res.status + ' ' + (code ? humanErr(code) : body.slice(0, 120)));
+      }
+      break;
+    }
+    const done = i + 1;
+    $('sendProgress').style.width = (done / fileMeta.chunkCount * 100) + '%';
+    $('sendStatus').textContent = '传输中（中转）：' + done + ' / ' + fileMeta.chunkCount + ' 块';
+  }
+  $('sendProgress').style.width = '100%';
+}
+
+/* ---- 接收（协议 §4.4 + §5.2 拉流） ---- */
+function onTransferOffer(msg) {
+  const file = msg.file || {};
+  pendingOffer = { transferId: msg.transferId, fromDeviceId: msg.fromDeviceId, fromDeviceName: msg.fromDeviceName || '对方设备', file };
+  $('offerText').textContent = (msg.fromDeviceName || '对方设备') + ' 想发你一个文件：' + (file.fileName || '') + '（' + fmtSize(file.fileSize || 0) + '）';
+  $('recvStatus').textContent = '';
+  $('recvProgressWrap').style.display = 'none';
+  $('offerModal').classList.add('open');
+  log('收到传输邀请：' + (file.fileName || '') + '，来自 ' + (msg.fromDeviceName || ''));
+}
+$('btnReject').onclick = () => {
+  if (!pendingOffer) return;
+  sendWs({ type: 'transfer_accept', transferId: pendingOffer.transferId, accepted: false });
+  $('offerModal').classList.remove('open');
+  log('已拒绝接收');
+  pendingOffer = null;
+};
+$('btnAccept').onclick = async () => {
+  if (!pendingOffer) return;
+  const offer = pendingOffer;
+  $('btnAccept').disabled = true; $('btnReject').disabled = true;
+  $('recvStatus').textContent = '已接受，正在等中转下发接收令牌…';
+  if (!sendWs({ type: 'transfer_accept', transferId: offer.transferId, accepted: true })) {
+    $('recvStatus').textContent = '发送接受失败：没连上中转';
+    $('btnAccept').disabled = false; $('btnReject').disabled = false;
+    return;
+  }
+  log('已接受传输，等接收令牌…');
+  // 等 transfer_token（补丁下发）。没等到就明确报错，不静默卡住。
+  const tokenInfo = await waitForToken(offer.transferId, TOKEN_WAIT_MS);
+  if (!tokenInfo) {
+    $('recvStatus').textContent = '对方已发，但中转没把接收令牌发过来：这是中转的已知缺口，需要部署 server/RELAY_WEB_PATCH.patch 后才能收。对方那边会看到重试/失败。';
+    log('接收失败：没等到 transfer_token（中转未部署补丁）');
+    $('btnAccept').disabled = false; $('btnReject').disabled = false;
+    return;
+  }
+  $('recvProgressWrap').style.display = 'block';
+  try {
+    const blob = await downloadViaRelay(offer, tokenInfo);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = offer.file.fileName || 'censhare-file';
+    document.body.appendChild(a); a.click(); a.remove();
+    $('recvStatus').textContent = '接收完成，已开始下载：' + (offer.file.fileName || '');
+    log('接收完成：' + (offer.file.fileName || ''));
+    sendWs({ type: 'transfer_done', transferId: offer.transferId, sha256: offer.file.sha256, ok: true });
+    setTimeout(() => { $('offerModal').classList.remove('open'); $('btnAccept').disabled = false; $('btnReject').disabled = false; }, 1200);
+  } catch (err) {
+    $('recvStatus').textContent = '接收失败：' + err.message;
+    log('接收失败：' + err.message);
+    sendWs({ type: 'transfer_cancel', transferId: offer.transferId, reason: 'receive_failed' });
+    $('btnAccept').disabled = false; $('btnReject').disabled = false;
+  } finally {
+    pendingOffer = null;
+  }
+};
+function onTransferToken(msg) {
+  if (!msg.transferId || !msg.oneTimeToken) return;
+  const info = { token: msg.oneTimeToken, relayUrl: msg.relayUrl || ($('httpBase').value.replace(/\/$/, '') + '/relay/' + msg.transferId) };
+  incomingToken.set(msg.transferId, info);
+  const w = tokenWaiters.get(msg.transferId);
+  if (w) { tokenWaiters.delete(msg.transferId); w(info); }
+  log('收到接收令牌：' + msg.transferId.slice(0, 8));
+}
+function waitForToken(transferId, timeoutMs) {
+  const have = incomingToken.get(transferId);
+  if (have) return Promise.resolve(have);
+  return new Promise(resolve => {
+    tokenWaiters.set(transferId, resolve);
+    setTimeout(() => { if (tokenWaiters.has(transferId)) { tokenWaiters.delete(transferId); resolve(null); } }, timeoutMs);
+  });
+}
+async function downloadViaRelay(offer, tokenInfo) {
+  const { file } = offer;
+  const httpBase = tokenInfo.relayUrl.replace(/\/relay\/.*$/, '');
+  const url = httpBase + '/relay/' + offer.transferId + '/stream?token=' + encodeURIComponent(tokenInfo.token);
+  let res;
+  try {
+    res = await fetch(url, { mode: 'cors' });
+  } catch (e) {
+    throw new Error('连不上中转流（可能是浏览器 CORS 预检被拦：中转还没部署 CORS 补丁。错误：' + (e.message || e) + '）');
+  }
+  if (!res.ok || !res.body) throw new Error('中转流打开失败：HTTP ' + res.status);
+  const reader = res.body.getReader();
+  const chunks = new Array(file.chunkCount).fill(null);
+  let received = 0, buf = new Uint8Array(0);
+  const append = (arr) => { const n = new Uint8Array(buf.length + arr.length); n.set(buf); n.set(arr, buf.length); buf = n; };
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (value) append(value);
+    // 解析帧：[u32BE index][u32BE len][bytes]；EOF 帧 index=0xFFFFFFFF len=0
+    for (;;) {
+      if (buf.length < 8) break;
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const idx = view.getUint32(0), len = view.getUint32(4);
+      if (buf.length < 8 + len) break;
+      const payload = buf.slice(8, 8 + len);
+      buf = buf.slice(8 + len);
+      if (idx === 0xFFFFFFFF && len === 0) {
+        if (received < file.chunkCount) throw new Error('流提前结束，只收到 ' + received + ' / ' + file.chunkCount + ' 块');
+        const blob = new Blob(chunks, { type: file.mimeType || 'application/octet-stream' });
+        const sha = await sha256Hex(blob);
+        if (file.sha256 && sha !== file.sha256) throw new Error('SHA-256 校验失败，文件可能损坏');
+        return blob;
+      }
+      if (idx >= file.chunkCount) throw new Error('收到非法的块序号 ' + idx);
+      if (!chunks[idx]) { chunks[idx] = payload; received++; }
+      $('recvProgress').style.width = (received / file.chunkCount * 100) + '%';
+      $('recvStatus').textContent = '接收中（中转）：' + received + ' / ' + file.chunkCount + ' 块';
+    }
+    if (done) {
+      if (received < file.chunkCount) throw new Error('连接断开，只收到 ' + received + ' / ' + file.chunkCount + ' 块');
+      break;
+    }
+  }
+  const blob = new Blob(chunks, { type: file.mimeType || 'application/octet-stream' });
+  const sha = await sha256Hex(blob);
+  if (file.sha256 && sha !== file.sha256) throw new Error('SHA-256 校验失败，文件可能损坏');
+  return blob;
+}
+
+/* ---- 接线 ---- */
+$('btnConnect').onclick = connect;
+$('btnDisconnect').onclick = disconnect;
+$('wsUrl').addEventListener('change', () => { $('relayLabel').textContent = $('wsUrl').value; });
+log('页面已加载。默认设备名 Work-PC，改名后点“连接”即可。');
+log('注意：网页版只走中转。浏览器无法向对方 53317 端口直连，对方收到邀请后要点“接收”。');
+</script>
+</body>
+</html>

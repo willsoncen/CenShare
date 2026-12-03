@@ -1,0 +1,124 @@
+/**
+ * 配对页：首次向未配对设备发送时，先配对。
+ * 发送方出 6 位码（Relay 转给对方），接收方在自己的设备上输入
+ * 该码确认；配对码 10 分钟有效，一次有效。配对后双方互存
+ * deviceId，以后直接发，无需再输码。
+ *
+ * 本页分两种入口：
+ * - 从首页点“未配对”设备进来：我是发送方，显示配对码，等对方确认；
+ * - 收到 pair_offer 时：我是接收方，输入对方给的 6 位码。
+ */
+import router from '@ohos.router';
+import { AppState } from '../common/AppState';
+
+@Entry
+@Component
+struct PairPage {
+  @State deviceName: string = '';
+  @State deviceId: string = '';
+  @State myCode: string = '';
+  @State inputCode: string = '';
+  @State status: string = '';
+  @State mode: 'show' | 'input' = 'show';
+
+  aboutToAppear(): void {
+    const params = router.getParams() as Record<string, string> | undefined;
+    this.deviceName = params?.['deviceName'] ?? '';
+    this.deviceId = params?.['deviceId'] ?? '';
+    if (params?.['mode'] === 'input') {
+      this.mode = 'input';
+    } else {
+      // 发送方：生成配对码，Relay 转给对方
+      const state = AppState.pairing.startPairing(this.deviceName);
+      this.myCode = state.code;
+      AppState.relay?.pairRequest(this.deviceName);
+    }
+    AppState.relay?.onMessage((msg) => {
+      if (msg.type === 'pair_result') {
+        AppState.pairing.onPairResult(msg.ok, msg.pairedDeviceId);
+        this.status = msg.ok ? '配对成功，以后可以直接发送' : '配对失败，请重试';
+        if (msg.ok) {
+          setTimeout(() => router.back(), 1500);
+        }
+      }
+    });
+  }
+
+  confirmInput(): void {
+    if (!/^\d{6}$/.test(this.inputCode)) {
+      this.status = '请输入 6 位数字配对码';
+      return;
+    }
+    AppState.relay?.pairConfirm(this.deviceId, this.inputCode);
+    this.status = '已提交，等待确认…';
+  }
+
+  build(): void {
+    Navigation() {
+      Column({ space: 20 }) {
+        Text(`与 ${this.deviceName} 配对`)
+          .fontSize(20)
+          .fontWeight(FontWeight.Bold)
+          .width('100%')
+          .textAlign(TextAlign.Center)
+
+        if (this.mode === 'show') {
+          Text('请让对方在他的设备上输入下面的 6 位配对码')
+            .fontSize(14)
+            .fontColor('#888888')
+            .width('100%')
+            .textAlign(TextAlign.Center)
+          Text(this.myCode)
+            .fontSize(48)
+            .fontWeight(FontWeight.Bold)
+            .letterSpacing(12)
+            .width('100%')
+            .textAlign(TextAlign.Center)
+          Text('配对码 10 分钟内有效，只能用一次')
+            .fontSize(12)
+            .fontColor('#AAAAAA')
+            .width('100%')
+            .textAlign(TextAlign.Center)
+          Button('我是接收方，要输入对方的码')
+            .onClick(() => { this.mode = 'input'; })
+        } else {
+          Text('请输入对方设备上显示的 6 位配对码')
+            .fontSize(14)
+            .fontColor('#888888')
+            .width('100%')
+            .textAlign(TextAlign.Center)
+          TextInput({ text: this.inputCode, placeholder: '6 位数字' })
+            .width('60%')
+            .maxLength(6)
+            .inputFilter('^[0-9]*$', (err: string) => { void err; })
+            .fontSize(28)
+            .textAlign(TextAlign.Center)
+            .onChange((v: string) => { this.inputCode = v; })
+          Button('确认配对', { type: ButtonType.Capsule })
+            .width('60%')
+            .height(48)
+            .onClick(() => this.confirmInput())
+        }
+
+        if (this.status) {
+          Text(this.status)
+            .fontSize(14)
+            .fontColor('#0A7D32')
+            .width('100%')
+            .textAlign(TextAlign.Center)
+        }
+
+        Blank()
+        Button('取消')
+          .width('100%')
+          .onClick(() => router.back())
+      }
+      .width('100%')
+      .height('100%')
+      .padding({ left: 24, right: 24, top: 32, bottom: 16 })
+      .backgroundColor('#F5F5F5')
+    }
+    .title('设备配对')
+    .titleMode(NavigationTitleMode.Mini)
+  }
+}

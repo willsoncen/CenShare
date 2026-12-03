@@ -1,0 +1,78 @@
+# CenShare Relay — 浏览器网页版支持补丁（未部署，仅供审核后上线）
+#
+# 为什么需要它（2026-12-03 实测确认）：
+# 1. CORS 缺口：浏览器向中转 POST 文件块 / 拉取下载流时，会先发 OPTIONS
+#    预检。当前中转没有 CORS 头，实测 OPTIONS 只回 `Allow: POST`，没有
+#    Access-Control-Allow-Origin，浏览器会直接拦截，网页版完全传不了文件。
+#    （WebSocket 不受 CORS 影响，所以只注册/发现能走，传文件不行。）
+# 2. 接收方令牌缺口：中转收到 transfer_accept 后只把一次性 Token 发给发送方，
+#    接收方永远拿不到 Token，因此无法打开 GET /relay/:id/stream 下载流。
+#    中转会把块在内存里最多排 4 块（4 MiB），之后发送方收到 503
+#    receiver_not_ready，传输卡死。当前没有任何客户端（Android / Windows /
+#    HarmonyOS）消费过这条下载流——中转侧的拉流是没人用的死代码。
+#    补丁让中转在接受时同时给接收方发一条 transfer_token 消息。
+#
+# 影响：只改 server/src/index.ts 两处；不改协议字段、不改已有消息格式，
+#       不影响已装的 Android / Windows / HarmonyOS 客户端（它们会忽略
+#       不认识的 transfer_token 消息和多余的 CORS 头）。
+#
+# 部署（需用户批准后才能在 a1-01 上执行）：
+#   cd ~/censhare-relay            # a1-01 上的代码目录
+#   git apply RELAY_WEB_PATCH.patch   # 或 patch -p1 < RELAY_WEB_PATCH.patch
+#   npm run build
+#   docker build -t censhare-relay:latest .
+#   docker stop censhare-relay && docker rm censhare-relay
+#   docker run -d --name censhare-relay --restart unless-stopped \
+#     --network proxy-net -p 127.0.0.1:3000:3000 -p 100.67.229.47:3000:3000 \
+#     -e RELAY_PUBLIC_URL=https://censhare.arm.202237.xyz \
+#     -e PORT=3000 -e HOST=0.0.0.0 -e LOG_LEVEL=info censhare-relay:latest
+#   curl -s https://censhare.arm.202237.xyz/health
+#
+# 验证（部署后）：用网页版 Work-PC 与 Pixel 互发一个小文件，全程走中转应成功；
+#   再用 curl 验预检：curl -X OPTIONS -i https://censhare.arm.202237.xyz/relay/x \
+#     -H "Origin: https://example.com" -H "Access-Control-Request-Method: POST" \
+#     应看到 Access-Control-Allow-Origin: * 且 HTTP 204。
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -58,6 +58,21 @@
+ app.disable('x-powered-by');
+ app.use(express.json({ limit: '256kb' }));
+ 
++// CORS（浏览器网页版必需）：浏览器向 /relay/* POST 文件块或 GET 下载流时，
++// 会先发 OPTIONS 预检。没有这些头，预检失败，浏览器直接拦截请求，网页版
++// 无法传文件。WebSocket 不受 CORS 影响，所以只注册/发现能走，传文件不行。
++// 注意：令牌仍按原有方式校验，CORS 只放行跨域，不放行未授权访问。
++app.use('/relay', (req: Request, res: Response, next: NextFunction) => {
++  res.setHeader('Access-Control-Allow-Origin', '*');
++  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
++  res.setHeader(
++    'Access-Control-Allow-Headers',
++    'Content-Type, X-CenShare-Chunk-Index, X-CenShare-Chunk-Count, X-CenShare-File-Sha256',
++  );
++  if (req.method === 'OPTIONS') return res.sendStatus(204);
++  next();
++});
++
+ app.get('/', (_req: Request, res: Response) => {
+   res.json({
+     service: 'censhare-relay',
+@@ -357,6 +372,19 @@
+       try {
+         const { token, tokenExpiresMs } = transfers.accept(transferId, session.toDeviceId, true);
+         const receiver = registry.get(session.toDeviceId);
++        // 把一次性 Token 同时发给接收方（新增 transfer_token 消息）。
++        // 否则接收方永远拿不到 Token，无法打开 GET /relay/:id/stream 下载流，
++        // 中转只能把块在内存里排 4 块，之后发送方收到 503 receiver_not_ready，
++        // 传输卡死。接收方凭此 Token 拉流；Token 仍 15 分钟有效、用完即废。
++        // 旧客户端不认识这条消息会直接忽略，不影响现有 Android / Windows /
++        // HarmonyOS 客户端。
++        registry.sendTo(session.toDeviceId, {
++          type: 'transfer_token',
++          transferId,
++          oneTimeToken: token,
++          tokenExpiresMs,
++          relayUrl: `${RELAY_PUBLIC_URL}/relay/${transferId}`,
++        });
+         registry.sendTo(session.fromDeviceId, {
+           type: 'transfer_accept',
+           transferId,

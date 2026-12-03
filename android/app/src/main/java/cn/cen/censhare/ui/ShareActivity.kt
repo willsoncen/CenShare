@@ -1,0 +1,261 @@
+package cn.cen.censhare.ui
+
+import android.app.AlertDialog
+import android.content.Intent
+import android.graphics.Typeface
+import android.net.Uri
+import android.os.Bundle
+import android.view.Gravity
+import android.view.View
+import android.widget.LinearLayout
+import android.widget.ListView
+import android.widget.ProgressBar
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AppCompatActivity
+import cn.cen.censhare.CenShareApp
+import cn.cen.censhare.R
+import cn.cen.censhare.model.Device
+import cn.cen.censhare.model.FileMeta
+import cn.cen.censhare.model.TransferRecord
+import cn.cen.censhare.model.TransferTier
+import cn.cen.censhare.net.Pairing
+import cn.cen.censhare.service.TransferService
+
+/**
+ * 分享入口：系统分享菜单里的 CenShare。
+ * 收到 ACTION_SEND / ACTION_SEND_MULTIPLE 后，显示待发送文件与设备列表，
+ * 点一台设备即发送（未配对先提示配对）。支持一次发多个文件：逐个发。
+ */
+class ShareActivity : AppCompatActivity() {
+
+    private lateinit var app: CenShareApp
+    private lateinit var deviceAdapter: DeviceListAdapter
+
+    private var uris: List<Uri> = emptyList()
+    private var currentIndex = 0
+    private var currentTarget: Device? = null
+    private var currentFile: FileMeta? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_share)
+        app = application as CenShareApp
+
+        // 取分享进来的文件
+        uris = when (intent?.action) {
+            Intent.ACTION_SEND -> intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                ?.let { listOf(it) } ?: emptyList()
+            Intent.ACTION_SEND_MULTIPLE -> intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                ?: emptyList()
+            else -> emptyList()
+        }
+
+        val tvFiles = findViewById<TextView>(R.id.tv_files)
+        if (uris.isEmpty()) {
+            tvFiles.text = getString(R.string.share_no_file)
+        } else {
+            tvFiles.text = uris.joinToString("\n") { uri ->
+                uri.lastPathSegment?.substringAfterLast('/') ?: uri.toString()
+            }
+        }
+
+        deviceAdapter = DeviceListAdapter()
+        val lvDevices = findViewById<ListView>(R.id.lv_devices)
+        lvDevices.adapter = deviceAdapter
+        lvDevices.setOnItemClickListener { _, _, position, _ ->
+            onDeviceSelected(deviceAdapter.getItem(position))
+        }
+        // 长按设备：取消配对（与主界面一致；之前没有删除入口）
+        lvDevices.setOnItemLongClickListener { _, _, position, _ ->
+            val device = deviceAdapter.getItem(position)
+            if (Pairing.isPaired(app.registry, device)) {
+                AlertDialog.Builder(this)
+                    .setTitle(device.deviceName)
+                    .setMessage("取消与这台设备的配对？取消后下次发送需要重新配对。")
+                    .setPositiveButton("取消配对") { _, _ ->
+                        app.registry.removePaired(device.deviceId)
+                        app.discovery.refreshPairing()
+                        Toast.makeText(this, "已取消配对", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("保留", null)
+                    .show()
+            } else {
+                Toast.makeText(this, "这台设备还没配对", Toast.LENGTH_SHORT).show()
+            }
+            true
+        }
+
+        app.discovery.listener = object : cn.cen.censhare.net.Discovery.Listener {
+            override fun onDevicesChanged(devices: List<Device>) {
+                runOnUiThread {
+                    deviceAdapter.update(devices)
+                    findViewById<TextView>(R.id.tv_empty_devices).visibility =
+                        if (devices.isEmpty()) View.VISIBLE else View.GONE
+                }
+            }
+        }
+        app.discovery.start()
+
+        // 配对：发起方展示 Relay 回的 6 位码；对方确认后 Toast 提示
+        app.discovery.pairCodeListener = { code ->
+            runOnUiThread { onPairCode(code) }
+        }
+        app.discovery.pairResultListener = { ok, _ ->
+            runOnUiThread {
+                Toast.makeText(
+                    this,
+                    if (ok) R.string.pair_success else R.string.pair_failed,
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+
+        // 对方接受后开始三层传输
+        app.discovery.transferAcceptListener = { transferId, accepted, token, relayUrl ->
+            val file = currentFile
+            val target = currentTarget
+            if (file != null && target != null && transferId == file.transferId) {
+                if (accepted && token != null) {
+                    val uri = uris[currentIndex]
+                    app.transferManager.sendWithToken(uri, target, file, token, relayUrl)
+                } else {
+                    setStatus(getString(R.string.share_rejected))
+                    Toast.makeText(this, R.string.share_rejected, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        app.transferManager.listener = object : cn.cen.censhare.net.TransferManager.Listener {
+            override fun onProgress(transferId: String, sentBytes: Long, totalBytes: Long, tier: TransferTier) {
+                runOnUiThread {
+                    val bar = findViewById<ProgressBar>(R.id.progress_send)
+                    bar.visibility = View.VISIBLE
+                    bar.progress = if (totalBytes > 0) (sentBytes * 100 / totalBytes).toInt() else 0
+                    val tierText = when (tier) {
+                        TransferTier.LAN -> "局域网直连中"
+                        TransferTier.TAILSCALE -> "Tailscale 直连中"
+                        TransferTier.RELAY -> "经中转传输中"
+                        TransferTier.UNKNOWN -> "传输中"
+                    }
+                    setStatus("$tierText · ${bar.progress}%")
+                }
+            }
+
+            override fun onDone(transferId: String, tier: TransferTier, ok: Boolean, error: String?) {
+                runOnUiThread {
+                    val file = currentFile
+                    val target = currentTarget
+                    if (file != null && target != null) {
+                        app.history.add(
+                            TransferRecord(
+                                transferId = transferId,
+                                fileName = file.fileName,
+                                fileSize = file.fileSize,
+                                peerName = target.deviceName,
+                                direction = "send",
+                                tier = tier,
+                                ok = ok,
+                                error = error,
+                            ),
+                        )
+                    }
+                    if (ok) {
+                        setStatus("发送完成（${tier.label}）")
+                        sendNextOrFinish()
+                    } else {
+                        setStatus("发送失败：${error ?: "未知错误"}")
+                        Toast.makeText(
+                            this@ShareActivity,
+                            getString(R.string.share_failed) + "：${error ?: "未知错误"}",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                }
+            }
+        }
+    }
+
+    override fun onDestroy() {
+        // 注意：这里不要停 Discovery，原因同 MainActivity.onDestroy：
+        // Discovery 的生命周期跟前台服务走，分享页关掉也不能断中转。
+        super.onDestroy()
+    }
+
+    /** 点一台设备：未配对先提示；已配对则发当前文件 */
+    private fun onDeviceSelected(device: Device) {
+        if (uris.isEmpty()) {
+            Toast.makeText(this, R.string.share_no_file, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (!Pairing.isPaired(app.registry, device)) {
+            // 发起配对：发请求，等 Relay 回 pair_code 后弹大字码给对方核对。
+            // 之前直接打开输入码的 PairingActivity，却从没发过配对请求，
+            // 输入页里也没有码可输，配对根本走不下去。
+            Pairing.requestPair(app.relayClient, device)
+            Toast.makeText(this, R.string.pair_request_sent, Toast.LENGTH_LONG).show()
+            return
+        }
+        currentTarget = device
+        currentIndex = 0
+        sendCurrent()
+    }
+
+    /** 本机发起配对后 Relay 回的 6 位码：大字展示，让对方核对后点确认。 */
+    private fun onPairCode(code: String) {
+        if (code.isBlank()) return
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(48, 24, 48, 8)
+        }
+        val hint = TextView(this).apply {
+            text = "让对方核对下面这个 6 位码，一致就点确认配对："
+            textSize = 16f
+        }
+        val codeView = TextView(this).apply {
+            text = code
+            textSize = 44f
+            gravity = Gravity.CENTER
+            typeface = Typeface.MONOSPACE
+            setPadding(0, 24, 0, 8)
+        }
+        layout.addView(hint)
+        layout.addView(codeView)
+        AlertDialog.Builder(this)
+            .setTitle("配对码")
+            .setView(layout)
+            .setPositiveButton("关闭", null)
+            .setCancelable(false)
+            .show()
+    }
+
+    /** 发当前下标的文件：算 SHA-256 → 发 request_transfer → 等对方接受 */
+    private fun sendCurrent() {
+        val target = currentTarget ?: return
+        val uri = uris.getOrNull(currentIndex) ?: return
+        val file = app.transferManager.prepareFile(uri)
+        if (file == null) {
+            Toast.makeText(this, "无法读取该文件", Toast.LENGTH_SHORT).show()
+            return
+        }
+        currentFile = file
+        startService(Intent(this, TransferService::class.java))
+        setStatus(getString(R.string.share_wait_accept))
+        app.relayClient.requestTransfer(target.deviceId, file)
+    }
+
+    /** 多个文件：发完一个发下一个；全部发完关闭本页 */
+    private fun sendNextOrFinish() {
+        currentIndex++
+        if (currentIndex < uris.size) {
+            sendCurrent()
+        } else {
+            Toast.makeText(this, R.string.share_sent, Toast.LENGTH_SHORT).show()
+            finish()
+        }
+    }
+
+    private fun setStatus(text: String) {
+        findViewById<TextView>(R.id.tv_status).text = text
+    }
+}

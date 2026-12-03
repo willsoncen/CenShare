@@ -1,0 +1,18 @@
+# CenShare Relay — local / a1-01 compose file.
+# Port 3000 carries both signalling (WSS /ws) and relay fallback (HTTPS /relay/*).
+# In production this port sits behind Nginx Proxy Manager with HTTPS (see README.md).
+services:
+  censhare-relay:
+    build: .
+    image: censhare-relay:latest
+    container_name: censhare-relay
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    env_file:
+      - .env
+    environment:
+      - PORT=3000
+      - HOST=0.0.0.0
+      # Set RELAY_PUBLIC_URL in .env to the public HTTPS URL, e.g.
+      # RELAY_PUBLIC_URL=https://censhare.example.com
