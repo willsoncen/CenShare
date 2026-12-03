@@ -46,6 +46,7 @@ jobs:
           # arm64 c-shared library without initial-exec TLS or Android liblog deps.
           rm -rf /tmp/go-ohos
           cp -a "$(go env GOROOT)" /tmp/go-ohos
+          chmod -R u+w /tmp/go-ohos
           python3 - <<'PY'
           from pathlib import Path
 
