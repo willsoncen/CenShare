@@ -34,7 +34,11 @@ jobs:
         working-directory: harmonyos
         run: |
           if [ ! -f build-profile.json5 ]; then
-            cp build-profile.json5.pre-sign.bak build-profile.json5
+            node -e '
+              const cfg = JSON.parse(require("fs").readFileSync("build-profile.json5.pre-sign.bak", "utf8"));
+              for (const p of (cfg.app && cfg.app.products) || []) delete p.compileSdkVersion;
+              require("fs").writeFileSync("build-profile.json5", JSON.stringify(cfg, null, 2));
+            '
           fi
           ohpm install --all || true
           hvigorw assembleHap --mode module -p product=default -p buildMode=debug --no-daemon
