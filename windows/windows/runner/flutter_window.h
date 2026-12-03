@@ -6,6 +6,7 @@
 
 #include <memory>
 
+#include "island_bridge.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -28,6 +29,11 @@ class FlutterWindow : public Win32Window {
 
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
+
+  // Native island bridge: drag-and-drop + pill window control.
+  // Created in OnCreate (engine exists there), torn down on WM_DESTROY
+  // (RevokeDragDrop must run while the window still exists).
+  std::unique_ptr<IslandBridge> island_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

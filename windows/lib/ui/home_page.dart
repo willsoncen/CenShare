@@ -4,30 +4,48 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
 import '../models/device.dart';
+import '../native/window_bridge.dart';
 import '../protocol/discovery.dart';
-import '../protocol/pairing.dart';
-import '../protocol/receive_server.dart';
 import '../protocol/transfer_manager.dart';
 import '../relay_client.dart';
 import '../services/history_service.dart';
 import '../services/settings_service.dart';
 
-/// 主界面：设备列表 / 发送 / 接收 / 设置（中文 UI）。
+/// 完整窗口：设备列表 / 发送 / 接收 / 设置（中文 UI）。
 ///
 /// - 设备列表：三路发现合并去重，每台设备旁显示层级标识
 ///   （局域网 / Tailscale / 中转），传输中显示当前层级与进度。
 /// - 发送：应用内选文件，再选目标设备。
-/// - 接收：收到 transfer_offer 弹“接收 / 拒绝”；信任设备且设置里开了
-///   自动接收时直接接收。收到文件后弹通知并记入本地历史。
-/// - 设置：设备名、中转地址、中转口令、接收目录、信任设备自动接收、手动添加
-///   Tailscale 设备（填对方 100.x IP + 端口 53317，跨网保底）。
+/// - 设置：设备名、中转地址、中转口令、接收目录、信任设备自动接收、
+///   手动添加 Tailscale 设备（填对方 100.x IP + 端口 53317，跨网保底）、
+///   浮岛位置与开关。
+///
+/// 注意：配对、接收邀请、收到文件这些事件不在这里处理，
+/// 它们挂在 main.dart 的 _Shell 上——HomePage 一收起来（切到浮岛）
+/// 监听就没了，手机发文件过来没人接。shell 常驻，两种模式下
+/// 事件都能处理；需要弹框的事件先切回完整窗口再弹。
 class HomePage extends StatefulWidget {
   final SettingsService settings;
   final RelayClient relay;
   final DiscoveryService discovery;
   final TransferManager transfers;
-  final ReceiveServer receiver;
   final HistoryService history;
+
+  /// 历史刷新信号：shell 收到/发完文件就 +1，这里听到就重读历史。
+  final ValueNotifier<int> historyTick;
+
+  /// 请求发送（完整窗口点“发送”时调）：shell 负责配对检查，
+  /// 未配对就发起配对、成功后自动发；已配对直接发。
+  /// onFileConsumed 在文件被真正接手（开始发送）时回调，
+  /// 这里用它清掉待选文件。
+  final void Function(Device device, File file,
+      {VoidCallback? onFileConsumed}) onRequestSend;
+
+  /// 收起为浮岛。
+  final VoidCallback onCollapseToIsland;
+
+  /// 浮岛位置变化（设置里选）：shell 保存并实时移动浮岛。
+  final void Function(IslandPosition position) onIslandPositionChanged;
 
   const HomePage({
     super.key,
@@ -35,8 +53,11 @@ class HomePage extends StatefulWidget {
     required this.relay,
     required this.discovery,
     required this.transfers,
-    required this.receiver,
     required this.history,
+    required this.historyTick,
+    required this.onRequestSend,
+    required this.onCollapseToIsland,
+    required this.onIslandPositionChanged,
   });
 
   @override
@@ -54,17 +75,6 @@ class _HomePageState extends State<HomePage> {
   /// 当前选中的待发送文件（选文件后、选设备前）。
   File? _pendingFile;
   int? _pendingFileSize;
-
-  /// 本机发起配对时的对方设备名（收到 pair_code 后弹窗展示用）。
-  String? _pairingTargetName;
-
-  /// 一键发送：点“发送”时未配对，记下这次待发送（设备 + 文件），
-  /// 配对成功后自动发出去，不用再点一次发送。
-  Device? _pendingSendDevice;
-  File? _pendingSendFile;
-
-  /// 配对码弹框是否开着（_onPairCode 里设置）。
-  bool _pairCodeDialogOpen = false;
 
   /// 设置页的输入框控制器：必须作为 State 字段只建一次，
   /// 不能在 _buildSettingsTab() 里每次重建都 new 一个。
@@ -99,56 +109,6 @@ class _HomePageState extends State<HomePage> {
       if (!mounted) return;
       setState(() => _relayConnected = connected);
     });
-    widget.relay.offerStream.listen(_onOffer);
-    widget.relay.pairOfferStream.listen(_onPairOffer);
-    widget.relay.pairCodeStream.listen(_onPairCode);
-    // 配对结果统一在这里处理：不管哪边发起，Relay 都会把 pair_result
-    // 发给双方。成功就记信任并提示——之前只有发起方等结果，
-    // 对方发起成功后本机收不到提示、也不记信任，
-    // 造成“手机显示配对成功，电脑没反应”，下次发送还弹未配对。
-    widget.relay.pairResultStream.listen((result) async {
-      if (!mounted) return;
-      if (result.ok) {
-        final id = result.pairedDeviceId;
-        final name = _pairingTargetName ??
-            _devices
-                .where((d) => d.deviceId == id)
-                .map((d) => d.deviceName)
-                .firstOrNull ??
-            '对方设备';
-        _pairingTargetName = null;
-        if (id.isNotEmpty) {
-          widget.settings.addTrustedDevice(id);
-        }
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已与 $name 配对，现在可以收发文件了')),
-        );
-        // 一键发送：配对成功后，把之前记下的待发送自动发出去。
-        final pendingDevice = _pendingSendDevice;
-        final pendingFile = _pendingSendFile;
-        if (pendingDevice != null &&
-            pendingFile != null &&
-            (id.isEmpty || id == pendingDevice.deviceId)) {
-          _pendingSendDevice = null;
-          _pendingSendFile = null;
-          if (_pairCodeDialogOpen) {
-            // 先关配对码弹框（如果还开着）。
-            Navigator.of(context).pop();
-            _pairCodeDialogOpen = false;
-          }
-          // 设备现在已是信任状态，直接走现有发送路径。
-          await _doSend(pendingDevice, pendingFile);
-        }
-      } else if (_pairingTargetName != null) {
-        // 失败只发给发起方：本机发起时才提示；同时清空待发送。
-        _pairingTargetName = null;
-        _pendingSendDevice = null;
-        _pendingSendFile = null;
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('配对失败：配对码错误或已过期')),
-        );
-      }
-    });
     widget.transfers.progressStream.listen((progress) {
       if (!mounted) return;
       setState(() {
@@ -159,171 +119,17 @@ class _HomePageState extends State<HomePage> {
         }
       });
     });
-    widget.receiver.onFileReceived = (entry) {
-      if (!mounted) return;
-      setState(() => _history.insert(0, entry));
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        // 收到文件要把保存位置写清楚：之前只写文件名，用户不知道存哪了。
-        content: Text(
-          '收到文件：${entry.fileName}，已保存到 ${entry.savedPath.isNotEmpty ? entry.savedPath : widget.settings.receiveDir}',
-        ),
-        duration: const Duration(seconds: 8),
-        action: SnackBarAction(
-          label: '打开文件夹',
-          onPressed: () => Process.run(
-              'explorer', [widget.settings.receiveDir]),
-        ),
-      ));
-    };
+    widget.historyTick.addListener(_onHistoryTick);
     _refreshHistory();
+  }
+
+  void _onHistoryTick() {
+    if (mounted) _refreshHistory();
   }
 
   Future<void> _refreshHistory() async {
     final all = await widget.history.readAll();
     if (mounted) setState(() => _history = all);
-  }
-
-  // ---------- 接收 ----------
-
-  Future<void> _onOffer(TransferOffer offer) async {
-    final trusted = widget.settings.isTrusted(offer.fromDeviceId);
-    final autoAccept =
-        trusted && widget.settings.autoAcceptTrusted;
-    if (autoAccept) {
-      // 信任设备 + 开了自动接收：直接接受，Token 为空时走配对校验。
-      await widget.receiver.acceptOffer(offer, '');
-      return;
-    }
-    if (!mounted) return;
-    final accept = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: Text('${offer.fromDeviceName} 要发文件给你'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('文件名：${offer.file.fileName}'),
-            Text('大小：${_formatSize(offer.file.fileSize)}'),
-            Text('分块：${offer.file.chunkCount} 块（每块 1 MiB）'),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('拒绝'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('接收'),
-          ),
-        ],
-      ),
-    );
-    if (accept == true) {
-      // 一次性 Token 由 Relay 在 transfer_accept 里只发给发送方，
-      // 接收方不持有 Token：接收服务按 transferId + 已配对校验
-      // （见 receive_server._isTokenValid），通过后才收块。
-      await widget.receiver.acceptOffer(offer, '');
-    } else {
-      widget.receiver.rejectOffer(offer);
-    }
-  }
-
-  /// 本机发起配对后 Relay 回的 6 位码：大字展示出来，让对方在手机上输入确认。
-  /// 之前这里漏了：pair_code 被忽略，发起方永远看不到码，配对走不下去。
-  Future<void> _onPairCode(PairCode pairCode) async {
-    if (!mounted || pairCode.code.isEmpty) return;
-    final targetName = _pairingTargetName ??
-        (pairCode.toDeviceName.isNotEmpty ? pairCode.toDeviceName : '对方设备');
-    _pairCodeDialogOpen = true;
-    await showDialog<void>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: const Text('配对码'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text('让 $targetName 核对下面这个 6 位码，一致就点确认配对：'),
-            const SizedBox(height: 16),
-            SelectableText(
-              pairCode.code,
-              style: const TextStyle(
-                fontSize: 40,
-                fontWeight: FontWeight.bold,
-                letterSpacing: 8,
-              ),
-            ),
-            const SizedBox(height: 12),
-            const Text('配对码 10 分钟内有效。对方确认后，待发送的文件会自动发出去。'),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('关闭'),
-          ),
-        ],
-      ),
-    );
-    _pairCodeDialogOpen = false;
-    // 弹框关了：用户点“关闭”提前关掉时，清空待发送——之后再配对成功
-    // 也不自动发，想发就再点一次发送。（配对成功后由 pairResult 监听
-    // 关弹框时，待发送已先被取走，这里清的只是空值，不影响。）
-    _pendingSendDevice = null;
-    _pendingSendFile = null;
-  }
-
-  /// 收到配对邀请：展示 6 位码，核对对方屏幕上的码一致就一键确认。
-  /// 之前这里是输入框，让接收方输码，但发起方根本不展示码，
-  /// 两边都等对方先出码，配对就卡住了。
-  /// 现在接收方直接用 pair_offer 里自带的码确认，不用手输；
-  /// 结果由 initState 里的 pairResult 监听统一处理（双方都会提示成功）。
-  Future<void> _onPairOffer(PairOffer offer) async {
-    if (!mounted) return;
-    final ok = await showDialog<bool>(
-      context: context,
-      barrierDismissible: false,
-      builder: (context) => AlertDialog(
-        title: Text('${offer.fromDeviceName} 请求配对'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Text('请核对对方屏幕上的配对码是否一致：'),
-            const SizedBox(height: 16),
-            SelectableText(
-              offer.code,
-              style: const TextStyle(
-                fontSize: 40,
-                fontWeight: FontWeight.bold,
-                letterSpacing: 8,
-              ),
-            ),
-            const SizedBox(height: 12),
-            const Text('一致就点确认配对，配对码 10 分钟内有效。'),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('确认配对'),
-          ),
-        ],
-      ),
-    );
-    if (ok == true) {
-      widget.relay.pairConfirm(
-        fromDeviceId: offer.fromDeviceId,
-        toDeviceId: widget.settings.deviceId,
-        code: offer.code,
-      );
-    }
   }
 
   // ---------- 发送 ----------
@@ -371,9 +177,9 @@ class _HomePageState extends State<HomePage> {
     );
   }
 
-  /// 一键发送：选好文件点“发送”，未配对就直接发起配对（不弹确认框），
-  /// 配对成功后自动把文件发出去；已配对就直接发。
-  Future<void> _sendTo(Device device) async {
+  /// 点“发送”：文件交给 shell，shell 负责配对检查 / 发起配对 /
+  /// 配对成功后自动发 / 直接发。文件被接手后清掉待选。
+  void _sendTo(Device device) {
     final file = _pendingFile;
     if (file == null) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -381,42 +187,18 @@ class _HomePageState extends State<HomePage> {
       );
       return;
     }
-    if (!widget.settings.isTrusted(device.deviceId) && !device.paired) {
-      // 未配对：记下这次待发送（设备 + 文件），直接发起配对；
-      // 配对码弹框由 pair_code 到达时自动弹（_onPairCode），
-      // 配对成功后 pairResult 监听自动把待发送的文件发出去。
-      _pendingSendDevice = device;
-      _pendingSendFile = file;
-      _pairingTargetName = device.deviceName;
-      widget.relay.pairRequest(toDeviceName: device.deviceName);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
-      );
-      return;
-    }
-    await _doSend(device, file);
-  }
-
-  /// 真正的发送（已配对 / 已信任）：清掉待选文件，走三层优先级传输。
-  Future<void> _doSend(Device device, File file) async {
-    setState(() {
-      _pendingFile = null;
-      _pendingFileSize = null;
-    });
-    try {
-      final tier =
-          await widget.transfers.sendFile(file: file, target: device);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('发送成功，走${tier.label}')),
-      );
-      await _refreshHistory();
-    } on TransferException catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('发送失败：${e.message}')),
-      );
-    }
+    widget.onRequestSend(
+      device,
+      file,
+      onFileConsumed: () {
+        if (mounted) {
+          setState(() {
+            _pendingFile = null;
+            _pendingFileSize = null;
+          });
+        }
+      },
+    );
   }
 
   // ---------- 界面 ----------
@@ -486,12 +268,15 @@ class _HomePageState extends State<HomePage> {
                   onPressed: () => setState(() {
                     _pendingFile = null;
                     _pendingFileSize = null;
-                    // 取消待选文件时，一并取消待发送的自动发送。
-                    _pendingSendDevice = null;
-                    _pendingSendFile = null;
                   }),
                   child: const Text('取消'),
                 ),
+              const SizedBox(width: 4),
+              TextButton.icon(
+                onPressed: widget.onCollapseToIsland,
+                icon: const Icon(Icons.picture_in_picture_alt, size: 18),
+                label: const Text('收起为浮岛'),
+              ),
             ],
           ),
         ),
@@ -500,8 +285,7 @@ class _HomePageState extends State<HomePage> {
                 leading: const CircularProgressIndicator(),
                 title: Text(p.tier.inProgressLabel),
                 subtitle: LinearProgressIndicator(value: p.fraction),
-                trailing: Text(
-                    '${p.sentChunks}/${p.totalChunks} 块'),
+                trailing: Text('${p.sentChunks}/${p.totalChunks} 块'),
               )),
         const Divider(),
         Expanded(
@@ -541,8 +325,7 @@ class _HomePageState extends State<HomePage> {
                             const Chip(label: Text('已配对')),
                           const SizedBox(width: 8),
                           FilledButton(
-                            onPressed:
-                                d.online ? () => _sendTo(d) : null,
+                            onPressed: d.online ? () => _sendTo(d) : null,
                             child: const Text('发送'),
                           ),
                         ],
@@ -564,9 +347,8 @@ class _HomePageState extends State<HomePage> {
       itemBuilder: (context, i) {
         final e = _history[i];
         return ListTile(
-          leading: Icon(e.direction == 'send'
-              ? Icons.upload
-              : Icons.download),
+          leading:
+              Icon(e.direction == 'send' ? Icons.upload : Icons.download),
           title: Text(e.fileName),
           subtitle: Text(
               '${e.direction == 'send' ? '发给' : '来自'} ${e.peerName} · ${_formatSize(e.fileSize)}'),
@@ -649,6 +431,33 @@ class _HomePageState extends State<HomePage> {
           },
         ),
         const Divider(),
+        const Text('浮岛（屏幕边缘悬浮窗）',
+            style: TextStyle(fontWeight: FontWeight.bold)),
+        const Text('平时是一个小胶囊，拖文件到浮岛上就展开，'
+            '鼠标悬停在设备上 0.6 秒就发过去；点一下胶囊打开完整窗口。'),
+        const SizedBox(height: 8),
+        Wrap(
+          spacing: 8,
+          children: IslandPosition.values
+              .map((pos) => ChoiceChip(
+                    label: Text(pos.label),
+                    selected: widget.settings.islandPosition == pos,
+                    onSelected: (selected) {
+                      if (selected) widget.onIslandPositionChanged(pos);
+                    },
+                  ))
+              .toList(),
+        ),
+        SwitchListTile(
+          title: const Text('启用浮岛'),
+          subtitle: const Text('关闭后下次启动直接进完整窗口'),
+          value: widget.settings.islandEnabled,
+          onChanged: (v) async {
+            await widget.settings.setIslandEnabled(v);
+            setState(() {});
+          },
+        ),
+        const Divider(),
         const Text('手动添加设备（Tailscale 跨网保底）',
             style: TextStyle(fontWeight: FontWeight.bold)),
         const Text('填对方 Tailscale IP（100.x）+ 端口 53317，保存后直接出现在设备列表。'),
@@ -663,13 +472,12 @@ class _HomePageState extends State<HomePage> {
         const SizedBox(height: 8),
         ...widget.settings.manualDevices.map((d) => ListTile(
               title: Text(d.deviceName),
-              subtitle: Text(
-                  d.addresses.map((a) => a.toString()).join(', ')),
+              subtitle:
+                  Text(d.addresses.map((a) => a.toString()).join(', ')),
               trailing: IconButton(
                 icon: const Icon(Icons.delete),
                 onPressed: () async {
-                  await widget.settings
-                      .removeManualDevice(d.deviceId);
+                  await widget.settings.removeManualDevice(d.deviceId);
                   widget.discovery.refreshManualDevices();
                   setState(() {});
                 },
@@ -697,6 +505,7 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    widget.historyTick.removeListener(_onHistoryTick);
     _settingsNameController.dispose();
     _settingsRelayController.dispose();
     _settingsRelayTokenController.dispose();
@@ -768,12 +577,10 @@ class _ManualDeviceFormState extends State<_ManualDeviceForm> {
           onPressed: () async {
             final name = _nameController.text.trim();
             final ip = _ipController.text.trim();
-            final port =
-                int.tryParse(_portController.text.trim()) ?? 53317;
+            final port = int.tryParse(_portController.text.trim()) ?? 53317;
             if (name.isEmpty || !ip.startsWith('100.')) {
               ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(
-                    content: Text('请填设备名和 100.x 的 Tailscale IP')),
+                const SnackBar(content: Text('请填设备名和 100.x 的 Tailscale IP')),
               );
               return;
             }
@@ -783,8 +590,7 @@ class _ManualDeviceFormState extends State<_ManualDeviceForm> {
               platform: '',
               model: '',
               addresses: [
-                DeviceAddress(
-                    kind: AddressKind.tailscale, ip: ip, port: port),
+                DeviceAddress(kind: AddressKind.tailscale, ip: ip, port: port),
               ],
               lastSeen: DateTime.now(),
               source: DeviceSource.manual,

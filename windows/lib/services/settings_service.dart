@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import '../models/device.dart';
+import '../native/window_bridge.dart';
 
 /// 本地设置：设备身份、Relay 地址、信任设备、手动添加的 Tailscale 设备。
 /// 全部只存在本机，不上传（Relay 只收注册时必要的设备名与地址，见协议 §4.1）。
@@ -17,6 +18,8 @@ class SettingsService {
   static const _kTrustedDeviceIds = 'trusted_device_ids';
   static const _kManualDevices = 'manual_devices_json';
   static const _kReceiveDir = 'receive_dir';
+  static const _kIslandPosition = 'island_position';
+  static const _kIslandEnabled = 'island_enabled';
 
   /// 默认 Relay 地址：空串。服务器信息缺省就是空白，用户在设置里
   /// 自己填中转根地址（形如 https://host），存在本地设置里。
@@ -154,4 +157,22 @@ class SettingsService {
 
   Future<void> setReceiveDir(String dir) =>
       _prefs.setString(_kReceiveDir, dir);
+
+  /// 浮岛位置：默认上边中间（设置里可调四档：上/下/左/右中）。
+  IslandPosition get islandPosition {
+    final raw = _prefs.getString(_kIslandPosition);
+    return IslandPosition.values.firstWhere(
+      (e) => e.name == raw,
+      orElse: () => IslandPosition.top,
+    );
+  }
+
+  Future<void> setIslandPosition(IslandPosition position) =>
+      _prefs.setString(_kIslandPosition, position.name);
+
+  /// 是否启用浮岛（默认开）：关了就启动时直接进完整窗口。
+  bool get islandEnabled => _prefs.getBool(_kIslandEnabled) ?? true;
+
+  Future<void> setIslandEnabled(bool value) =>
+      _prefs.setBool(_kIslandEnabled, value);
 }

@@ -25,8 +25,22 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);
-  Win32Window::Point origin(10, 10);
-  Win32Window::Size size(1280, 720);
+  // Start as a small pill at the top-center edge: Dart switches to the
+  // saved island position (or the full window) on the first frame, so
+  // the user never sees a big empty window flash.
+  RECT work_area{};
+  SystemParametersInfo(SPI_GETWORKAREA, 0, &work_area, 0);
+  constexpr unsigned int island_width = 260;
+  constexpr unsigned int island_height = 52;
+  const int raw_x = work_area.left +
+                    (work_area.right - work_area.left -
+                     static_cast<int>(island_width)) /
+                        2;
+  const int origin_x = raw_x < work_area.left ? work_area.left : raw_x;
+  const int origin_y = work_area.top < 0 ? 0 : work_area.top;
+  Win32Window::Point origin(static_cast<unsigned int>(origin_x),
+                            static_cast<unsigned int>(origin_y));
+  Win32Window::Size size(island_width, island_height);
   if (!window.Create(L"CenShare", origin, size)) {
     return EXIT_FAILURE;
   }

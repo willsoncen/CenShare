@@ -19,6 +19,21 @@ Windows 笔记本上的 CenShare 客户端：一次发送流程——应用内�
 
 发现也是三路并行、合并去重：局域网组播（`224.0.0.167:53317` UDP）+ Tailscale IP（手动添加 100.x 为保底）+ Relay WebSocket 注册。设备列表里每台设备旁显示层级标识，传输中显示当前层级与进度，传完在本地历史里记一笔走了哪层。
 
+## 浮岛（Dynamic Island，默认主界面）
+
+启动后默认不是大窗口，而是一个贴在屏幕边缘的小胶囊（默认上边中间）：
+
+- **平时**：胶囊显示 `CenShare · N 台设备`，圆点绿色表示中转已连接、灰色表示未连。点一下胶囊打开完整窗口。
+- **拖文件**：把文件从资源管理器拖到胶囊（或屏幕边缘）上，胶囊展开成设备列表；松开鼠标，文件暂存到浮岛上。
+- **悬停发送**：鼠标在一台设备上停满 0.6 秒（有蓝色进度条提示），文件就发过去，不用再点一下。误碰不会发：鼠标移开就取消。多文件一次拖多个，会按顺序挨个发。
+- **状态**：发送中 / 成功 / 失败 / 收到文件都在胶囊上显示（失败后文件还在，可再悬停一台设备重试）。
+- **位置**：设置 → 浮岛，可选上边 / 下边 / 左边 / 右边中间，实时生效；也可以关掉浮岛，下次启动直接进完整窗口。
+- **完整窗口**：原来的设备 / 历史 / 设置三标签页都在，设备页有“收起为浮岛”按钮。需要弹框的事件（接收确认、配对码）会自动切回完整窗口再弹。
+
+实现方式（没有引入任何插件）：`windows/runner/island_bridge.{h,cpp}` 用纯 Win32/COM 实现——`IDropTarget` + `RegisterDragDrop` 检测文件拖拽（拖入/拖走/松开）、`SetWindowPos` + `SetWindowLongPtr` + `SetWindowRgn` 实现无边框置顶胶囊窗口和四边定位，`flutter::MethodChannel`（`censhare/island`）和 Dart 通信。Dart 侧是 `lib/native/window_bridge.dart` + `lib/ui/island.dart`，`lib/main.dart` 的 `_Shell` 常驻处理配对/接收/发送事件（两种模式下都能接），发送复用 `TransferManager.sendFile`，传输逻辑没动。
+
+**如果原生桥编不过**（正常不应该，用的都是 VS2019 自带的老 API）：删掉 `windows/runner/island_bridge.h`、`island_bridge.cpp`，从 `windows/runner/CMakeLists.txt` 里删掉 `"island_bridge.cpp"` 这一行，从 `windows/runner/flutter_window.{h,cpp}` 里删掉 `island_` 相关代码，并把 `windows/runner/main.cpp` 的初始窗口改回 `Point origin(10, 10); Size size(1280, 720);`。Dart 侧的调用会返回 false（不崩溃），浮岛变成大窗口里的一个小条，点它能打开完整窗口，拖拽功能不可用，其他功能正常。
+
 ## 为什么选 Flutter Windows（选型理由，见 DESIGN.md §6.2）
 
 1. Dart 一套 UI + 协议客户端，开发最快，MVP 一周内可跑通；与 Android（Kotlin）协议完全一致，只是实现语言不同。

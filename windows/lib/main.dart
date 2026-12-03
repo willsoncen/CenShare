@@ -4,6 +4,8 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 
+import 'models/device.dart';
+import 'native/window_bridge.dart';
 import 'protocol/discovery.dart';
 import 'protocol/receive_server.dart';
 import 'protocol/transfer_manager.dart';
@@ -11,6 +13,7 @@ import 'relay_client.dart';
 import 'services/history_service.dart';
 import 'services/settings_service.dart';
 import 'ui/home_page.dart';
+import 'ui/island.dart';
 
 /// 启动错误日志：写到系统临时目录，方便用户发给我们定位。
 /// 窗口只在第一帧完成后才显示（见 windows/runner/flutter_window.cpp，
@@ -62,6 +65,7 @@ Future<void> _runApp() async {
   final receiver =
       ReceiveServer(settings: settings, relay: relay, history: history);
   final discovery = DiscoveryService(settings);
+  final bridge = WindowBridge();
 
   // 发现拿到本机地址后，补发给 Relay 注册（直连地址靠它分发）。
   discovery.localAddressesStream.listen(relay.updateAddresses);
@@ -91,6 +95,7 @@ Future<void> _runApp() async {
     transfers: transfers,
     receiver: receiver,
     history: history,
+    bridge: bridge,
   ));
 }
 
@@ -101,6 +106,7 @@ class CenShareApp extends StatelessWidget {
   final TransferManager transfers;
   final ReceiveServer receiver;
   final HistoryService history;
+  final WindowBridge bridge;
 
   const CenShareApp({
     super.key,
@@ -110,6 +116,7 @@ class CenShareApp extends StatelessWidget {
     required this.transfers,
     required this.receiver,
     required this.history,
+    required this.bridge,
   });
 
   @override
@@ -121,14 +128,652 @@ class CenShareApp extends StatelessWidget {
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.blue),
         useMaterial3: true,
       ),
-      home: HomePage(
+      home: _Shell(
         settings: settings,
         relay: relay,
         discovery: discovery,
         transfers: transfers,
         receiver: receiver,
         history: history,
+        bridge: bridge,
       ),
+    );
+  }
+}
+
+/// 应用外壳：浮岛 / 完整窗口两种模式 + 全部事件处理。
+///
+/// 模式说明：
+/// - 浮岛（默认）：屏幕边缘的小胶囊，拖文件上来展开，悬停设备发送。
+/// - 完整窗口：原来的设备/历史/设置三标签页，点浮岛打开。
+///
+/// 配对、接收邀请、收到文件这些事件原来挂在 HomePage 上，
+/// HomePage 一收起来（切到浮岛）监听就没了，手机发文件过来没人接。
+/// 所以全部搬到这里：shell 常驻，两种模式下事件都能处理；
+/// 需要弹框的事件（接收确认、配对码）先切回完整窗口再弹。
+enum AppMode { island, full }
+
+class _Shell extends StatefulWidget {
+  final SettingsService settings;
+  final RelayClient relay;
+  final DiscoveryService discovery;
+  final TransferManager transfers;
+  final ReceiveServer receiver;
+  final HistoryService history;
+  final WindowBridge bridge;
+
+  const _Shell({
+    required this.settings,
+    required this.relay,
+    required this.discovery,
+    required this.transfers,
+    required this.receiver,
+    required this.history,
+    required this.bridge,
+  });
+
+  @override
+  State<_Shell> createState() => _ShellState();
+}
+
+class _ShellState extends State<_Shell> {
+  AppMode _mode = AppMode.island;
+  IslandPosition _islandPosition = IslandPosition.top;
+  List<Device> _devices = [];
+  bool _relayConnected = false;
+
+  /// 浮岛状态与暂存文件。
+  IslandStatus _islandStatus = IslandStatus.idle;
+  String _islandMessage = '';
+  List<File> _stagedFiles = [];
+
+  /// 配对流程（原来在 HomePage）。
+  String? _pairingTargetName;
+  Device? _pendingSendDevice;
+  File? _pendingSendFile;
+  VoidCallback? _pendingSendOnFileConsumed;
+  bool _pairCodeDialogOpen = false;
+
+  /// 历史刷新信号：收到/发完文件就 +1，HomePage 听到就重读历史。
+  final ValueNotifier<int> _historyTick = ValueNotifier(0);
+
+  Timer? _islandStatusTimer;
+  Timer? _dragLeaveTimer;
+  String _geometrySignature = '';
+
+  List<Device> get _sendableDevices => _devices
+      .where((d) =>
+          d.online &&
+          (widget.settings.isTrusted(d.deviceId) || d.paired))
+      .toList();
+
+  bool get _islandExpanded =>
+      _islandStatus == IslandStatus.dragOver ||
+      _islandStatus == IslandStatus.staged ||
+      _islandStatus == IslandStatus.sending ||
+      _islandStatus == IslandStatus.success ||
+      _islandStatus == IslandStatus.failure ||
+      _islandStatus == IslandStatus.received ||
+      _islandStatus == IslandStatus.info;
+
+  @override
+  void initState() {
+    super.initState();
+    _islandPosition = widget.settings.islandPosition;
+    _mode = widget.settings.islandEnabled ? AppMode.island : AppMode.full;
+    _relayConnected = widget.relay.connected;
+    widget.discovery.devicesStream.listen((devices) {
+      if (!mounted) return;
+      setState(() => _devices = devices);
+    });
+    widget.relay.deviceListStream.listen((devices) {
+      widget.discovery.updateRelayDevices(devices);
+    });
+    widget.relay.connectionStream.listen((connected) {
+      if (!mounted) return;
+      setState(() => _relayConnected = connected);
+    });
+    widget.relay.offerStream.listen(_onOffer);
+    widget.relay.pairOfferStream.listen(_onPairOffer);
+    widget.relay.pairCodeStream.listen(_onPairCode);
+    // 配对结果统一在这里处理：不管哪边发起，Relay 都会把 pair_result
+    // 发给双方。成功就记信任并提示——之前只有发起方等结果，
+    // 对方发起成功后本机收不到提示、也不记信任，
+    // 造成“手机显示配对成功，电脑没反应”，下次发送还弹未配对。
+    widget.relay.pairResultStream.listen(_onPairResult);
+    widget.receiver.onFileReceived = _handleReceived;
+    widget.bridge.dropEvents.listen(_onDropEvent);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _applyMode());
+  }
+
+  @override
+  void dispose() {
+    _islandStatusTimer?.cancel();
+    _dragLeaveTimer?.cancel();
+    _historyTick.dispose();
+    super.dispose();
+  }
+
+  // ---------- 窗口模式 ----------
+
+  /// 浮岛几何（逻辑像素）：胶囊平时 240x48（竖向 48x240），
+  /// 展开后面板按可发送设备数算高，最多显示 4 台（多了滚动）。
+  ({int width, int height, int cornerRadius}) _islandGeometry() {
+    final horizontal = _islandPosition.isHorizontal;
+    if (!_islandExpanded) {
+      if (horizontal) {
+        return (width: 240, height: 48, cornerRadius: 24);
+      }
+      return (width: 48, height: 240, cornerRadius: 24);
+    }
+    final int count =
+        _sendableDevices.length > 4 ? 4 : _sendableDevices.length;
+    final panelH = 100 + count * 56;
+    if (horizontal) {
+      return (width: 320, height: 48 + panelH, cornerRadius: 14);
+    }
+    return (width: 48 + 320, height: 240, cornerRadius: 14);
+  }
+
+  /// 启动时按设置切一次模式。
+  Future<void> _applyMode() async {
+    if (!mounted) return;
+    if (_mode == AppMode.island) {
+      final g = _islandGeometry();
+      await widget.bridge.setIslandMode(_islandPosition,
+          width: g.width, height: g.height, cornerRadius: g.cornerRadius);
+    } else {
+      await widget.bridge.setFullMode(width: 920, height: 640);
+    }
+  }
+
+  /// 浮岛模式下每一帧后同步几何：展开/收起、设备数变化、位置变化
+  /// 都会改窗口大小，只在签名变了时才真的调原生方法。
+  void _syncIslandGeometry() {
+    if (_mode != AppMode.island || !mounted) return;
+    final g = _islandGeometry();
+    final sig =
+        '${_islandPosition.name}:${g.width}x${g.height}:${g.cornerRadius}';
+    if (sig == _geometrySignature) return;
+    _geometrySignature = sig;
+    unawaited(widget.bridge.setIslandGeometry(_islandPosition,
+        width: g.width, height: g.height, cornerRadius: g.cornerRadius));
+  }
+
+  Future<void> _switchToFull() async {
+    if (_mode == AppMode.full || !mounted) return;
+    setState(() => _mode = AppMode.full);
+    await widget.bridge.setFullMode(width: 920, height: 640);
+  }
+
+  Future<void> _switchToIsland() async {
+    if (_mode == AppMode.island || !mounted) return;
+    _geometrySignature = '';
+    setState(() => _mode = AppMode.island);
+    final g = _islandGeometry();
+    await widget.bridge.setIslandMode(_islandPosition,
+        width: g.width, height: g.height, cornerRadius: g.cornerRadius);
+  }
+
+  /// 需要弹框的事件（接收确认、配对码）先切回完整窗口再弹：
+  /// 浮岛窗口只有胶囊那么大，弹框放不下。
+  Future<void> _ensureFullMode() async {
+    if (_mode == AppMode.full) return;
+    await _switchToFull();
+    // 等一帧，让完整窗口搭好再弹框。
+    await Future.delayed(const Duration(milliseconds: 150));
+  }
+
+  Future<void> _setIslandPosition(IslandPosition position) async {
+    if (position == _islandPosition) return;
+    await widget.settings.setIslandPosition(position);
+    if (!mounted) return;
+    _geometrySignature = '';
+    setState(() => _islandPosition = position);
+    if (_mode == AppMode.island) {
+      final g = _islandGeometry();
+      await widget.bridge.setIslandMode(position,
+          width: g.width, height: g.height, cornerRadius: g.cornerRadius);
+    }
+  }
+
+  // ---------- 拖拽 ----------
+
+  void _onDropEvent(DropEvent event) {
+    if (!mounted) return;
+    switch (event.kind) {
+      case DropEventKind.enter:
+        // 文件拖到浮岛上：展开，等松开。已暂存文件时保持暂存态。
+        _dragLeaveTimer?.cancel();
+        if (_islandStatus == IslandStatus.idle) {
+          setState(() => _islandStatus = IslandStatus.dragOver);
+        }
+        break;
+      case DropEventKind.leave:
+        // 拖走时留 300ms 再收起，避免指针在边缘抖动造成闪烁。
+        _dragLeaveTimer?.cancel();
+        _dragLeaveTimer = Timer(const Duration(milliseconds: 300), () {
+          if (!mounted) return;
+          if (_islandStatus == IslandStatus.dragOver) {
+            setState(() => _islandStatus = IslandStatus.idle);
+          }
+        });
+        break;
+      case DropEventKind.drop:
+        _dragLeaveTimer?.cancel();
+        final files = event.paths
+            .map((p) => File(p))
+            .where((f) => f.existsSync())
+            .toList();
+        setState(() {
+          if (files.isNotEmpty) {
+            _stagedFiles = files;
+            _islandStatus = IslandStatus.staged;
+            _islandMessage = files.length == 1
+                ? files.first.path.split(Platform.pathSeparator).last
+                : '${files.length} 个文件';
+          } else if (_islandStatus == IslandStatus.dragOver) {
+            _islandStatus = IslandStatus.idle;
+          }
+        });
+        break;
+    }
+  }
+
+  void _clearStaged() {
+    setState(() {
+      _stagedFiles = [];
+      _islandStatus = IslandStatus.idle;
+      _islandMessage = '';
+    });
+  }
+
+  void _removeStagedFile(File file) {
+    setState(() {
+      _stagedFiles = _stagedFiles.where((f) => f.path != file.path).toList();
+      if (_stagedFiles.isEmpty) {
+        _islandStatus = IslandStatus.idle;
+        _islandMessage = '';
+      }
+    });
+  }
+
+  /// 浮岛悬停发送：暂存的文件按顺序发给这台设备。
+  Future<void> _sendStagedTo(Device device) async {
+    if (_stagedFiles.isEmpty || _islandStatus == IslandStatus.sending) return;
+    final files = List<File>.from(_stagedFiles);
+    setState(() {
+      _islandStatus = IslandStatus.sending;
+      _islandMessage = '正在发送给 ${device.deviceName}…';
+    });
+    try {
+      TransferTier? tier;
+      for (final file in files) {
+        tier = await widget.transfers.sendFile(file: file, target: device);
+      }
+      if (!mounted) return;
+      _historyTick.value++;
+      setState(() {
+        _islandStatus = IslandStatus.success;
+        _islandMessage =
+            '发送成功${tier == null ? '' : '，走${tier.label}'}';
+        _stagedFiles = [];
+      });
+      _scheduleIslandReset(const Duration(seconds: 2));
+    } on TransferException catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _islandStatus = IslandStatus.failure;
+        _islandMessage = '发送失败：${e.message}';
+      });
+      // 失败后回暂存态，文件还在，可再悬停一台设备重试。
+      _scheduleIslandReset(const Duration(seconds: 3));
+    }
+  }
+
+  /// 浮岛状态自动复位：还有暂存文件就回暂存态（不清文件，可继续发），
+  /// 没文件就回平时态。
+  void _scheduleIslandReset(Duration after) {
+    _islandStatusTimer?.cancel();
+    _islandStatusTimer = Timer(after, () {
+      if (!mounted) return;
+      setState(() {
+        if (_stagedFiles.isNotEmpty) {
+          _islandStatus = IslandStatus.staged;
+        } else {
+          _islandStatus = IslandStatus.idle;
+          _islandMessage = '';
+        }
+      });
+    });
+  }
+
+  // ---------- 接收 ----------
+
+  void _handleReceived(HistoryEntry entry) {
+    if (!mounted) return;
+    _historyTick.value++;
+    if (_mode == AppMode.island) {
+      setState(() {
+        _islandStatus = IslandStatus.received;
+        _islandMessage = '收到：${entry.fileName}';
+      });
+      _scheduleIslandReset(const Duration(seconds: 3));
+      return;
+    }
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      // 收到文件要把保存位置写清楚：之前只写文件名，用户不知道存哪了。
+      content: Text(
+        '收到文件：${entry.fileName}，已保存到 ${entry.savedPath.isNotEmpty ? entry.savedPath : widget.settings.receiveDir}',
+      ),
+      duration: const Duration(seconds: 8),
+      action: SnackBarAction(
+        label: '打开文件夹',
+        onPressed: () =>
+            Process.run('explorer', [widget.settings.receiveDir]),
+      ),
+    ));
+  }
+
+  Future<void> _onOffer(TransferOffer offer) async {
+    final trusted = widget.settings.isTrusted(offer.fromDeviceId);
+    final autoAccept = trusted && widget.settings.autoAcceptTrusted;
+    if (autoAccept) {
+      // 信任设备 + 开了自动接收：直接接受，Token 为空时走配对校验。
+      await widget.receiver.acceptOffer(offer, '');
+      return;
+    }
+    await _ensureFullMode();
+    if (!mounted) return;
+    final accept = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: Text('${offer.fromDeviceName} 要发文件给你'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('文件名：${offer.file.fileName}'),
+            Text('大小：${formatFileSize(offer.file.fileSize)}'),
+            Text('分块：${offer.file.chunkCount} 块（每块 1 MiB）'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('拒绝'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('接收'),
+          ),
+        ],
+      ),
+    );
+    if (accept == true) {
+      // 一次性 Token 由 Relay 在 transfer_accept 里只发给发送方，
+      // 接收方不持有 Token：接收服务按 transferId + 已配对校验
+      // （见 receive_server._isTokenValid），通过后才收块。
+      await widget.receiver.acceptOffer(offer, '');
+    } else {
+      widget.receiver.rejectOffer(offer);
+    }
+  }
+
+  // ---------- 配对 ----------
+
+  /// 本机发起配对后 Relay 回的 6 位码：大字展示出来，让对方在手机上输入确认。
+  /// 之前这里漏了：pair_code 被忽略，发起方永远看不到码，配对走不下去。
+  Future<void> _onPairCode(PairCode pairCode) async {
+    if (!mounted || pairCode.code.isEmpty) return;
+    await _ensureFullMode();
+    if (!mounted) return;
+    final targetName = _pairingTargetName ??
+        (pairCode.toDeviceName.isNotEmpty ? pairCode.toDeviceName : '对方设备');
+    _pairCodeDialogOpen = true;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: const Text('配对码'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text('让 $targetName 核对下面这个 6 位码，一致就点确认配对：'),
+            const SizedBox(height: 16),
+            SelectableText(
+              pairCode.code,
+              style: const TextStyle(
+                fontSize: 40,
+                fontWeight: FontWeight.bold,
+                letterSpacing: 8,
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text('配对码 10 分钟内有效。对方确认后，待发送的文件会自动发出去。'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
+    _pairCodeDialogOpen = false;
+    // 弹框关了：用户点“关闭”提前关掉时，清空待发送——之后再配对成功
+    // 也不自动发，想发就再点一次发送。（配对成功后由 pairResult 监听
+    // 关弹框时，待发送已先被取走，这里清的只是空值，不影响。）
+    _pendingSendDevice = null;
+    _pendingSendFile = null;
+    _pendingSendOnFileConsumed = null;
+  }
+
+  /// 收到配对邀请：展示 6 位码，核对对方屏幕上的码一致就一键确认。
+  /// 之前这里是输入框，让接收方输码，但发起方根本不展示码，
+  /// 两边都等对方先出码，配对就卡住了。
+  /// 现在接收方直接用 pair_offer 里自带的码确认，不用手输；
+  /// 结果由 pairResult 监听统一处理（双方都会提示成功）。
+  Future<void> _onPairOffer(PairOffer offer) async {
+    await _ensureFullMode();
+    if (!mounted) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: Text('${offer.fromDeviceName} 请求配对'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('请核对对方屏幕上的配对码是否一致：'),
+            const SizedBox(height: 16),
+            SelectableText(
+              offer.code,
+              style: const TextStyle(
+                fontSize: 40,
+                fontWeight: FontWeight.bold,
+                letterSpacing: 8,
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text('一致就点确认配对，配对码 10 分钟内有效。'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认配对'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      widget.relay.pairConfirm(
+        fromDeviceId: offer.fromDeviceId,
+        toDeviceId: widget.settings.deviceId,
+        code: offer.code,
+      );
+    }
+  }
+
+  Future<void> _onPairResult(PairResult result) async {
+    if (!mounted) return;
+    if (result.ok) {
+      final id = result.pairedDeviceId;
+      final name = _pairingTargetName ??
+          _devices
+              .where((d) => d.deviceId == id)
+              .map((d) => d.deviceName)
+              .firstOrNull ??
+          '对方设备';
+      _pairingTargetName = null;
+      if (id.isNotEmpty) {
+        widget.settings.addTrustedDevice(id);
+      }
+      if (_mode == AppMode.island) {
+        setState(() {
+          _islandStatus = IslandStatus.info;
+          _islandMessage = '已与 $name 配对';
+        });
+        _scheduleIslandReset(const Duration(seconds: 2, milliseconds: 500));
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已与 $name 配对，现在可以收发文件了')),
+        );
+      }
+      // 一键发送：配对成功后，把之前记下的待发送自动发出去。
+      final pendingDevice = _pendingSendDevice;
+      final pendingFile = _pendingSendFile;
+      final pendingConsumed = _pendingSendOnFileConsumed;
+      if (pendingDevice != null &&
+          pendingFile != null &&
+          (id.isEmpty || id == pendingDevice.deviceId)) {
+        _pendingSendDevice = null;
+        _pendingSendFile = null;
+        _pendingSendOnFileConsumed = null;
+        if (_pairCodeDialogOpen) {
+          // 先关配对码弹框（如果还开着）。
+          Navigator.of(context).pop();
+          _pairCodeDialogOpen = false;
+        }
+        pendingConsumed?.call();
+        // 设备现在已是信任状态，直接走现有发送路径。
+        await _doSend(pendingDevice, pendingFile);
+      }
+    } else if (_pairingTargetName != null) {
+      // 失败只发给发起方：本机发起时才提示；同时清空待发送。
+      _pairingTargetName = null;
+      _pendingSendDevice = null;
+      _pendingSendFile = null;
+      _pendingSendOnFileConsumed = null;
+      if (_mode == AppMode.island) {
+        setState(() {
+          _islandStatus = IslandStatus.failure;
+          _islandMessage = '配对失败：配对码错误或已过期';
+        });
+        _scheduleIslandReset(const Duration(seconds: 3));
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('配对失败：配对码错误或已过期')),
+        );
+      }
+    }
+  }
+
+  // ---------- 发送 ----------
+
+  /// 一键发送（完整窗口点“发送”时调）：未配对就直接发起配对
+  /// （不弹确认框），配对成功后自动把文件发出去；已配对就直接发。
+  void requestSend(Device device, File file,
+      {VoidCallback? onFileConsumed}) {
+    if (!mounted) return;
+    if (!widget.settings.isTrusted(device.deviceId) && !device.paired) {
+      // 未配对：记下这次待发送（设备 + 文件），直接发起配对；
+      // 配对码弹框由 pair_code 到达时自动弹（_onPairCode），
+      // 配对成功后 _onPairResult 自动把待发送的文件发出去。
+      _pendingSendDevice = device;
+      _pendingSendFile = file;
+      _pendingSendOnFileConsumed = onFileConsumed;
+      _pairingTargetName = device.deviceName;
+      widget.relay.pairRequest(toDeviceName: device.deviceName);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
+      );
+      return;
+    }
+    onFileConsumed?.call();
+    unawaited(_doSend(device, file));
+  }
+
+  /// 真正的发送（已配对 / 已信任）：走三层优先级传输。
+  Future<void> _doSend(Device device, File file) async {
+    try {
+      final tier = await widget.transfers.sendFile(file: file, target: device);
+      if (!mounted) return;
+      _historyTick.value++;
+      if (_mode == AppMode.island) {
+        setState(() {
+          _islandStatus = IslandStatus.success;
+          _islandMessage = '发送成功，走${tier.label}';
+        });
+        _scheduleIslandReset(const Duration(seconds: 2));
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('发送成功，走${tier.label}')),
+        );
+      }
+    } on TransferException catch (e) {
+      if (!mounted) return;
+      if (_mode == AppMode.island) {
+        setState(() {
+          _islandStatus = IslandStatus.failure;
+          _islandMessage = '发送失败：${e.message}';
+        });
+        _scheduleIslandReset(const Duration(seconds: 3));
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('发送失败：${e.message}')),
+        );
+      }
+    }
+  }
+
+  // ---------- 界面 ----------
+
+  @override
+  Widget build(BuildContext context) {
+    if (_mode == AppMode.island) {
+      // 浮岛模式下每一帧后同步窗口几何（展开/收起、设备数、位置）。
+      WidgetsBinding.instance.addPostFrameCallback((_) => _syncIslandGeometry());
+      return IslandView(
+        position: _islandPosition,
+        relayConnected: _relayConnected,
+        sendableDevices: _sendableDevices,
+        stagedFiles: _stagedFiles,
+        status: _islandStatus,
+        message: _islandMessage,
+        onOpenFullWindow: _switchToFull,
+        onHoverSend: _sendStagedTo,
+        onClearStaged: _clearStaged,
+        onRemoveStagedFile: _removeStagedFile,
+      );
+    }
+    return HomePage(
+      settings: widget.settings,
+      relay: widget.relay,
+      discovery: widget.discovery,
+      transfers: widget.transfers,
+      history: widget.history,
+      historyTick: _historyTick,
+      onRequestSend: requestSend,
+      onCollapseToIsland: _switchToIsland,
+      onIslandPositionChanged: _setIslandPosition,
     );
   }
 }

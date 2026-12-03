@@ -26,6 +26,10 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  // Native island bridge (drag-and-drop + pill window). The engine and
+  // the window handle both exist at this point.
+  island_ = std::make_unique<IslandBridge>(
+      GetHandle(), flutter_controller_->engine()->messenger());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -41,6 +45,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  island_.reset();
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }
@@ -68,5 +73,16 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
   }
 
-  return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+  if (message == WM_DESTROY) {
+    // Revoke the OLE drop target while the window still exists.
+    island_.reset();
+  }
+  LRESULT result =
+      Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+  if (message == WM_DPICHANGED && island_) {
+    // The system suggested a new rect; re-apply the island geometry
+    // (edge position + pill shape) on top of it.
+    island_->ReapplyMode();
+  }
+  return result;
 }
