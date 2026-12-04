@@ -33,6 +33,9 @@ struct Index {
       this.devices = list;
       this.refreshStatus();
     });
+    AppState.relay?.onStatusChange(() => {
+      this.refreshStatus();
+    });
     AppState.onPendingOffer((offer) => {
       this.pendingOfferName = offer?.fromDeviceName ?? '';
       this.pendingOfferFile = offer?.file.fileName ?? '';
@@ -64,40 +67,51 @@ struct Index {
   build(): void {
     Navigation() {
       Column() {
-        // 顶部：本机身份 + 三路状态指示
-        Row() {
-          Column({ space: 4 }) {
+        // 顶部：本机身份 + 三路状态指示（自适应手机窄屏换行）
+        Column({ space: 8 }) {
+          Row() {
             Text(this.deviceName)
-              .fontSize(22)
+              .fontSize(20)
               .fontWeight(FontWeight.Bold)
-            Row({ space: 6 }) {
-              Text(this.lanLabel)
-                .fontSize(11)
-                .fontColor(AppState.discovery.getLanIp() ? '#0A7D32' : '#888888')
-                .backgroundColor(AppState.discovery.getLanIp() ? '#E6F4EA' : '#F2F2F2')
-                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                .borderRadius(8)
-              Text(this.tsnetLabel)
-                .fontSize(11)
-                .fontColor(this.tsnetConnected ? '#0B5FFF' : '#888888')
-                .backgroundColor(this.tsnetConnected ? '#E8F0FE' : '#F2F2F2')
-                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                .borderRadius(8)
-              Text(AppState.relay?.isConnected() ? '中转 已连' : '中转 未连')
-                .fontSize(11)
-                .fontColor(AppState.relay?.isConnected() ? '#0A7D32' : '#888888')
-                .backgroundColor(AppState.relay?.isConnected() ? '#E6F4EA' : '#F2F2F2')
-                .padding({ left: 6, right: 6, top: 2, bottom: 2 })
-                .borderRadius(8)
-            }
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
+              .layoutWeight(1)
+            Button('设置')
+              .fontSize(13)
+              .height(32)
+              .padding({ left: 12, right: 12 })
+              .onClick(() => router.pushUrl({ url: 'pages/SettingsPage' }))
           }
-          .alignItems(HorizontalAlign.Start)
-          Blank()
-          Button('设置')
-            .onClick(() => router.pushUrl({ url: 'pages/SettingsPage' }))
+          .width('100%')
+          .alignItems(VerticalAlign.Center)
+
+          Flex({ wrap: FlexWrap.Wrap }) {
+            Text(this.lanLabel)
+              .fontSize(11)
+              .fontColor(AppState.discovery.getLanIp() ? '#0A7D32' : '#888888')
+              .backgroundColor(AppState.discovery.getLanIp() ? '#E6F4EA' : '#F2F2F2')
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .borderRadius(8)
+              .margin({ right: 6, bottom: 6 })
+            Text(this.tsnetLabel)
+              .fontSize(11)
+              .fontColor(this.tsnetConnected ? '#0B5FFF' : '#888888')
+              .backgroundColor(this.tsnetConnected ? '#E8F0FE' : '#F2F2F2')
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .borderRadius(8)
+              .margin({ right: 6, bottom: 6 })
+            Text(this.relayOnline ? '中转 已连' : '中转 未连')
+              .fontSize(11)
+              .fontColor(this.relayOnline ? '#0A7D32' : '#888888')
+              .backgroundColor(this.relayOnline ? '#E6F4EA' : '#F2F2F2')
+              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+              .borderRadius(8)
+              .margin({ right: 6, bottom: 6 })
+          }
+          .width('100%')
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 12, bottom: 8 })
+        .padding({ left: 16, right: 16, top: 10, bottom: 4 })
 
         // 收到传输邀请
         if (this.pendingOfferName) {
@@ -143,17 +157,22 @@ struct Index {
                 Row() {
                   Column({ space: 4 }) {
                     Text(d.deviceName)
-                      .fontSize(17)
+                      .fontSize(16)
                       .fontWeight(FontWeight.Medium)
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
                     Text(`${d.model} · ${d.platform === 'harmonyos' ? '鸿蒙' : d.platform === 'android' ? '安卓' : 'Windows'}`)
                       .fontSize(12)
                       .fontColor('#888888')
+                      .maxLines(1)
+                      .textOverflow({ overflow: TextOverflow.Ellipsis })
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
+                  .margin({ right: 8 })
                   .onClick(() => {
                     AppState.selectedTarget = d;
-                    if (!d.paired && AppState.relay?.isConnected()) {
+                    if (!d.paired && this.relayOnline) {
                       AppState.uiContext?.getPromptAction().showDialog({
                         title: d.deviceName,
                         message: '这台设备还没配对。配对后才能直接发文件。',
@@ -174,13 +193,13 @@ struct Index {
                   })
                   // 来源标识：局域网 / Tailscale / 中转
                   Text(d.source === 'lan' ? '局域网' : d.source === 'tailscale' ? 'Tailscale' : '中转')
-                    .fontSize(12)
+                    .fontSize(11)
                     .fontColor(d.source === 'lan' ? '#0A7D32' : d.source === 'tailscale' ? '#0B5FFF' : '#B26A00')
                     .backgroundColor(d.source === 'lan' ? '#E6F4EA' : d.source === 'tailscale' ? '#E8F0FE' : '#FFF3E0')
                     .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                     .borderRadius(10)
                   if (!d.paired) {
-                    if (AppState.relay?.isConnected()) {
+                    if (this.relayOnline) {
                       Button('配对')
                         .fontSize(11)
                         .height(26)
@@ -191,7 +210,7 @@ struct Index {
                         })
                     } else {
                       Text('未配对')
-                        .fontSize(12)
+                        .fontSize(11)
                         .fontColor('#B26A00')
                         .margin({ left: 6 })
                     }

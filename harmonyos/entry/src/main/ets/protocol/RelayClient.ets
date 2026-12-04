@@ -23,6 +23,7 @@ export class RelayClient {
   private heartbeatTimer: number = -1;
   private connected = false;
   private handlers: SignalHandler[] = [];
+  private statusHandlers: Array<(connected: boolean) => void> = [];
   private acceptWaiters: Map<string, (msg: TransferAcceptMessage) => void> = new Map();
   private lanIp = '';
 
@@ -34,6 +35,14 @@ export class RelayClient {
 
   onMessage(handler: SignalHandler): void {
     this.handlers.push(handler);
+  }
+
+  onStatusChange(handler: (connected: boolean) => void): void {
+    this.statusHandlers.push(handler);
+  }
+
+  private emitStatus(connected: boolean): void {
+    this.statusHandlers.forEach((h) => h(connected));
   }
 
   isConnected(): boolean {
@@ -51,6 +60,7 @@ export class RelayClient {
       this.connected = true;
       this.register();
       this.startHeartbeat();
+      this.emitStatus(true);
     });
     this.ws.on('message', (_err: BusinessError, value: string | ArrayBuffer) => {
       try {
@@ -69,9 +79,11 @@ export class RelayClient {
     this.ws.on('close', (_err: BusinessError, _value: webSocket.CloseResult) => {
       this.connected = false;
       this.stopHeartbeat();
+      this.emitStatus(false);
     });
     this.ws.on('error', (_err: BusinessError) => {
       this.connected = false;
+      this.emitStatus(false);
     });
     await this.ws.connect(this.authUrl());
   }
@@ -179,11 +191,11 @@ export class RelayClient {
     });
   }
 
-  pairConfirm(toDeviceId: string, code: string): void {
+  pairConfirm(fromDeviceId: string, code: string): void {
     this.send({
       type: 'pair_confirm',
-      fromDeviceId: buildSelfDevice(this.lanIp).deviceId,
-      toDeviceId: toDeviceId,
+      fromDeviceId: fromDeviceId,
+      toDeviceId: buildSelfDevice(this.lanIp).deviceId,
       code: code
     });
   }
