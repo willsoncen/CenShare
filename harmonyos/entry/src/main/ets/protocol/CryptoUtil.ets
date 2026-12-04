@@ -16,7 +16,7 @@ export async function sha256OfBytes(data: Uint8Array): Promise<string> {
 export async function sha256OfFile(filePath: string): Promise<string> {
   const file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
   try {
-    const stat = fs.statSync(filePath);
+    const stat = fs.statSync(file.fd);
     const md = cryptoFramework.createMd('SHA256');
     const bufSize = 1024 * 1024;
     let offset = 0;

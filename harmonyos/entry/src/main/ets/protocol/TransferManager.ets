@@ -80,13 +80,19 @@ export class TransferManager {
 
   /** 准备文件元数据：算 SHA-256、分块数 */
   async buildFileMeta(filePath: string, fileName: string, mimeType: string): Promise<FileMeta> {
-    const stat = fs.statSync(filePath);
+    const file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
+    let fileSize = 0;
+    try {
+      fileSize = fs.statSync(file.fd).size;
+    } finally {
+      fs.closeSync(file);
+    }
     const sha256 = await sha256OfFile(filePath);
-    const chunkCount = Math.max(1, Math.ceil(stat.size / CHUNK_SIZE));
+    const chunkCount = Math.max(1, Math.ceil(fileSize / CHUNK_SIZE));
     return {
       transferId: this.newTransferId(),
       fileName: fileName,
-      fileSize: stat.size,
+      fileSize: fileSize,
       mimeType: mimeType,
       sha256: sha256,
       chunkSize: CHUNK_SIZE,

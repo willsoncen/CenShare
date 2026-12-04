@@ -35,6 +35,9 @@ export default class EntryAbility extends UIAbility {
     const addrs = await AppState.discovery.refreshLocalAddresses();
     const lanIp = addrs.lanIp;
     AppState.initReceiveServer(`${this.context.filesDir}/Download/CenShare`);
+    AppState.receiveServer?.setDirectOfferHandler(async (meta, _fromDeviceId, fromDeviceName) => {
+      return await AppState.waitForDirectOfferDecision(meta.transferId, fromDeviceName, meta);
+    });
     await AppState.receiveServer?.start();
     await AppState.discovery.startLanDiscovery();
     AppState.discovery.startTailscaleProbe();
@@ -48,11 +51,11 @@ export default class EntryAbility extends UIAbility {
         if (msg.type === 'device_list') {
           AppState.discovery.mergeRelayDevices(msg.devices);
         } else if (msg.type === 'transfer_offer') {
-          AppState.pendingOffer = {
+          AppState.setPendingOffer({
             transferId: msg.transferId,
             fromDeviceName: msg.fromDeviceName,
             file: msg.file
-          };
+          });
         }
       });
       AppState.relay?.connect().catch(() => {

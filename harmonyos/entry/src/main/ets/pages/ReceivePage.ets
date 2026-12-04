@@ -29,6 +29,9 @@ struct ReceivePage {
         ok: h.ok,
         time: new Date(h.timestampMs).toLocaleString()
       }));
+    AppState.onPendingOffer((offer) => {
+      this.offer = offer;
+    });
     AppState.receiveServer?.setCallbacks({
       onChunk: (_transferId: string, receivedBytes: number, totalBytes: number) => {
         this.progress = totalBytes > 0 ? Math.round((receivedBytes / totalBytes) * 100) : 0;
@@ -37,6 +40,7 @@ struct ReceivePage {
       onComplete: (meta: FileMeta, ok: boolean, savedPath: string) => {
         this.status = ok ? `已保存到 下载/CenShare/${meta.fileName}` : '接收失败：校验未通过';
         this.progress = ok ? 100 : 0;
+        AppState.setPendingOffer(null);
         void savedPath;
       }
     });
@@ -46,12 +50,12 @@ struct ReceivePage {
     if (!this.offer) {
       return;
     }
-    AppState.relay?.acceptTransfer(this.offer.transferId, accepted);
+    const id = this.offer.transferId;
+    AppState.resolveOffer(id, accepted);
     if (accepted) {
       this.status = '已接受，等待文件传输…';
     } else {
       this.status = '已拒绝';
-      AppState.pendingOffer = null;
       this.offer = null;
     }
   }

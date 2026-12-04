@@ -468,12 +468,19 @@ func startInboundForwarder(ctx context.Context, srv *tsnet.Server, port int) {
 			done := make(chan struct{}, 2)
 			go func() {
 				_, _ = io.Copy(dst, src)
+				if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
 				done <- struct{}{}
 			}()
 			go func() {
 				_, _ = io.Copy(src, dst)
+				if cw, ok := src.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
 				done <- struct{}{}
 			}()
+			<-done
 			<-done
 		}(c)
 	}

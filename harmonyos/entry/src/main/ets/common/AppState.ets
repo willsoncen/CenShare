@@ -26,8 +26,55 @@ export class AppState {
   static selectedTarget: DiscoveredDevice | null = null;
   /** 当前待确认的传输邀请 */
   static pendingOffer: PendingOffer | null = null;
+  private static offerListeners: Array<(offer: PendingOffer | null) => void> = [];
+  private static directResolvers: Map<string, (accepted: boolean) => void> = new Map();
 
   static context: common.Context | null = null;
+
+  static onPendingOffer(listener: (offer: PendingOffer | null) => void): void {
+    AppState.offerListeners.push(listener);
+  }
+
+  static setPendingOffer(offer: PendingOffer | null): void {
+    AppState.pendingOffer = offer;
+    AppState.offerListeners.forEach((l) => l(offer));
+  }
+
+  static waitForDirectOfferDecision(transferId: string, fromDeviceName: string, file: PendingOffer['file']): Promise<boolean> {
+    AppState.setPendingOffer({
+      transferId: transferId,
+      fromDeviceName: fromDeviceName,
+      file: file
+    });
+    return new Promise<boolean>((resolve) => {
+      const timer = setTimeout(() => {
+        if (AppState.directResolvers.has(transferId)) {
+          AppState.directResolvers.delete(transferId);
+          if (AppState.pendingOffer?.transferId === transferId) {
+            AppState.setPendingOffer(null);
+          }
+          resolve(false);
+        }
+      }, 60000);
+      AppState.directResolvers.set(transferId, (accepted: boolean) => {
+        clearTimeout(timer);
+        AppState.directResolvers.delete(transferId);
+        resolve(accepted);
+      });
+    });
+  }
+
+  static resolveOffer(transferId: string, accepted: boolean): void {
+    const resolver = AppState.directResolvers.get(transferId);
+    if (resolver) {
+      resolver(accepted);
+    } else {
+      AppState.relay?.acceptTransfer(transferId, accepted);
+    }
+    if (!accepted && AppState.pendingOffer?.transferId === transferId) {
+      AppState.setPendingOffer(null);
+    }
+  }
 
   static initRelay(relayWsUrl: string, lanIp: string, relayToken: string = ''): void {
     if (!AppState.relay) {

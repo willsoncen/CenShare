@@ -33,15 +33,15 @@ struct Index {
       this.devices = list;
       this.refreshStatus();
     });
-    AppState.relay?.onMessage((msg) => {
-      if (msg.type === 'transfer_offer') {
-        this.pendingOfferName = msg.fromDeviceName;
-        this.pendingOfferFile = msg.file.fileName;
-      }
+    AppState.onPendingOffer((offer) => {
+      this.pendingOfferName = offer?.fromDeviceName ?? '';
+      this.pendingOfferFile = offer?.file.fileName ?? '';
     });
   }
 
   onPageShow(): void {
+    this.pendingOfferName = AppState.pendingOffer?.fromDeviceName ?? '';
+    this.pendingOfferFile = AppState.pendingOffer?.file.fileName ?? '';
     this.refreshStatus();
   }
 

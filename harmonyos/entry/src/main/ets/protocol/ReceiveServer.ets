@@ -71,10 +71,13 @@ interface IncomingTransfer {
   fromDeviceName: string;
 }
 
+export type DirectOfferHandler = (meta: FileMeta, fromDeviceId: string, fromDeviceName: string) => Promise<boolean>;
+
 export class ReceiveServer {
   private server: socket.TCPSocketServer | null = null;
   private transfers: Map<string, IncomingTransfer> = new Map();
   private callbacks: ReceiveCallbacks = {};
+  private directOfferHandler: DirectOfferHandler | null = null;
   private downloadDir = '';
 
   constructor(downloadDir: string) {
@@ -82,11 +85,35 @@ export class ReceiveServer {
   }
 
   setCallbacks(cb: ReceiveCallbacks): void {
-    this.callbacks = cb;
+    this.callbacks = {
+      onOffer: cb.onOffer ?? this.callbacks.onOffer,
+      onDirectOffer: cb.onDirectOffer ?? this.callbacks.onDirectOffer,
+      onChunk: cb.onChunk ?? this.callbacks.onChunk,
+      onComplete: cb.onComplete ?? this.callbacks.onComplete
+    };
+  }
+
+  setDirectOfferHandler(handler: DirectOfferHandler): void {
+    this.directOfferHandler = handler;
+  }
+
+  private ensureDownloadDir(): void {
+    try {
+      if (!fs.accessSync(this.downloadDir)) {
+        fs.mkdirSync(this.downloadDir, true);
+      }
+    } catch {
+      try {
+        fs.mkdirSync(this.downloadDir, true);
+      } catch {
+        // ignore if already exists
+      }
+    }
   }
 
   /** 注册本次传输的 Token（Relay 或直连 /offer 登记） */
   registerTransfer(meta: FileMeta, token: string, fromDeviceName: string = ''): void {
+    this.ensureDownloadDir();
     const tmpPath = `${this.downloadDir}/.tmp-${meta.transferId}`;
     this.transfers.set(meta.transferId, {
       meta: meta,
@@ -99,17 +126,60 @@ export class ReceiveServer {
   }
 
   async start(): Promise<void> {
+    this.ensureDownloadDir();
     this.server = socket.constructTCPSocketServerInstance();
     await this.server.listen({ address: '0.0.0.0', port: TRANSFER_PORT });
     this.server.on('connect', (client: socket.TCPSocketConnection) => {
-      let buffer = new ArrayBuffer(0);
+      const chunks: Uint8Array[] = [];
+      let totalBytes = 0;
+      let headerEnd = -1;
+      let expectedTotal = -1;
       let handled = false;
-      client.on('message', async (data: socket.SocketMessageInfo) => {
-        if (handled) {
+      let processing = false;
+
+      client.on('message', (data: socket.SocketMessageInfo) => {
+        if (handled || processing) {
           return;
         }
-        buffer = this.concat(buffer, data.message);
-        handled = await this.tryHandleRequest(client, buffer);
+        const part = new Uint8Array(data.message);
+        if (part.byteLength === 0) {
+          return;
+        }
+        chunks.push(part);
+        totalBytes += part.byteLength;
+
+        if (headerEnd < 0) {
+          const merged = this.mergeChunks(chunks, totalBytes);
+          chunks.length = 0;
+          chunks.push(merged);
+          headerEnd = this.findHeaderEnd(merged);
+          if (headerEnd >= 0) {
+            const headerText = this.decodeAscii(merged.subarray(0, headerEnd));
+            const headers = this.parseHeaders(headerText);
+            const contentLength = parseInt(headers['content-length'] ?? '0', 10);
+            expectedTotal = headerEnd + 4 + (isNaN(contentLength) ? 0 : contentLength);
+          }
+        }
+
+        if (headerEnd >= 0 && expectedTotal >= 0 && totalBytes >= expectedTotal) {
+          processing = true;
+          const full = this.mergeChunks(chunks, totalBytes);
+          chunks.length = 0;
+          this.tryHandleRequest(client, full, headerEnd)
+            .then((done) => {
+              handled = done;
+              processing = false;
+            })
+            .catch(async () => {
+              handled = true;
+              processing = false;
+              try {
+                await this.sendJson(client, 500, JSON.stringify({ ok: false, error: 'internal_error' }));
+              } catch {
+                // ignore
+              }
+            });
+        }
       });
     });
   }
@@ -120,20 +190,26 @@ export class ReceiveServer {
     this.server = null;
   }
 
-  private concat(a: ArrayBuffer, b: ArrayBuffer): ArrayBuffer {
-    const out = new Uint8Array(a.byteLength + b.byteLength);
-    out.set(new Uint8Array(a), 0);
-    out.set(new Uint8Array(b), a.byteLength);
-    return out.buffer;
+  private mergeChunks(chunks: Uint8Array[], totalBytes: number): Uint8Array {
+    if (chunks.length === 1) {
+      return chunks[0];
+    }
+    const out = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      out.set(chunks[i], offset);
+      offset += chunks[i].byteLength;
+    }
+    return out;
   }
 
-  private async tryHandleRequest(client: socket.TCPSocketConnection, buffer: ArrayBuffer): Promise<boolean> {
-    const bytes = new Uint8Array(buffer);
-    const headerEnd = this.findHeaderEnd(bytes);
-    if (headerEnd < 0) {
-      return false; // 头还没收全，等下一段
-    }
-    const headerText = String.fromCharCode(...bytes.subarray(0, headerEnd));
+  private decodeAscii(bytes: Uint8Array): string {
+    const decoder = util.TextDecoder.create('utf-8');
+    return decoder.decodeToString(bytes);
+  }
+
+  private async tryHandleRequest(client: socket.TCPSocketConnection, bytes: Uint8Array, headerEnd: number): Promise<boolean> {
+    const headerText = this.decodeAscii(bytes.subarray(0, headerEnd));
     const firstLine = headerText.split('\r\n')[0] ?? '';
     const parts = firstLine.split(' ');
     const method = (parts[0] ?? 'GET').toUpperCase();
@@ -227,9 +303,10 @@ export class ReceiveServer {
       chunkCount: chunkCount
     };
 
+    const handler = this.directOfferHandler ?? this.callbacks.onDirectOffer;
     let accepted: boolean = getTrustedAutoReceive() && getPairedDeviceIds().includes(fromDeviceId);
-    if (!accepted && this.callbacks.onDirectOffer) {
-      accepted = await this.callbacks.onDirectOffer(meta, fromDeviceId, fromDeviceName);
+    if (!accepted && handler) {
+      accepted = await handler(meta, fromDeviceId, fromDeviceName);
     } else if (!accepted && this.callbacks.onOffer) {
       this.callbacks.onOffer(meta, fromDeviceName);
     }
@@ -289,6 +366,7 @@ export class ReceiveServer {
     if (!t || (t.token !== '' && t.token !== token)) {
       return { ok: false, chunkIndex: chunkIndex, receivedBytes: 0 };
     }
+    this.ensureDownloadDir();
     // 追加写临时文件（按 chunkIndex 定位写，避免乱序）
     const file = fs.openSync(t.tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
     try {

@@ -78,13 +78,14 @@ struct SendPage {
         this.status = `${tierStatusLabel(p.tier)} ${this.progress}%`;
       });
 
-      // 先向 Relay 发 request_transfer，等接收方接受后拿到一次性 Token 再传文件。
-      // 若 Relay 未连接或超时（但有局域网/Tailscale 地址），退化为直连 POST /offer 握手。
       const relay = AppState.relay;
-      let token = '';
-      let relayUrl = '';
       const hasDirect = this.target.addresses.length > 0;
-      if (relay && relay.isConnected()) {
+      let result = hasDirect
+        ? await AppState.transfer.sendFile(this.filePath, this.target, meta, '', '')
+        : { ok: false, tier: 'relay' as TransferTier, error: 'timeout' as const, message: '' };
+
+      if (!result.ok && result.error !== 'transfer_cancelled' && relay && relay.isConnected()) {
+        this.status = '直连未通，尝试经中转请求…';
         relay.requestTransfer(meta.transferId, this.target.deviceId, meta);
         const accept = await relay.waitForAccept(meta.transferId, 60000);
         if (accept && !accept.accepted) {
@@ -93,16 +94,13 @@ struct SendPage {
           return;
         }
         if (accept && accept.accepted) {
-          token = accept.token;
-          relayUrl = accept.relayUrl;
-        } else if (!hasDirect) {
+          result = await AppState.transfer.sendFile(this.filePath, this.target, meta, accept.token, accept.relayUrl);
+        } else {
           this.status = '对方未接受或超时';
           this.sending = false;
           return;
         }
       }
-
-      const result = await AppState.transfer.sendFile(this.filePath, this.target, meta, token, relayUrl);
       if (result.ok) {
         this.status = `发送成功（${result.tier === 'lan' ? '局域网' : result.tier === 'tailscale' ? 'Tailscale' : '中转'}）`;
         this.progress = 100;
