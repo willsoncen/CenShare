@@ -14,7 +14,7 @@ import window from '@ohos.window';
 import router from '@ohos.router';
 import { BusinessError } from '@ohos.base';
 import { AppState } from '../common/AppState';
-import { initStore, getRelayUrl, getRelayToken, getDeviceId, addPairedDevice } from '../protocol/DeviceStore';
+import { initStore, getRelayUrl, getRelayToken, getDeviceId, addPairedDevice, getTrustedAutoReceive, getPairedDeviceIds } from '../protocol/DeviceStore';
 import { DiscoveryManager } from '../protocol/DiscoveryManager';
 import { PendingShareFile } from '../protocol/Types';
 
@@ -51,12 +51,20 @@ export default class EntryAbility extends UIAbility {
       if (msg.type === 'device_list') {
         AppState.discovery.mergeRelayDevices(msg.devices);
       } else if (msg.type === 'transfer_offer') {
-        AppState.setPendingOffer({
-          transferId: msg.transferId,
-          fromDeviceName: msg.fromDeviceName,
-          file: msg.file
-        });
-        this.promptIncomingOffer(msg.transferId, msg.fromDeviceName, msg.file.fileName, msg.file.fileSize);
+        if (getTrustedAutoReceive() && getPairedDeviceIds().includes(msg.fromDeviceId)) {
+          AppState.receiveServer?.registerTransfer(msg.file, '', msg.fromDeviceName);
+          AppState.relay?.acceptTransfer(msg.transferId, true);
+          AppState.uiContext?.getPromptAction().showToast({
+            message: `自动接收来自 ${msg.fromDeviceName} 的「${msg.file.fileName}」`
+          });
+        } else {
+          AppState.setPendingOffer({
+            transferId: msg.transferId,
+            fromDeviceName: msg.fromDeviceName,
+            file: msg.file
+          });
+          this.promptIncomingOffer(msg.transferId, msg.fromDeviceName, msg.file.fileName, msg.file.fileSize);
+        }
       } else if (msg.type === 'pair_code') {
         AppState.setPendingPairCode(msg.code);
         this.promptPairCode(msg.code);

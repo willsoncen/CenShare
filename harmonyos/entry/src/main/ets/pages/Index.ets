@@ -6,7 +6,7 @@
 import router from '@ohos.router';
 import { AppState } from '../common/AppState';
 import { DiscoveredDevice } from '../protocol/Types';
-import { getDeviceName, getHistory } from '../protocol/DeviceStore';
+import { getDeviceName, getHistory, addPairedDevice } from '../protocol/DeviceStore';
 
 @Entry
 @Component
@@ -202,22 +202,23 @@ struct Index {
                     .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                     .borderRadius(10)
                   if (!d.paired) {
-                    if (this.relayOnline) {
-                      Button('配对')
-                        .fontSize(11)
-                        .height(26)
-                        .padding({ left: 8, right: 8 })
-                        .margin({ left: 6 })
-                        .onClick(() => {
+                    Button(this.relayOnline ? '配对' : '信任')
+                      .fontSize(11)
+                      .height(26)
+                      .padding({ left: 8, right: 8 })
+                      .margin({ left: 6 })
+                      .onClick(() => {
+                        if (this.relayOnline) {
                           AppState.pendingPairDevice = d;
                           router.pushUrl({ url: 'pages/PairPage', params: { deviceId: d.deviceId, deviceName: d.deviceName } });
-                        })
-                    } else {
-                      Text('未配对')
-                        .fontSize(11)
-                        .fontColor('#B26A00')
-                        .margin({ left: 6 })
-                    }
+                        } else {
+                          addPairedDevice(d.deviceId);
+                          AppState.discovery.refreshPairedFlags();
+                          this.getUIContext().getPromptAction().showToast({
+                            message: `已信任 ${d.deviceName}，以后发来的文件将自动接收`
+                          });
+                        }
+                      })
                   }
                   Text(d.online ? '' : '离线')
                     .fontSize(12)

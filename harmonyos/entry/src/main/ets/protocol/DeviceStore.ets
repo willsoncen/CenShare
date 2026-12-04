@@ -145,9 +145,9 @@ export function setTailscaleControlUrl(url: string): void {
   store?.flush();
 }
 
-/** 信任设备后自动接收（默认关） */
+/** 信任设备后自动接收（配对设备默认开） */
 export function getTrustedAutoReceive(): boolean {
-  return (store?.getSync(KEY_TRUSTED_AUTO_RECEIVE, false) as boolean) || false;
+  return (store?.getSync(KEY_TRUSTED_AUTO_RECEIVE, true) as boolean) ?? true;
 }
 
 export function setTrustedAutoReceive(v: boolean): void {
