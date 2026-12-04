@@ -835,7 +835,7 @@ class _ShellState extends State<_Shell> {
         final code =
             ((DateTime.now().microsecondsSinceEpoch % 900000) + 100000)
                 .toString();
-        unawaited(_onPairCode(code));
+        unawaited(_onPairCode(PairCode(code: code)));
         unawaited(() async {
           final peerId = await widget.transfers
               .sendDirectPair(target: device, code: code);

@@ -245,12 +245,20 @@ class TransferManager(
             put("fromDeviceName", reg.deviceName)
             put("code", code)
         }.toString()
+        val proxyPort = TsnetBridge.instance?.currentProxyPort() ?: 0
+        val tsClient = if (proxyPort > 0) {
+            directClient.newBuilder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
+                .build()
+        } else {
+            directClient
+        }
         val candidates = mutableListOf<Pair<cn.cen.censhare.model.DeviceAddress, OkHttpClient>>()
         target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.LAN }?.let {
             candidates.add(it to directClient)
         }
         target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE }?.let {
-            candidates.add(it to tailscaleClient())
+            candidates.add(it to tsClient)
         }
         for ((addr, client) in candidates) {
             val pairUrl = "http://${addr.ip}:${addr.port}/pair"
@@ -262,16 +270,24 @@ class TransferManager(
                 .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
                 .build()
             try {
-                pairClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) continue
-                    val json = runCatching { JSONObject(resp.body?.string() ?: "") }.getOrNull() ?: continue
-                    if (json.optBoolean("ok", false) && json.optBoolean("accepted", false)) {
-                        val id = json.optString("deviceId").ifBlank { target.deviceId }
-                        return@withContext id
+                val res = pairClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        null
+                    } else {
+                        val json = runCatching { JSONObject(resp.body?.string() ?: "") }.getOrNull()
+                        if (json != null && json.optBoolean("ok", false)) {
+                            if (json.optBoolean("accepted", false)) {
+                                json.optString("deviceId").ifBlank { target.deviceId }
+                            } else {
+                                ""
+                            }
+                        } else {
+                            null
+                        }
                     }
-                    if (json.optBoolean("ok", false) && !json.optBoolean("accepted", false)) {
-                        return@withContext null
-                    }
+                }
+                if (res != null) {
+                    return@withContext res.ifBlank { null }
                 }
             } catch (e: Exception) {
                 Log.w(TAG, "直连 /pair 失败 ($pairUrl): ${e.message}")

@@ -215,7 +215,7 @@ class MainActivity : AppCompatActivity() {
                         .setMessage(getString(R.string.pair_offer_message, fromDeviceName, code))
                         .setPositiveButton(R.string.pair_confirm) { _, _ ->
                             app.registry.markPaired(fromDeviceId)
-                            app.discovery.notifyRegistryChanged()
+                            deviceAdapter.notifyDataSetChanged()
                             Toast.makeText(this, R.string.pair_success, Toast.LENGTH_SHORT).show()
                             respond(true)
                         }
@@ -303,11 +303,15 @@ class MainActivity : AppCompatActivity() {
                         Toast.makeText(this, R.string.pair_request_sent, Toast.LENGTH_LONG).show()
                     } else if (hasDirect) {
                         val code = ((100000..999999).random()).toString()
-                        showPairCodeDialog(code)
-                        lifecycleScope.launch {
-                            val peerId = app.transferManager.sendDirectPair(device, code)
-                            onPairResult(peerId != null, peerId)
-                        }
+                        onPairCode(code)
+                        Thread {
+                            val peerId = kotlinx.coroutines.runBlocking {
+                                app.transferManager.sendDirectPair(device, code)
+                            }
+                            runOnUiThread {
+                                onPairResult(peerId != null, peerId)
+                            }
+                        }.start()
                     } else {
                         Pairing.requestPair(app.relayClient, device)
                         Toast.makeText(this, R.string.pair_request_sent, Toast.LENGTH_LONG).show()

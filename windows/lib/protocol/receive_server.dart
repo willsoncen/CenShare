@@ -141,7 +141,7 @@ class ReceiveServer {
     final fromDeviceName = json['fromDeviceName'] as String? ?? '未知设备';
     final code = json['code'] as String? ?? '';
     if (fromDeviceId.isEmpty || code.isEmpty) {
-      await _reply(request, 400, {'ok': false, 'error': 'invalid_pair'});
+      _reply(request, 400, {'ok': false, 'error': 'invalid_pair'});
       return;
     }
     var accepted = false;
@@ -149,7 +149,7 @@ class ReceiveServer {
       accepted = await onDirectPair!(fromDeviceId, fromDeviceName, code)
           .timeout(const Duration(seconds: 65), onTimeout: () => false);
     }
-    await _reply(request, 200, {
+    _reply(request, 200, {
       'ok': true,
       'accepted': accepted,
       if (accepted) 'deviceId': settings.deviceId,
