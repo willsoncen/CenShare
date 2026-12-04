@@ -29,10 +29,10 @@ struct PairPage {
     this.deviceId = params?.['deviceId'] ?? '';
     if (params?.['mode'] === 'input') {
       this.mode = 'input';
-    } else if (AppState.relay?.isConnected()) {
+    } else if (AppState.relay?.isConnected() && (!AppState.pendingPairDevice || AppState.pendingPairDevice.source === 'relay' || AppState.pendingPairDevice.addresses.length === 0)) {
       this.status = '已发送配对请求，等待配对码…';
       AppState.relay?.pairRequest(this.deviceName);
-    } else if (AppState.pendingPairDevice) {
+    } else if (AppState.pendingPairDevice && AppState.pendingPairDevice.addresses.length > 0) {
       const code = generatePairCode();
       this.myCode = code;
       this.status = '已向对方发送配对码，等待对方确认…';
@@ -57,6 +57,9 @@ struct PairPage {
       }).catch(() => {
         this.status = '配对请求发送失败，请检查网络';
       });
+    } else if (AppState.relay?.isConnected()) {
+      this.status = '已发送配对请求，等待配对码…';
+      AppState.relay?.pairRequest(this.deviceName);
     } else {
       this.status = '当前未连接中转且无直连地址';
     }

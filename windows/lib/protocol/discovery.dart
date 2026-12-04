@@ -185,10 +185,17 @@ class DiscoveryService {
       return;
     }
     if (msg['type'] != 'announce') return;
-    final deviceJson = msg['device'];
-    if (deviceJson is! Map) return;
+    final rawDevice = msg['device'];
+    final Map<String, dynamic> deviceMap;
+    if (rawDevice is Map) {
+      deviceMap = Map<String, dynamic>.from(rawDevice as Map<dynamic, dynamic>);
+    } else if (msg['deviceId'] is String) {
+      deviceMap = msg;
+    } else {
+      return;
+    }
     final device = Device.fromJson(
-      Map<String, dynamic>.from(deviceJson as Map<dynamic, dynamic>),
+      deviceMap,
       source: DeviceSource.lan,
     );
     if (device.deviceId.isEmpty || device.deviceId == settings.deviceId) {

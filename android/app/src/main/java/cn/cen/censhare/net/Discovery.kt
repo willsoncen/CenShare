@@ -273,8 +273,9 @@ class Discovery(
                         val text = String(packet.data, 0, packet.length, Charsets.UTF_8)
                         val json = runCatching { JSONObject(text) }.getOrNull() ?: continue
                         if (json.optString("type") != "announce") continue
-                        if (json.optString("deviceId") == registry.deviceId) continue
-                        merge(Device.fromJson(json, DiscoverySource.LAN))
+                        val devJson = json.optJSONObject("device") ?: json
+                        if (devJson.optString("deviceId") == registry.deviceId) continue
+                        merge(Device.fromJson(devJson, DiscoverySource.LAN))
                         // 回发一次公告，让对方也能发现我
                         val data = announceJson().toString().toByteArray(Charsets.UTF_8)
                         socket.send(DatagramPacket(data, data.size, group, Protocol.MULTICAST_PORT))

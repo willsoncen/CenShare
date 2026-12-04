@@ -211,6 +211,14 @@ struct Index {
                         AppState.pendingPairDevice = d;
                         router.pushUrl({ url: 'pages/PairPage', params: { deviceId: d.deviceId, deviceName: d.deviceName } });
                       })
+                  } else {
+                    Text('已配对')
+                      .fontSize(11)
+                      .fontColor('#0A7D32')
+                      .backgroundColor('#E6F4EA')
+                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
+                      .borderRadius(10)
+                      .margin({ left: 6 })
                   }
                   Text(d.online ? '' : '离线')
                     .fontSize(12)

@@ -96,10 +96,6 @@ func main() {
 		os.Exit(1)
 	}
 
-	if *forwardPort > 0 {
-		go startInboundForwarder(ctx, srv, *forwardPort)
-	}
-
 	// Poll status until Running or context cancelled, and watch IPN bus for auth URLs.
 	go func() {
 		watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
@@ -147,6 +143,9 @@ func main() {
 	if _, err := srv.Up(ctx); err != nil && ctx.Err() == nil {
 		emit(eventMsg{Type: "error", Message: err.Error()})
 		os.Exit(1)
+	}
+	if *forwardPort > 0 {
+		go startInboundForwarder(ctx, srv, *forwardPort)
 	}
 
 	<-ctx.Done()
@@ -319,12 +318,19 @@ func startInboundForwarder(ctx context.Context, srv *tsnet.Server, port int) {
 			done := make(chan struct{}, 2)
 			go func() {
 				_, _ = io.Copy(dst, src)
+				if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
 				done <- struct{}{}
 			}()
 			go func() {
 				_, _ = io.Copy(src, dst)
+				if cw, ok := src.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
 				done <- struct{}{}
 			}()
+			<-done
 			<-done
 		}(c)
 	}

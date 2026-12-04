@@ -25,6 +25,7 @@ import socket from '@ohos.net.socket';
 import http from '@ohos.net.http';
 import wifiManager from '@ohos.wifi';
 import connection from '@ohos.net.connection';
+import util from '@ohos.util';
 import { DiscoveredDevice, DeviceInfo, LocalAddresses, PeerAddress, Platform, MULTICAST_ADDR, MULTICAST_PORT, TRANSFER_PORT } from './Types';
 import { getManualDevices, getPairedDeviceIds, getTailscaleIp, buildSelfDevice } from './DeviceStore';
 import { TsnetBridge } from './TsnetBridge';
@@ -46,6 +47,19 @@ interface IdentifyInfo {
   model?: string;
   osVersion?: string;
   appVersion?: string;
+}
+
+interface AnnouncePacket {
+  type?: string;
+  device?: DeviceInfo;
+  deviceId?: string;
+  deviceName?: string;
+  platform?: Platform;
+  model?: string;
+  osVersion?: string;
+  appVersion?: string;
+  addresses?: PeerAddress[];
+  timestampMs?: number;
 }
 
 export type DeviceListHandler = (devices: DiscoveredDevice[]) => void;
@@ -127,9 +141,23 @@ export class DiscoveryManager {
     }
     this.udpSocket.on('message', (data: socket.SocketMessageInfo) => {
       try {
-        const text = String.fromCharCode(...new Uint8Array(data.message));
-        const peer = JSON.parse(text) as DeviceInfo;
-        if (peer.deviceId && peer.deviceId !== this.getSelfId()) {
+        const decoder = util.TextDecoder.create('utf-8');
+        const text = decoder.decodeToString(new Uint8Array(data.message));
+        const pkt = JSON.parse(text) as AnnouncePacket;
+        const peer: DeviceInfo | null = pkt.device
+          ? pkt.device
+          : (pkt.deviceId
+            ? {
+                deviceId: pkt.deviceId,
+                deviceName: pkt.deviceName ?? pkt.deviceId,
+                platform: pkt.platform ?? 'android',
+                model: pkt.model ?? '',
+                osVersion: pkt.osVersion ?? '',
+                appVersion: pkt.appVersion ?? '1.0.0',
+                addresses: pkt.addresses ?? []
+              }
+            : null);
+        if (peer && peer.deviceId && peer.deviceId !== this.getSelfId()) {
           this.upsert(peer, 'lan');
         }
       } catch {
@@ -149,16 +177,33 @@ export class DiscoveryManager {
 
   static selfDeviceId = '';
 
-  /** 向组播地址发本机公告 */
+  /** 向组播地址发本机公告（同时兼容 Windows 的嵌套 device 和 Android 的扁平格式） */
   async announce(): Promise<void> {
     if (!this.udpSocket || !this.lanIp) {
       return;
     }
-    const payload = JSON.stringify(buildSelfDevice(this.lanIp));
-    await this.udpSocket.send({
-      data: payload,
-      address: { address: MULTICAST_ADDR, port: MULTICAST_PORT, family: 1 }
-    });
+    const self = buildSelfDevice(this.lanIp);
+    const pkt: AnnouncePacket = {
+      type: 'announce',
+      device: self,
+      deviceId: self.deviceId,
+      deviceName: self.deviceName,
+      platform: self.platform,
+      model: self.model,
+      osVersion: self.osVersion,
+      appVersion: self.appVersion,
+      addresses: self.addresses,
+      timestampMs: Date.now()
+    };
+    const payload = JSON.stringify(pkt);
+    try {
+      await this.udpSocket.send({
+        data: payload,
+        address: { address: MULTICAST_ADDR, port: MULTICAST_PORT, family: 1 }
+      });
+    } catch {
+      // ignore send errors
+    }
   }
 
   /** Relay 推来的在线列表（C 路） */
@@ -233,6 +278,13 @@ export class DiscoveryManager {
       }
       this.devices.set(device.deviceId, merged);
     } else if (existing) {
+      const known = new Map<string, PeerAddress>();
+      existing.addresses.forEach((a: PeerAddress) => known.set(`${a.kind}:${a.ip}`, a));
+      device.addresses.forEach((a: PeerAddress) => known.set(`${a.kind}:${a.ip}`, a));
+      existing.addresses = Array.from(known.values());
+      existing.deviceName = device.deviceName || existing.deviceName;
+      existing.model = device.model || existing.model;
+      existing.paired = paired || existing.paired || false;
       existing.lastSeenMs = Date.now();
       existing.online = true;
     }
@@ -306,10 +358,10 @@ export class DiscoveryManager {
       peersReq.destroy();
     }
 
-    for (const p of peers) {
+    const tasks = peers.map(async (p: PeerItem) => {
       const ip = p.ip ?? '';
       if (!ip || ip === myTsIp) {
-        continue;
+        return;
       }
       const idReq = http.createHttp();
       try {
@@ -318,16 +370,16 @@ export class DiscoveryManager {
           header: {
             'X-Tsnet-Target': `${ip}:${TRANSFER_PORT}`
           },
-          connectTimeout: 2000,
-          readTimeout: 2000
+          connectTimeout: 3000,
+          readTimeout: 3000
         });
         if (idResp.responseCode !== 200) {
-          continue;
+          return;
         }
         const info = JSON.parse(idResp.result as string) as IdentifyInfo;
         const deviceId = info.deviceId ?? '';
         if (!deviceId || deviceId === this.getSelfId()) {
-          continue;
+          return;
         }
         const plat: Platform =
           info.platform === 'windows' || info.platform === 'android' || info.platform === 'harmonyos'
@@ -348,7 +400,8 @@ export class DiscoveryManager {
       } finally {
         idReq.destroy();
       }
-    }
+    });
+    await Promise.all(tasks);
   }
 
   async stop(): Promise<void> {
