@@ -70,8 +70,10 @@ jobs:
           fi
           ls -la ~/.android/debug.keystore
 
-      - name: Set build timestamp
-        run: echo "CENSHARE_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+      - name: Set build timestamp & commit
+        run: |
+          echo "CENSHARE_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+          echo "CENSHARE_COMMIT_SHA=${GITHUB_SHA:0:7}" >> "$GITHUB_ENV"
 
       - name: Build debug APK
         uses: gradle/gradle-build-action@v3
@@ -96,9 +98,20 @@ jobs:
 
       # Release 约定：tag 为 v1.0-YYYYMMDD（UTC 日期），与 Windows
       # workflow 共用同一个 Release；不存在就创建，存在就追加/覆盖同名文件。
-      - name: Compute release tag
+      - name: Compute release tag & manifest
         id: release-tag
-        run: echo "tag=v1.0-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+        run: |
+          TAG="v1.0-$(date -u +%Y%m%d)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          cat > android/censhare-android-version.json <<EOF
+          {
+            "tagName": "$TAG",
+            "commitSha": "$CENSHARE_COMMIT_SHA",
+            "buildTime": "$CENSHARE_BUILD_TIME",
+            "assetName": "app-debug.apk",
+            "downloadUrl": "https://github.com/willsoncen/CenShare/releases/download/$TAG/app-debug.apk"
+          }
+          EOF
 
       - name: Publish APK to Release
         uses: softprops/action-gh-release@v3
@@ -106,4 +119,6 @@ jobs:
           tag_name: ${{ steps.release-tag.outputs.tag }}
           name: CenShare ${{ steps.release-tag.outputs.tag }}
           fail_on_unmatched_files: true
-          files: android/app/build/outputs/apk/debug/app-debug.apk
+          files: |
+            android/app/build/outputs/apk/debug/app-debug.apk
+            android/censhare-android-version.json

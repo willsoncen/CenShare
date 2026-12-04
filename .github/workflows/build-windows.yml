@@ -41,7 +41,14 @@ jobs:
       - name: Build Windows (release)
         working-directory: windows
         shell: bash
-        run: flutter build windows --release --dart-define=CENSHARE_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+        run: |
+          BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          COMMIT_SHA="${GITHUB_SHA:0:7}"
+          echo "CENSHARE_BUILD_TIME=$BUILD_TIME" >> "$GITHUB_ENV"
+          echo "CENSHARE_COMMIT_SHA=$COMMIT_SHA" >> "$GITHUB_ENV"
+          flutter build windows --release \
+            --dart-define=CENSHARE_BUILD_TIME="$BUILD_TIME" \
+            --dart-define=CENSHARE_COMMIT_SHA="$COMMIT_SHA"
 
       - name: Build embedded Tailscale helper (tsnet)
         working-directory: windows/tsnet-helper
@@ -63,10 +70,21 @@ jobs:
 
       # Release 约定：tag 为 v1.0-YYYYMMDD（UTC 日期），与 Android
       # workflow 共用同一个 Release；不存在就创建，存在就追加/覆盖同名文件。
-      - name: Compute release tag
+      - name: Compute release tag & manifest
         id: release-tag
         shell: bash
-        run: echo "tag=v1.0-$(date -u +%Y%m%d)" >> "$GITHUB_OUTPUT"
+        run: |
+          TAG="v1.0-$(date -u +%Y%m%d)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          cat > windows/censhare-windows-version.json <<EOF
+          {
+            "tagName": "$TAG",
+            "commitSha": "$CENSHARE_COMMIT_SHA",
+            "buildTime": "$CENSHARE_BUILD_TIME",
+            "assetName": "CenShare-Windows.zip",
+            "downloadUrl": "https://github.com/willsoncen/CenShare/releases/download/$TAG/CenShare-Windows.zip"
+          }
+          EOF
 
       - name: Publish Windows zip to Release
         uses: softprops/action-gh-release@v3
@@ -74,4 +92,6 @@ jobs:
           tag_name: ${{ steps.release-tag.outputs.tag }}
           name: CenShare ${{ steps.release-tag.outputs.tag }}
           fail_on_unmatched_files: true
-          files: windows/CenShare-Windows.zip
+          files: |
+            windows/CenShare-Windows.zip
+            windows/censhare-windows-version.json

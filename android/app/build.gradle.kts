@@ -16,6 +16,7 @@ android {
         versionCode = 12
         versionName = "1.0.11"
         buildConfigField("String", "BUILD_TIME", "\"${System.getenv("CENSHARE_BUILD_TIME") ?: ""}\"")
+        buildConfigField("String", "COMMIT_SHA", "\"${System.getenv("CENSHARE_COMMIT_SHA") ?: ""}\"")
 
         // 中转地址与口令：缺省都为空，不再编译时注入。
         // 用户在 App 设置里自己填，存在本地 SharedPreferences 里。

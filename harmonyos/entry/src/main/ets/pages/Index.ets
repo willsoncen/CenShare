@@ -169,17 +169,15 @@ struct Index {
       this.getUIContext().getPromptAction().showToast({ message: '本机剪贴板为空（仅支持文本）' });
       return;
     }
-    let okCount = 0;
     const names: string[] = [];
-    for (let i = 0; i < targets.length; i++) {
-      const dev = targets[i];
+    const tasks = targets.map(async (dev: DiscoveredDevice) => {
       const res = await AppState.transfer.sendClipboard(dev, text);
       if (res.ok) {
-        okCount++;
         names.push(dev.deviceName);
       }
-    }
-    if (okCount > 0) {
+    });
+    await Promise.all(tasks);
+    if (names.length > 0) {
       this.getUIContext().getPromptAction().showToast({
         message: `剪贴板已发送给 ${names.join('、')}`
       });

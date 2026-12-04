@@ -18,17 +18,23 @@ class UpdateInfo {
   });
 }
 
-/// 在线更新服务：检查 GitHub Releases 最新版本，下载并热替换重启。
+/// 在线更新服务：优先通过 GitHub Release 静态 manifest（全镜像支持、无限流）检查更新，
+/// 兜底直连 GitHub API；支持多镜像加速下载并热替换重启。
 class UpdateService {
+  static const _manifestUrl =
+      'https://github.com/willsoncen/CenShare/releases/latest/download/censhare-windows-version.json';
   static const _latestApiPath =
       'https://api.github.com/repos/willsoncen/CenShare/releases/latest';
   static const _mirrors = [
     '',
-    'https://gh-proxy.com/',
     'https://ghfast.top/',
+    'https://gh-proxy.com/',
+    'https://ghproxy.net/',
   ];
   static const _buildTimeStr =
       String.fromEnvironment('CENSHARE_BUILD_TIME', defaultValue: '');
+  static const _commitSha =
+      String.fromEnvironment('CENSHARE_COMMIT_SHA', defaultValue: '');
 
   static DateTime? get currentBuildTime =>
       _buildTimeStr.isEmpty ? null : DateTime.tryParse(_buildTimeStr);
@@ -37,13 +43,15 @@ class UpdateService {
 
   static Future<UpdateInfo?> checkForUpdate() async {
     lastCheckError = null;
+
+    // 1. 优先拉取 Release 静态版本清单（直连 + 国内镜像均 100% 支持，不触发 GitHub API 60次/小时限流）
     for (final prefix in _mirrors) {
-      final url = prefix.isEmpty ? _latestApiPath : '$prefix$_latestApiPath';
+      final url = prefix.isEmpty ? _manifestUrl : '$prefix$_manifestUrl';
       final client = HttpClient();
       client.connectionTimeout = const Duration(seconds: 8);
       try {
         final req = await client.getUrl(Uri.parse(url));
-        req.headers.set('Accept', 'application/vnd.github+json');
+        req.followRedirects = true;
         req.headers.set('User-Agent', 'CenShare-Windows');
         final resp = await req.close().timeout(const Duration(seconds: 12));
         if (resp.statusCode != 200) {
@@ -52,38 +60,29 @@ class UpdateService {
         }
         final body = await resp.transform(utf8.decoder).join();
         final json = jsonDecode(body) as Map<String, dynamic>;
-        final tagName = json['tag_name'] as String? ?? '';
-        final assets = (json['assets'] as List? ?? const []).whereType<Map>();
-        Map? winAsset;
-        for (final a in assets) {
-          if (a['name'] == 'CenShare-Windows.zip') {
-            winAsset = a;
-            break;
-          }
-        }
-        if (winAsset == null) {
-          lastCheckError = 'Release 中未找到 CenShare-Windows.zip';
-          return null;
-        }
-        final downloadUrl = winAsset['browser_download_url'] as String? ?? '';
-        final updatedAtStr = winAsset['updated_at'] as String? ?? '';
+        final tagName = json['tagName'] as String? ?? '';
+        final remoteSha = json['commitSha'] as String? ?? '';
+        final buildTimeStr = json['buildTime'] as String? ?? '';
+        final downloadUrl = json['downloadUrl'] as String? ?? '';
+        if (downloadUrl.isEmpty) continue;
         final updatedAt =
-            DateTime.tryParse(updatedAtStr) ?? DateTime.now().toUtc();
-        final sizeBytes = (winAsset['size'] as num?)?.toInt() ?? 0;
-        if (downloadUrl.isEmpty) {
-          lastCheckError = '下载地址为空';
-          return null;
+            DateTime.tryParse(buildTimeStr) ?? DateTime.now().toUtc();
+        final bool hasUpdate;
+        if (_commitSha.isNotEmpty && remoteSha.isNotEmpty) {
+          hasUpdate = remoteSha != _commitSha;
+        } else {
+          final builtAt = currentBuildTime;
+          hasUpdate = builtAt == null
+              ? true
+              : updatedAt.isAfter(builtAt.add(const Duration(minutes: 2)));
         }
-
-        final builtAt = currentBuildTime;
-        final hasUpdate = builtAt == null
-            ? true
-            : updatedAt.isAfter(builtAt.add(const Duration(minutes: 5)));
+        final displayTag =
+            remoteSha.isNotEmpty ? '$tagName ($remoteSha)' : tagName;
         return UpdateInfo(
-          tagName: tagName,
+          tagName: displayTag,
           downloadUrl: downloadUrl,
           updatedAt: updatedAt,
-          sizeBytes: sizeBytes,
+          sizeBytes: 0,
           hasUpdate: hasUpdate,
         );
       } catch (e) {
@@ -92,7 +91,60 @@ class UpdateService {
         client.close(force: true);
       }
     }
-    return null;
+
+    // 2. 兜底直连 GitHub Releases API（不拼 gh-proxy 镜像前缀，避免 403/404）
+    final client = HttpClient();
+    client.connectionTimeout = const Duration(seconds: 8);
+    try {
+      final req = await client.getUrl(Uri.parse(_latestApiPath));
+      req.headers.set('Accept', 'application/vnd.github+json');
+      req.headers.set('User-Agent', 'CenShare-Windows');
+      final resp = await req.close().timeout(const Duration(seconds: 12));
+      if (resp.statusCode != 200) {
+        lastCheckError = 'HTTP ${resp.statusCode}';
+        return null;
+      }
+      final body = await resp.transform(utf8.decoder).join();
+      final json = jsonDecode(body) as Map<String, dynamic>;
+      final tagName = json['tag_name'] as String? ?? '';
+      final assets = (json['assets'] as List? ?? const []).whereType<Map>();
+      Map? winAsset;
+      for (final a in assets) {
+        if (a['name'] == 'CenShare-Windows.zip') {
+          winAsset = a;
+          break;
+        }
+      }
+      if (winAsset == null) {
+        lastCheckError = 'Release 中未找到 CenShare-Windows.zip';
+        return null;
+      }
+      final downloadUrl = winAsset['browser_download_url'] as String? ?? '';
+      final updatedAtStr = winAsset['updated_at'] as String? ?? '';
+      final updatedAt =
+          DateTime.tryParse(updatedAtStr) ?? DateTime.now().toUtc();
+      final sizeBytes = (winAsset['size'] as num?)?.toInt() ?? 0;
+      if (downloadUrl.isEmpty) {
+        lastCheckError = '下载地址为空';
+        return null;
+      }
+      final builtAt = currentBuildTime;
+      final hasUpdate = builtAt == null
+          ? true
+          : updatedAt.isAfter(builtAt.add(const Duration(minutes: 2)));
+      return UpdateInfo(
+        tagName: tagName,
+        downloadUrl: downloadUrl,
+        updatedAt: updatedAt,
+        sizeBytes: sizeBytes,
+        hasUpdate: hasUpdate,
+      );
+    } catch (e) {
+      lastCheckError = e.toString();
+      return null;
+    } finally {
+      client.close(force: true);
+    }
   }
 
   /// 下载 CenShare-Windows.zip，解压并用 PowerShell 脚本在退出后覆盖并重启。
@@ -114,6 +166,7 @@ class UpdateService {
       client.connectionTimeout = const Duration(seconds: 10);
       try {
         final req = await client.getUrl(Uri.parse(url));
+        req.followRedirects = true;
         req.headers.set('User-Agent', 'CenShare-Windows');
         final resp = await req.close().timeout(const Duration(minutes: 5));
         if (resp.statusCode != 200) {
@@ -131,6 +184,11 @@ class UpdateService {
           }
         }
         await sink.close();
+        if (received < 1024 * 100) {
+          lastErr = '下载文件不完整';
+          await zipFile.delete();
+          continue;
+        }
         downloaded = true;
         break;
       } catch (e) {

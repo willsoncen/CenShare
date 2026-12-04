@@ -95,6 +95,7 @@ interface IncomingTransfer {
   receivedBytes: number;
   token: string;
   fromDeviceName: string;
+  finalizing: boolean;
 }
 
 export type DirectOfferHandler = (meta: FileMeta, fromDeviceId: string, fromDeviceName: string) => Promise<boolean>;
@@ -165,7 +166,8 @@ export class ReceiveServer {
       receivedChunks: new Set(),
       receivedBytes: 0,
       token: token,
-      fromDeviceName: fromDeviceName
+      fromDeviceName: fromDeviceName,
+      finalizing: false
     });
   }
 
@@ -180,6 +182,7 @@ export class ReceiveServer {
       let expectedTotal = -1;
       let handled = false;
       let processing = false;
+      let sentContinue = false;
 
       client.on('message', (data: socket.SocketMessageInfo) => {
         if (handled || processing) {
@@ -202,6 +205,12 @@ export class ReceiveServer {
             const headers = this.parseHeaders(headerText);
             const contentLength = parseInt(headers['content-length'] ?? '0', 10);
             expectedTotal = headerEnd + 4 + (isNaN(contentLength) ? 0 : contentLength);
+            if (!sentContinue && (headers['expect'] ?? '').toLowerCase() === '100-continue') {
+              sentContinue = true;
+              client.send({ data: 'HTTP/1.1 100 Continue\r\n\r\n' }).catch(() => {
+                // ignore
+              });
+            }
           }
         }
 
@@ -499,6 +508,9 @@ export class ReceiveServer {
     if (!t || (t.token !== '' && t.token !== token)) {
       return { ok: false, chunkIndex: chunkIndex, receivedBytes: 0 };
     }
+    if (t.receivedChunks.has(chunkIndex)) {
+      return { ok: true, chunkIndex: chunkIndex, receivedBytes: t.receivedBytes };
+    }
     this.ensureDownloadDir();
     // 追加写临时文件（按 chunkIndex 定位写，避免乱序）
     const file = fs.openSync(t.tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
@@ -514,7 +526,8 @@ export class ReceiveServer {
     t.receivedBytes += body.byteLength;
     this.callbacks.onChunk?.(transferId, t.receivedBytes, t.meta.fileSize);
 
-    if (t.receivedChunks.size === t.meta.chunkCount) {
+    if (t.receivedChunks.size >= t.meta.chunkCount && !t.finalizing) {
+      t.finalizing = true;
       const ok = await this.finalize(t);
       this.transfers.delete(transferId);
       return { ok: ok, chunkIndex: chunkIndex, receivedBytes: t.receivedBytes };
@@ -523,14 +536,29 @@ export class ReceiveServer {
   }
 
   private async finalize(t: IncomingTransfer): Promise<boolean> {
-    const actual = await sha256OfFile(t.tmpPath);
-    if (actual !== t.meta.sha256) {
-      fs.unlinkSync(t.tmpPath);
-      this.callbacks.onComplete?.(t.meta, false, '');
-      return false;
+    if (t.meta.sha256) {
+      const actual = await sha256OfFile(t.tmpPath);
+      if (actual.toLowerCase() !== t.meta.sha256.toLowerCase()) {
+        try {
+          fs.unlinkSync(t.tmpPath);
+        } catch {
+          // ignore
+        }
+        this.callbacks.onComplete?.(t.meta, false, '');
+        return false;
+      }
     }
     const savedPath = this.uniquePath(`${this.downloadDir}/${t.meta.fileName}`);
-    fs.moveFileSync(t.tmpPath, savedPath);
+    try {
+      fs.moveFileSync(t.tmpPath, savedPath);
+    } catch {
+      fs.copyFileSync(t.tmpPath, savedPath);
+      try {
+        fs.unlinkSync(t.tmpPath);
+      } catch {
+        // ignore
+      }
+    }
     addHistory({
       transferId: t.meta.transferId,
       fileName: t.meta.fileName,

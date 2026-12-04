@@ -153,49 +153,22 @@ export class TransferManager {
     relayUrl: string
   ): Promise<SendResult> {
     this.cancelled = false;
-    const lanAddr = target.addresses.find((a: PeerAddress) => a.kind === 'lan');
-    const tsAddr = target.addresses.find((a: PeerAddress) => a.kind === 'tailscale');
-
-    // 第 1 层：局域网直连（建连 3 秒，读写 15 秒）
-    if (lanAddr) {
-      this.onTierChange?.('lan');
-      const offerOk = token ? true : await this.sendDirectOffer(`http://${lanAddr.ip}:${lanAddr.port}/offer`, meta, '');
+    const directEndpoints = this.orderedEndpoints(target, '/offer');
+    for (let i = 0; i < directEndpoints.length; i++) {
+      const ep = directEndpoints[i];
+      this.onTierChange?.(ep.tier);
+      const offerOk = token ? true : await this.sendDirectOffer(ep.url, meta, ep.tsTarget);
       if (offerOk === false) {
-        return { ok: false, tier: 'lan', error: 'transfer_cancelled', message: '对方拒绝接收' };
+        return { ok: false, tier: ep.tier, error: 'transfer_cancelled', message: '对方拒绝接收' };
       }
       if (offerOk === true) {
-        const r = await this.uploadInChunks(filePath, meta, token, `http://${lanAddr.ip}:${lanAddr.port}/transfer`, 'lan', 15000, false, '');
+        const transferUrl = ep.url.replace('/offer', '/transfer');
+        const r = await this.uploadInChunks(filePath, meta, token, transferUrl, ep.tier, 30000, false, ep.tsTarget);
         if (r.ok) {
-          return this.finishOk(meta, target, 'lan');
+          return this.finishOk(meta, target, ep.tier);
         }
         if (this.cancelled) {
-          return { ok: false, tier: 'lan', error: 'transfer_cancelled', message: '已取消' };
-        }
-      }
-    }
-
-    // 第 2 层：Tailscale 直连（优先走内嵌 tsnet 本地代理）
-    if (tsAddr) {
-      this.onTierChange?.('tailscale');
-      const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
-      const tsTarget = proxyPort > 0 ? `${tsAddr.ip}:${tsAddr.port}` : '';
-      const offerUrl = proxyPort > 0
-        ? `http://127.0.0.1:${proxyPort}/offer`
-        : `http://${tsAddr.ip}:${tsAddr.port}/offer`;
-      const transferUrl = proxyPort > 0
-        ? `http://127.0.0.1:${proxyPort}/transfer`
-        : `http://${tsAddr.ip}:${tsAddr.port}/transfer`;
-      const offerOk = token ? true : await this.sendDirectOffer(offerUrl, meta, tsTarget);
-      if (offerOk === false) {
-        return { ok: false, tier: 'tailscale', error: 'transfer_cancelled', message: '对方拒绝接收' };
-      }
-      if (offerOk === true) {
-        const r = await this.uploadInChunks(filePath, meta, token, transferUrl, 'tailscale', 15000, false, tsTarget);
-        if (r.ok) {
-          return this.finishOk(meta, target, 'tailscale');
-        }
-        if (this.cancelled) {
-          return { ok: false, tier: 'tailscale', error: 'transfer_cancelled', message: '已取消' };
+          return { ok: false, tier: ep.tier, error: 'transfer_cancelled', message: '已取消' };
         }
       }
     }
@@ -220,21 +193,37 @@ export class TransferManager {
     };
   }
 
-  async sendDirectPair(target: DiscoveredDevice, code: string): Promise<string | null> {
+  private orderedEndpoints(target: DiscoveredDevice, path: string): DirectPairEndpoint[] {
     const lanAddr = target.addresses.find((a: PeerAddress) => a.kind === 'lan');
     const tsAddr = target.addresses.find((a: PeerAddress) => a.kind === 'tailscale');
     const urls: DirectPairEndpoint[] = [];
-    if (lanAddr) {
-      urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}/pair`, tsTarget: '', tier: 'lan' });
-    }
-    if (tsAddr) {
-      const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
-      if (proxyPort > 0) {
-        urls.push({ url: `http://127.0.0.1:${proxyPort}/pair`, tsTarget: `${tsAddr.ip}:${tsAddr.port}`, tier: 'tailscale' });
-      } else {
-        urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}/pair`, tsTarget: '', tier: 'tailscale' });
+    const addLan = (): void => {
+      if (lanAddr) {
+        urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}${path}`, tsTarget: '', tier: 'lan' });
       }
+    };
+    const addTs = (): void => {
+      if (tsAddr) {
+        const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
+        if (proxyPort > 0) {
+          urls.push({ url: `http://127.0.0.1:${proxyPort}${path}`, tsTarget: `${tsAddr.ip}:${tsAddr.port}`, tier: 'tailscale' });
+        } else {
+          urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}${path}`, tsTarget: '', tier: 'tailscale' });
+        }
+      }
+    };
+    if (target.source === 'tailscale') {
+      addTs();
+      addLan();
+    } else {
+      addLan();
+      addTs();
     }
+    return urls;
+  }
+
+  async sendDirectPair(target: DiscoveredDevice, code: string): Promise<string | null> {
+    const urls = this.orderedEndpoints(target, '/pair');
     const body: DirectPairRequest = {
       fromDeviceId: getDeviceId(),
       fromDeviceName: getDeviceName(),
@@ -250,7 +239,7 @@ export class TransferManager {
           method: http.RequestMethod.POST,
           header: headers,
           extraData: JSON.stringify(body),
-          connectTimeout: DIRECT_TIMEOUT_MS,
+          connectTimeout: 2000,
           readTimeout: 65000
         });
         if (resp.responseCode !== 200) {
@@ -273,20 +262,7 @@ export class TransferManager {
   }
 
   async sendClipboard(target: DiscoveredDevice, text: string): Promise<ClipboardSendResult> {
-    const lanAddr = target.addresses.find((a: PeerAddress) => a.kind === 'lan');
-    const tsAddr = target.addresses.find((a: PeerAddress) => a.kind === 'tailscale');
-    const urls: DirectPairEndpoint[] = [];
-    if (lanAddr) {
-      urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}/clipboard`, tsTarget: '', tier: 'lan' });
-    }
-    if (tsAddr) {
-      const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
-      if (proxyPort > 0) {
-        urls.push({ url: `http://127.0.0.1:${proxyPort}/clipboard`, tsTarget: `${tsAddr.ip}:${tsAddr.port}`, tier: 'tailscale' });
-      } else {
-        urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}/clipboard`, tsTarget: '', tier: 'tailscale' });
-      }
-    }
+    const urls = this.orderedEndpoints(target, '/clipboard');
     const body: DirectClipboardRequest = {
       id: `cb-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
       fromDeviceId: getDeviceId(),
@@ -304,8 +280,8 @@ export class TransferManager {
           method: http.RequestMethod.POST,
           header: headers,
           extraData: JSON.stringify(body),
-          connectTimeout: DIRECT_TIMEOUT_MS,
-          readTimeout: 65000
+          connectTimeout: 2000,
+          readTimeout: 15000
         });
         if (resp.responseCode !== 200) {
           continue;
@@ -441,11 +417,21 @@ export class TransferManager {
         }
         const offset = chunkIndex * CHUNK_SIZE;
         const len = Math.min(CHUNK_SIZE, meta.fileSize - offset);
-        const buf = new ArrayBuffer(len);
-        fs.readSync(file.fd, buf, { offset: offset, length: len });
+        const fullBytes = new Uint8Array(len);
+        let filled = 0;
+        while (filled < len) {
+          const piece = new ArrayBuffer(len - filled);
+          const n = fs.readSync(file.fd, piece, { offset: offset + filled, length: len - filled });
+          if (n <= 0) {
+            break;
+          }
+          fullBytes.set(new Uint8Array(piece, 0, n), filled);
+          filled += n;
+        }
+        const buf: ArrayBuffer = filled === len ? fullBytes.buffer : fullBytes.slice(0, filled).buffer;
 
         const url = `${baseUrl}?transferId=${meta.transferId}&token=${encodeURIComponent(token)}&chunkIndex=${chunkIndex}`;
-        const ok = await this.postChunk(url, buf, meta, chunkIndex, readTimeoutMs, retryOn503, tsTarget);
+        const ok = await this.postChunk(url, buf, meta, chunkIndex, Math.max(readTimeoutMs, 30000), retryOn503, tsTarget);
         if (!ok) {
           return { ok: false, error: 'timeout' };
         }
@@ -453,7 +439,7 @@ export class TransferManager {
           transferId: meta.transferId,
           fileName: meta.fileName,
           fileSize: meta.fileSize,
-          sentBytes: offset + len,
+          sentBytes: offset + filled,
           chunkIndex: chunkIndex,
           chunkCount: meta.chunkCount,
           tier: tier,
@@ -480,9 +466,11 @@ export class TransferManager {
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       const req = http.createHttp();
       try {
+        const contentLen = String(body.byteLength);
         const headers: Record<string, string> = tsTarget
           ? {
               'Content-Type': 'application/octet-stream',
+              'Content-Length': contentLen,
               'X-CenShare-Chunk-Index': String(chunkIndex),
               'X-CenShare-Chunk-Count': String(meta.chunkCount),
               'X-CenShare-File-Sha256': meta.sha256,
@@ -490,6 +478,7 @@ export class TransferManager {
             }
           : {
               'Content-Type': 'application/octet-stream',
+              'Content-Length': contentLen,
               'X-CenShare-Chunk-Index': String(chunkIndex),
               'X-CenShare-Chunk-Count': String(meta.chunkCount),
               'X-CenShare-File-Sha256': meta.sha256

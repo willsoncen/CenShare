@@ -12,15 +12,19 @@ import java.time.Instant
 import java.util.concurrent.TimeUnit
 
 /**
- * 在线更新：查询 GitHub Releases 最新版，下载 app-debug.apk 并调起系统安装器。
+ * 在线更新：优先拉取 Release 静态版本清单（直连 + 多镜像全可用、不触发 GitHub API 限流），
+ * 兜底直连 GitHub API；支持多镜像下载 app-debug.apk 并调起系统安装器。
  */
 object UpdateManager {
+    private const val MANIFEST_URL =
+        "https://github.com/willsoncen/CenShare/releases/latest/download/censhare-android-version.json"
     private const val LATEST_API =
         "https://api.github.com/repos/willsoncen/CenShare/releases/latest"
     private val MIRRORS = listOf(
         "",
-        "https://gh-proxy.com/",
         "https://ghfast.top/",
+        "https://gh-proxy.com/",
+        "https://ghproxy.net/",
     )
 
     data class UpdateInfo(
@@ -36,16 +40,19 @@ object UpdateManager {
     private val client = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
 
     fun checkForUpdate(): UpdateInfo? {
         lastError = null
+
+        // 1. 优先查静态版本清单（所有 GitHub 镜像 100% 支持，零 API 限流）
         for (prefix in MIRRORS) {
-            val url = if (prefix.isEmpty()) LATEST_API else "$prefix$LATEST_API"
+            val url = if (prefix.isEmpty()) MANIFEST_URL else "$prefix$MANIFEST_URL"
             try {
                 val req = Request.Builder()
                     .url(url)
-                    .header("Accept", "application/vnd.github+json")
                     .header("User-Agent", "CenShare-Android")
                     .build()
                 client.newCall(req).execute().use { resp ->
@@ -54,39 +61,75 @@ object UpdateManager {
                         return@use
                     }
                     val json = JSONObject(resp.body?.string() ?: return@use)
-                    val tag = json.optString("tag_name")
-                    val assets = json.optJSONArray("assets") ?: return@use
-                    var downloadUrl = ""
-                    var updatedAtStr = ""
-                    for (i in 0 until assets.length()) {
-                        val a = assets.getJSONObject(i)
-                        if (a.optString("name") == "app-debug.apk") {
-                            downloadUrl = a.optString("browser_download_url")
-                            updatedAtStr = a.optString("updated_at")
-                            break
-                        }
-                    }
-                    if (downloadUrl.isBlank()) {
-                        lastError = "Release 中未找到 app-debug.apk"
-                        return null
-                    }
-                    val builtAt = runCatching {
-                        if (BuildConfig.BUILD_TIME.isBlank()) null
-                        else Instant.parse(BuildConfig.BUILD_TIME)
-                    }.getOrNull()
-                    val remoteAt = runCatching { Instant.parse(updatedAtStr) }.getOrNull()
-                    val hasUpdate = if (builtAt == null || remoteAt == null) {
-                        true
+                    val tag = json.optString("tagName")
+                    val remoteSha = json.optString("commitSha")
+                    val buildTimeStr = json.optString("buildTime")
+                    val downloadUrl = json.optString("downloadUrl")
+                    if (downloadUrl.isBlank()) return@use
+                    val hasUpdate = if (BuildConfig.COMMIT_SHA.isNotBlank() && remoteSha.isNotBlank()) {
+                        remoteSha != BuildConfig.COMMIT_SHA
                     } else {
-                        remoteAt.isAfter(builtAt.plusSeconds(300))
+                        val builtAt = runCatching {
+                            if (BuildConfig.BUILD_TIME.isBlank()) null
+                            else Instant.parse(BuildConfig.BUILD_TIME)
+                        }.getOrNull()
+                        val remoteAt = runCatching { Instant.parse(buildTimeStr) }.getOrNull()
+                        if (builtAt == null || remoteAt == null) true
+                        else remoteAt.isAfter(builtAt.plusSeconds(120))
                     }
-                    return UpdateInfo(tag, downloadUrl, hasUpdate)
+                    val displayTag = if (remoteSha.isNotBlank()) "$tag ($remoteSha)" else tag
+                    return UpdateInfo(displayTag, downloadUrl, hasUpdate)
                 }
             } catch (e: Exception) {
                 lastError = e.message ?: e.javaClass.simpleName
             }
         }
-        return null
+
+        // 2. 兜底直连 GitHub Releases API
+        try {
+            val req = Request.Builder()
+                .url(LATEST_API)
+                .header("Accept", "application/vnd.github+json")
+                .header("User-Agent", "CenShare-Android")
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    lastError = "HTTP ${resp.code}"
+                    return null
+                }
+                val json = JSONObject(resp.body?.string() ?: return null)
+                val tag = json.optString("tag_name")
+                val assets = json.optJSONArray("assets") ?: return null
+                var downloadUrl = ""
+                var updatedAtStr = ""
+                for (i in 0 until assets.length()) {
+                    val a = assets.getJSONObject(i)
+                    if (a.optString("name") == "app-debug.apk") {
+                        downloadUrl = a.optString("browser_download_url")
+                        updatedAtStr = a.optString("updated_at")
+                        break
+                    }
+                }
+                if (downloadUrl.isBlank()) {
+                    lastError = "Release 中未找到 app-debug.apk"
+                    return null
+                }
+                val builtAt = runCatching {
+                    if (BuildConfig.BUILD_TIME.isBlank()) null
+                    else Instant.parse(BuildConfig.BUILD_TIME)
+                }.getOrNull()
+                val remoteAt = runCatching { Instant.parse(updatedAtStr) }.getOrNull()
+                val hasUpdate = if (builtAt == null || remoteAt == null) {
+                    true
+                } else {
+                    remoteAt.isAfter(builtAt.plusSeconds(120))
+                }
+                return UpdateInfo(tag, downloadUrl, hasUpdate)
+            }
+        } catch (e: Exception) {
+            lastError = e.message ?: e.javaClass.simpleName
+            return null
+        }
     }
 
     fun downloadAndInstall(
@@ -138,6 +181,9 @@ object UpdateManager {
                                 }
                             }
                         }
+                    }
+                    if (readTotal < 1024 * 100) {
+                        throw IllegalStateException("下载的 APK 不完整")
                     }
                 }
                 downloaded = true
