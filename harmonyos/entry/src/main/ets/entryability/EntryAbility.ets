@@ -60,6 +60,9 @@ export default class EntryAbility extends UIAbility {
             file: msg.file
           });
           this.promptIncomingOffer(msg.transferId, msg.fromDeviceName, msg.file.fileName, msg.file.fileSize);
+        } else if (msg.type === 'pair_code') {
+          AppState.setPendingPairCode(msg.code);
+          this.promptPairCode(msg.code);
         } else if (msg.type === 'pair_offer') {
           AppState.setPendingPairOffer(msg);
           this.promptPairOffer(msg.fromDeviceId, msg.fromDeviceName, msg.code);
@@ -69,9 +72,18 @@ export default class EntryAbility extends UIAbility {
             AppState.discovery.refreshPairedFlags();
           }
           AppState.setPendingPairOffer(null);
+          AppState.setPendingPairCode('');
+          const pendingDev = AppState.pendingPairDevice;
+          AppState.pendingPairDevice = null;
           AppState.uiContext?.getPromptAction().showToast({
             message: msg.ok ? '配对成功，以后可以直接发送' : '配对失败，请重试'
           });
+          if (msg.ok && pendingDev && (!msg.pairedDeviceId || msg.pairedDeviceId === pendingDev.deviceId)) {
+            AppState.selectedTarget = pendingDev;
+            router.pushUrl({ url: 'pages/SendPage' }).catch(() => {
+              // ignore
+            });
+          }
         }
       });
       AppState.relay?.connect().catch(() => {
@@ -191,6 +203,22 @@ export default class EntryAbility extends UIAbility {
       }
     }).catch(() => {
       // ignore if user dismisses or navigates manually
+    });
+  }
+
+  private promptPairCode(code: string): void {
+    const ui = AppState.uiContext;
+    if (!ui) {
+      return;
+    }
+    ui.getPromptAction().showDialog({
+      title: '配对码',
+      message: `请让对方在他的设备上确认下面的 6 位配对码：\n\n${code}\n\n10 分钟内有效，对方确认后会自动完成配对。`,
+      buttons: [
+        { text: '知道了', color: '#0B5FFF' }
+      ]
+    }).catch(() => {
+      // ignore
     });
   }
 

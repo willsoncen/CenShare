@@ -29,8 +29,12 @@ export class AppState {
   static pendingOffer: PendingOffer | null = null;
   /** 当前待确认的配对邀请 */
   static pendingPairOffer: PairOfferMessage | null = null;
+  /** 配对成功后自动跳转发送的目标设备 */
+  static pendingPairDevice: DiscoveredDevice | null = null;
+  static pendingPairCode: string = '';
   private static offerListeners: Array<(offer: PendingOffer | null) => void> = [];
   private static pairOfferListeners: Array<(offer: PairOfferMessage | null) => void> = [];
+  private static pairCodeListeners: Array<(code: string) => void> = [];
   private static directResolvers: Map<string, (accepted: boolean) => void> = new Map();
 
   static context: common.Context | null = null;
@@ -52,6 +56,24 @@ export class AppState {
   static setPendingPairOffer(offer: PairOfferMessage | null): void {
     AppState.pendingPairOffer = offer;
     AppState.pairOfferListeners.forEach((l) => l(offer));
+  }
+
+  static onPairCode(listener: (code: string) => void): void {
+    AppState.pairCodeListeners.push(listener);
+  }
+
+  static setPendingPairCode(code: string): void {
+    AppState.pendingPairCode = code;
+    AppState.pairCodeListeners.forEach((l) => l(code));
+  }
+
+  static startPairWith(device: DiscoveredDevice): void {
+    AppState.pendingPairDevice = device;
+    AppState.setPendingPairCode('');
+    AppState.relay?.pairRequest(device.deviceName);
+    AppState.uiContext?.getPromptAction().showToast({
+      message: '已发送配对请求，稍等一下会弹出 6 位配对码'
+    });
   }
 
   static waitForDirectOfferDecision(transferId: string, fromDeviceName: string, file: FileMeta): Promise<boolean> {

@@ -151,6 +151,27 @@ struct Index {
                   }
                   .alignItems(HorizontalAlign.Start)
                   .layoutWeight(1)
+                  .onClick(() => {
+                    AppState.selectedTarget = d;
+                    if (!d.paired && AppState.relay?.isConnected()) {
+                      AppState.uiContext?.getPromptAction().showDialog({
+                        title: d.deviceName,
+                        message: '这台设备还没配对。配对后才能直接发文件。',
+                        buttons: [
+                          { text: '取消', color: '#888888' },
+                          { text: '去配对', color: '#0B5FFF' }
+                        ]
+                      }).then((res) => {
+                        if (res.index === 1) {
+                          AppState.startPairWith(d);
+                        }
+                      }).catch(() => {
+                        // ignore
+                      });
+                    } else {
+                      router.pushUrl({ url: 'pages/SendPage' });
+                    }
+                  })
                   // 来源标识：局域网 / Tailscale / 中转
                   Text(d.source === 'lan' ? '局域网' : d.source === 'tailscale' ? 'Tailscale' : '中转')
                     .fontSize(12)
@@ -166,7 +187,7 @@ struct Index {
                         .padding({ left: 8, right: 8 })
                         .margin({ left: 6 })
                         .onClick(() => {
-                          router.pushUrl({ url: 'pages/PairPage', params: { deviceId: d.deviceId, deviceName: d.deviceName } });
+                          AppState.startPairWith(d);
                         })
                     } else {
                       Text('未配对')
@@ -185,10 +206,6 @@ struct Index {
                 .backgroundColor('#FFFFFF')
                 .borderRadius(10)
               }
-              .onClick(() => {
-                AppState.selectedTarget = d;
-                router.pushUrl({ url: 'pages/SendPage' });
-              })
             }, (d: DiscoveredDevice) => d.deviceId)
           }
           .width('100%')

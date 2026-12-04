@@ -31,6 +31,16 @@ struct PairPage {
       this.status = '已发送配对请求，等待配对码…';
       AppState.relay?.pairRequest(this.deviceName);
     }
+    if (AppState.pendingPairCode) {
+      this.myCode = AppState.pendingPairCode;
+      this.status = '请让对方在他的设备上核对并确认';
+    }
+    AppState.onPairCode((code) => {
+      if (code) {
+        this.myCode = code;
+        this.status = '请让对方在他的设备上核对并确认';
+      }
+    });
     if (AppState.pendingPairOffer) {
       this.myCode = AppState.pendingPairOffer.code;
       this.inputCode = AppState.pendingPairOffer.code;

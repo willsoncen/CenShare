@@ -101,6 +101,13 @@ export interface PairRequestMessage {
   toDeviceName: string;
 }
 
+export interface PairCodeMessage {
+  type: 'pair_code';
+  code: string;
+  toDeviceName?: string;
+  expiresMs?: number;
+}
+
 export interface PairOfferMessage {
   type: 'pair_offer';
   fromDeviceId: string;
@@ -168,6 +175,7 @@ export type SignalMessage =
   | PingMessage
   | PongMessage
   | PairRequestMessage
+  | PairCodeMessage
   | PairOfferMessage
   | PairConfirmMessage
   | PairResultMessage
