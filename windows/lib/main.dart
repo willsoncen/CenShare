@@ -3,6 +3,7 @@ import 'dart:io';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'models/device.dart';
 import 'native/window_bridge.dart';
@@ -262,6 +263,7 @@ class _ShellState extends State<_Shell> {
     widget.receiver.onFileReceived = _handleReceived;
     widget.receiver.onDirectOffer = _onDirectOffer;
     widget.receiver.onDirectPair = _onDirectPair;
+    widget.receiver.onClipboardReceived = _onClipboardReceived;
     widget.bridge.dropEvents.listen(_onDropEvent);
     WidgetsBinding.instance.addPostFrameCallback((_) => _applyMode());
   }
@@ -892,6 +894,127 @@ class _ShellState extends State<_Shell> {
     }
   }
 
+  Future<bool> _onClipboardReceived(
+      String fromDeviceId, String fromDeviceName, String text) async {
+    final trusted = widget.settings.isTrusted(fromDeviceId);
+    final autoAccept = trusted && widget.settings.autoAcceptTrusted;
+    bool accept = autoAccept;
+    if (!accept) {
+      await _ensureFullMode();
+      if (!mounted) return false;
+      final preview =
+          text.length > 200 ? '${text.substring(0, 200)}…' : text;
+      final res = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (context) => AlertDialog(
+          title: Text('$fromDeviceName 发来剪贴板'),
+          content: SelectableText(preview),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('忽略'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('复制'),
+            ),
+          ],
+        ),
+      );
+      accept = res == true;
+    }
+    if (!accept) return false;
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return true;
+    final preview = text.replaceAll(RegExp(r'\s+'), ' ').trim();
+    final short =
+        preview.length > 24 ? '${preview.substring(0, 24)}…' : preview;
+    if (_mode == AppMode.island) {
+      setState(() {
+        _islandStatus = IslandStatus.received;
+        _islandMessage = '已复制：$short';
+      });
+      _scheduleIslandReset(const Duration(seconds: 3));
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('已复制来自 $fromDeviceName 的剪贴板：$short')),
+      );
+    }
+    return true;
+  }
+
+  /// 显式配对（未配对设备点“配对”按钮时调用，无需先选文件）。
+  void requestPair(Device device) {
+    if (!mounted) return;
+    final hasDirect = device.addresses.any(
+        (a) => a.kind == AddressKind.lan || a.kind == AddressKind.tailscale);
+    _pendingSendDevice = null;
+    _pendingSendFile = null;
+    _pendingSendOnFileConsumed = null;
+    _pairingTargetName = device.deviceName;
+    if (widget.relay.connected && device.source == DeviceSource.relay) {
+      widget.relay.pairRequest(toDeviceName: device.deviceName);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
+      );
+    } else if (hasDirect) {
+      final code =
+          ((DateTime.now().microsecondsSinceEpoch % 900000) + 100000)
+              .toString();
+      unawaited(_onPairCode(PairCode(code: code)));
+      unawaited(() async {
+        final peerId = await widget.transfers
+            .sendDirectPair(target: device, code: code);
+        if (!mounted) return;
+        if (peerId != null) {
+          await _onPairResult(PairResult(ok: true, pairedDeviceId: peerId));
+        } else {
+          await _onPairResult(const PairResult(ok: false, pairedDeviceId: ''));
+        }
+      }());
+    } else {
+      widget.relay.pairRequest(toDeviceName: device.deviceName);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
+      );
+    }
+  }
+
+  /// 发送本机剪贴板文本给目标设备。
+  Future<void> sendClipboardTo(Device device) async {
+    if (!mounted) return;
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    final text = data?.text ?? '';
+    if (text.isEmpty) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('本机剪贴板为空（仅支持文本）')),
+        );
+      }
+      return;
+    }
+    try {
+      final tier =
+          await widget.transfers.sendClipboard(target: device, text: text);
+      if (!mounted) return;
+      if (tier != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('剪贴板已发送给 ${device.deviceName}（${tier.label}）')),
+        );
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('发送给 ${device.deviceName} 失败：直连不可达')),
+        );
+      }
+    } on TransferException catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('发送剪贴板失败：${e.message}')),
+      );
+    }
+  }
+
   // ---------- 界面 ----------
 
   @override
@@ -924,6 +1047,8 @@ class _ShellState extends State<_Shell> {
       tailscale: widget.tailscale,
       historyTick: _historyTick,
       onRequestSend: requestSend,
+      onRequestPair: requestPair,
+      onSendClipboard: sendClipboardTo,
       onCollapseToIsland: _switchToIsland,
       onIslandPositionChanged: _setIslandPosition,
     );

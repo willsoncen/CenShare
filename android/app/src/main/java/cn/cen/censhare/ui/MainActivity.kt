@@ -86,7 +86,7 @@ class MainActivity : AppCompatActivity() {
         updateRelayStatus()
 
         // 设备列表
-        deviceAdapter = DeviceListAdapter()
+        deviceAdapter = DeviceListAdapter(onSendClipboard = { device -> sendClipboard(device) })
         val lvDevices = findViewById<ListView>(R.id.lv_devices)
         lvDevices.adapter = deviceAdapter
         lvDevices.setOnItemClickListener { _, _, position, _ ->
@@ -121,8 +121,11 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btn_add_device).setOnClickListener { showAddDeviceDialog() }
         findViewById<Button>(R.id.btn_refresh).setOnClickListener {
+            app.discovery.triggerTailscaleProbe()
+            app.discovery.refreshPairing()
             refreshHistory()
-            Toast.makeText(this, "已刷新", Toast.LENGTH_SHORT).show()
+            updateRelayStatus()
+            Toast.makeText(this, "已刷新设备与历史", Toast.LENGTH_SHORT).show()
         }
         findViewById<Button>(R.id.btn_settings).setOnClickListener {
             startActivity(Intent(this, SettingsActivity::class.java))
@@ -215,11 +218,34 @@ class MainActivity : AppCompatActivity() {
                         .setMessage(getString(R.string.pair_offer_message, fromDeviceName, code))
                         .setPositiveButton(R.string.pair_confirm) { _, _ ->
                             app.registry.markPaired(fromDeviceId)
-                            deviceAdapter.notifyDataSetChanged()
+                            app.discovery.refreshPairing()
                             Toast.makeText(this, R.string.pair_success, Toast.LENGTH_SHORT).show()
                             respond(true)
                         }
                         .setNegativeButton("取消") { _, _ -> respond(false) }
+                        .setCancelable(false)
+                        .show()
+                }
+            }
+        }
+        app.receiverServer.onClipboardReceived = { fromDeviceId, fromDeviceName, text, respond ->
+            val autoAccept = app.registry.autoAcceptTrusted && app.registry.isPaired(fromDeviceId)
+            runOnUiThread {
+                if (autoAccept) {
+                    writeToSystemClipboard(fromDeviceName, text)
+                    respond(true)
+                } else if (!activityResumed || isFinishing) {
+                    respond(false)
+                } else {
+                    val preview = if (text.length > 200) text.take(200) + "…" else text
+                    AlertDialog.Builder(this)
+                        .setTitle("$fromDeviceName 发来剪贴板")
+                        .setMessage(preview)
+                        .setPositiveButton("复制") { _, _ ->
+                            writeToSystemClipboard(fromDeviceName, text)
+                            respond(true)
+                        }
+                        .setNegativeButton("忽略") { _, _ -> respond(false) }
                         .setCancelable(false)
                         .show()
                 }
@@ -338,6 +364,10 @@ class MainActivity : AppCompatActivity() {
      * 不用用户再点一次设备；同时关掉配对码弹窗。失败或与待发送设备无关时，
      * 只清掉待发送记录，不自动弹选择器。 */
     private fun onPairResult(ok: Boolean, pairedDeviceId: String?) {
+        if (ok && !pairedDeviceId.isNullOrBlank()) {
+            app.registry.markPaired(pairedDeviceId)
+            app.discovery.refreshPairing()
+        }
         Toast.makeText(
             this,
             if (ok) R.string.pair_success else R.string.pair_failed,
@@ -353,6 +383,42 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun writeToSystemClipboard(fromDeviceName: String, text: String) {
+        val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        cm.setPrimaryClip(android.content.ClipData.newPlainText("CenShare", text))
+        val preview = text.replace(Regex("\\s+"), " ").trim().let {
+            if (it.length > 24) it.take(24) + "…" else it
+        }
+        Toast.makeText(this, "已复制来自 $fromDeviceName 的剪贴板：$preview", Toast.LENGTH_LONG).show()
+    }
+
+    private fun sendClipboard(target: Device) {
+        val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+        val clip = cm.primaryClip
+        val text = if (clip != null && clip.itemCount > 0) {
+            clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+        } else {
+            ""
+        }
+        if (text.isEmpty()) {
+            Toast.makeText(this, "本机剪贴板为空（仅支持文本）", Toast.LENGTH_SHORT).show()
+            return
+        }
+        Toast.makeText(this, "正在发送剪贴板给 ${target.deviceName}…", Toast.LENGTH_SHORT).show()
+        Thread {
+            val (tier, err) = kotlinx.coroutines.runBlocking {
+                app.transferManager.sendClipboard(target, text)
+            }
+            runOnUiThread {
+                if (tier != null) {
+                    Toast.makeText(this, "剪贴板已发给 ${target.deviceName}（${tier.label}）", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "发送剪贴板失败：${err ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                }
+            }
+        }.start()
+    }
+
     private var pendingSendTarget: Device? = null
 
     private val pickFileLauncher = registerForActivityResult(
@@ -366,7 +432,7 @@ class MainActivity : AppCompatActivity() {
         pendingSendTarget = null
     }
 
-    /** 应用内发送：算 SHA-256 → 发 request_transfer → 等对方接受 → 三层传输 */
+    /** 应用内发送：有直连地址优先直连（LAN/Tailscale），仅中转设备走 Relay request_transfer */
     private fun sendFile(uri: Uri, target: Device) {
         val file = app.transferManager.prepareFile(uri)
         if (file == null) {
@@ -400,7 +466,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
-        if (!app.relayClient.isConnected) {
+        val hasDirect = target.addresses.any {
+            it.kind == AddressKind.LAN || it.kind == AddressKind.TAILSCALE
+        }
+        if (!app.relayClient.isConnected || (hasDirect && target.source != DiscoverySource.RELAY)) {
             app.transferManager.sendDirect(uri, target, file)
             Toast.makeText(this, "正在直连发送…", Toast.LENGTH_SHORT).show()
             return

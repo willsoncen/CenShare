@@ -41,6 +41,10 @@ struct SettingsPage {
   @State manualIp: string = '';
   @State manualMsg: string = '';
 
+  private tsnetHandler = (): void => {
+    this.refreshTsnetStatus();
+  };
+
   aboutToAppear(): void {
     this.deviceName = getDeviceName();
     this.relayUrl = getRelayUrl();
@@ -53,9 +57,11 @@ struct SettingsPage {
     this.deviceId = getDeviceId();
     this.manualDevices = getManualDevices();
     this.refreshTsnetStatus();
-    AppState.tsnet?.addListener(() => {
-      this.refreshTsnetStatus();
-    });
+    AppState.tsnet?.addListener(this.tsnetHandler);
+  }
+
+  aboutToDisappear(): void {
+    AppState.tsnet?.removeListener(this.tsnetHandler);
   }
 
   refreshTsnetStatus(): void {
@@ -302,7 +308,7 @@ struct SettingsPage {
                 })
             }
             .width('100%')
-            Text('默认关闭：每次接收都要点“接收”。开启后，配对过的设备发来的文件自动接收。')
+            Text('默认开启：配对过的设备发来的文件和剪贴板自动接收。关闭后每次接收都要手动确认。')
               .fontSize(12)
               .fontColor('#888888')
               .width('100%')

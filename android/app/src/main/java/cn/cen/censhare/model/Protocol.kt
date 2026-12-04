@@ -88,9 +88,9 @@ class DeviceRegistry(context: Context) {
         get() = prefs.getString("tailscale_control_url", "") ?: ""
         set(value) { prefs.edit().putString("tailscale_control_url", value).apply() }
 
-    /** 信任设备后自动接收（默认关：每次接收都要点“接收”） */
+    /** 信任设备后自动接收（默认开：配对后直发免确认） */
     var autoAcceptTrusted: Boolean
-        get() = prefs.getBoolean("auto_accept_trusted", false)
+        get() = prefs.getBoolean("auto_accept_trusted", true)
         set(value) { prefs.edit().putBoolean("auto_accept_trusted", value).apply() }
 
     /** 已配对设备 deviceId 集合 */

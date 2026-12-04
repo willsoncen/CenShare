@@ -16,9 +16,11 @@ struct ReceivePage {
   @State autoReceive: boolean = false;
   @State history: ReceiveHistoryRow[] = [];
 
-  aboutToAppear(): void {
-    this.offer = AppState.pendingOffer;
-    this.autoReceive = getTrustedAutoReceive();
+  private offerHandler = (offer: PendingOffer | null): void => {
+    this.offer = offer;
+  };
+
+  private reloadHistory(): void {
     this.history = getHistory()
       .filter((h) => h.direction === 'receive')
       .slice(0, 20)
@@ -29,9 +31,13 @@ struct ReceivePage {
         ok: h.ok,
         time: new Date(h.timestampMs).toLocaleString()
       }));
-    AppState.onPendingOffer((offer) => {
-      this.offer = offer;
-    });
+  }
+
+  aboutToAppear(): void {
+    this.offer = AppState.pendingOffer;
+    this.autoReceive = getTrustedAutoReceive();
+    this.reloadHistory();
+    AppState.onPendingOffer(this.offerHandler);
     AppState.receiveServer?.setCallbacks({
       onChunk: (_transferId: string, receivedBytes: number, totalBytes: number) => {
         this.progress = totalBytes > 0 ? Math.round((receivedBytes / totalBytes) * 100) : 0;
@@ -41,9 +47,14 @@ struct ReceivePage {
         this.status = ok ? `已保存到 下载/CenShare/${meta.fileName}` : '接收失败：校验未通过';
         this.progress = ok ? 100 : 0;
         AppState.setPendingOffer(null);
+        this.reloadHistory();
         void savedPath;
       }
     });
+  }
+
+  aboutToDisappear(): void {
+    AppState.offPendingOffer(this.offerHandler);
   }
 
   accept(accepted: boolean): void {
@@ -156,7 +167,7 @@ struct ReceivePage {
                 .backgroundColor('#FFFFFF')
                 .borderRadius(8)
               }
-            }, (h: ReceiveHistoryRow) => h.fileName)
+            }, (h: ReceiveHistoryRow, index: number) => `${h.fileName}-${h.time}-${index}`)
           }
           .width('100%')
           .layoutWeight(1)

@@ -32,9 +32,14 @@ export class AppState {
   /** 配对成功后自动跳转发送的目标设备 */
   static pendingPairDevice: DiscoveredDevice | null = null;
   static pendingPairCode: string = '';
+  /** 最近收到的剪贴板文本 */
+  static lastClipboardFrom: string = '';
+  static lastClipboardText: string = '';
   private static offerListeners: Array<(offer: PendingOffer | null) => void> = [];
   private static pairOfferListeners: Array<(offer: PairOfferMessage | null) => void> = [];
   private static pairCodeListeners: Array<(code: string) => void> = [];
+  private static clipboardListeners: Array<(fromName: string, text: string) => void> = [];
+  private static relayStatusListeners: Array<(connected: boolean) => void> = [];
   private static directResolvers: Map<string, (accepted: boolean) => void> = new Map();
 
   static context: common.Context | null = null;
@@ -42,6 +47,10 @@ export class AppState {
 
   static onPendingOffer(listener: (offer: PendingOffer | null) => void): void {
     AppState.offerListeners.push(listener);
+  }
+
+  static offPendingOffer(listener: (offer: PendingOffer | null) => void): void {
+    AppState.offerListeners = AppState.offerListeners.filter((l) => l !== listener);
   }
 
   static setPendingOffer(offer: PendingOffer | null): void {
@@ -53,6 +62,10 @@ export class AppState {
     AppState.pairOfferListeners.push(listener);
   }
 
+  static offPairOffer(listener: (offer: PairOfferMessage | null) => void): void {
+    AppState.pairOfferListeners = AppState.pairOfferListeners.filter((l) => l !== listener);
+  }
+
   static setPendingPairOffer(offer: PairOfferMessage | null): void {
     AppState.pendingPairOffer = offer;
     AppState.pairOfferListeners.forEach((l) => l(offer));
@@ -62,9 +75,35 @@ export class AppState {
     AppState.pairCodeListeners.push(listener);
   }
 
+  static offPairCode(listener: (code: string) => void): void {
+    AppState.pairCodeListeners = AppState.pairCodeListeners.filter((l) => l !== listener);
+  }
+
   static setPendingPairCode(code: string): void {
     AppState.pendingPairCode = code;
     AppState.pairCodeListeners.forEach((l) => l(code));
+  }
+
+  static onClipboard(listener: (fromName: string, text: string) => void): void {
+    AppState.clipboardListeners.push(listener);
+  }
+
+  static offClipboard(listener: (fromName: string, text: string) => void): void {
+    AppState.clipboardListeners = AppState.clipboardListeners.filter((l) => l !== listener);
+  }
+
+  static setLastClipboard(fromName: string, text: string): void {
+    AppState.lastClipboardFrom = fromName;
+    AppState.lastClipboardText = text;
+    AppState.clipboardListeners.forEach((l) => l(fromName, text));
+  }
+
+  static onRelayStatus(listener: (connected: boolean) => void): void {
+    AppState.relayStatusListeners.push(listener);
+  }
+
+  static offRelayStatus(listener: (connected: boolean) => void): void {
+    AppState.relayStatusListeners = AppState.relayStatusListeners.filter((l) => l !== listener);
   }
 
   static startPairWith(device: DiscoveredDevice): void {
@@ -127,12 +166,18 @@ export class AppState {
   }
 
   static initRelay(relayWsUrl: string, lanIp: string, relayToken: string = ''): void {
-    if (!AppState.relay) {
-      AppState.relay = new RelayClient(relayWsUrl, lanIp, relayToken);
-      if (AppState.relayMsgHandler) {
-        AppState.relay.onMessage(AppState.relayMsgHandler);
-      }
+    if (AppState.relay) {
+      AppState.relay.disconnect().catch(() => {
+        // ignore old relay close error
+      });
     }
+    AppState.relay = new RelayClient(relayWsUrl, lanIp, relayToken);
+    if (AppState.relayMsgHandler) {
+      AppState.relay.onMessage(AppState.relayMsgHandler);
+    }
+    AppState.relay.onStatusChange((connected: boolean) => {
+      AppState.relayStatusListeners.forEach((l) => l(connected));
+    });
   }
 
   static initReceiveServer(downloadDir: string): void {

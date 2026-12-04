@@ -289,10 +289,6 @@ func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string
 		return
 	}
 
-	if forwardPort > 0 {
-		go startInboundForwarder(ctx, srv, forwardPort)
-	}
-
 	go func() {
 		watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
 		if err != nil {
@@ -336,6 +332,9 @@ func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string
 	if _, err := srv.Up(ctx); err != nil && ctx.Err() == nil {
 		setSnap(statusSnapshot{State: "error", Error: err.Error()})
 		return
+	}
+	if forwardPort > 0 {
+		go startInboundForwarder(ctx, srv, forwardPort)
 	}
 	<-ctx.Done()
 }
@@ -505,12 +504,19 @@ func startInboundForwarder(ctx context.Context, srv *tsnet.Server, port int) {
 			done := make(chan struct{}, 2)
 			go func() {
 				_, _ = io.Copy(dst, src)
+				if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
 				done <- struct{}{}
 			}()
 			go func() {
 				_, _ = io.Copy(src, dst)
+				if cw, ok := src.(interface{ CloseWrite() error }); ok {
+					_ = cw.CloseWrite()
+				}
 				done <- struct{}{}
 			}()
+			<-done
 			<-done
 		}(c)
 	}

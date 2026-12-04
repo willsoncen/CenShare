@@ -76,6 +76,21 @@ interface DirectPairResponse {
 interface DirectPairEndpoint {
   url: string;
   tsTarget: string;
+  tier: TransferTier;
+}
+
+interface DirectClipboardRequest {
+  id: string;
+  fromDeviceId: string;
+  fromDeviceName: string;
+  text: string;
+  timestampMs: number;
+}
+
+export interface ClipboardSendResult {
+  ok: boolean;
+  tier?: TransferTier;
+  message?: string;
 }
 
 export class TransferManager {
@@ -205,14 +220,14 @@ export class TransferManager {
     const tsAddr = target.addresses.find((a: PeerAddress) => a.kind === 'tailscale');
     const urls: DirectPairEndpoint[] = [];
     if (lanAddr) {
-      urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}/pair`, tsTarget: '' });
+      urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}/pair`, tsTarget: '', tier: 'lan' });
     }
     if (tsAddr) {
       const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
       if (proxyPort > 0) {
-        urls.push({ url: `http://127.0.0.1:${proxyPort}/pair`, tsTarget: `${tsAddr.ip}:${tsAddr.port}` });
+        urls.push({ url: `http://127.0.0.1:${proxyPort}/pair`, tsTarget: `${tsAddr.ip}:${tsAddr.port}`, tier: 'tailscale' });
       } else {
-        urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}/pair`, tsTarget: '' });
+        urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}/pair`, tsTarget: '', tier: 'tailscale' });
       }
     }
     const body: DirectPairRequest = {
@@ -250,6 +265,60 @@ export class TransferManager {
       }
     }
     return null;
+  }
+
+  async sendClipboard(target: DiscoveredDevice, text: string): Promise<ClipboardSendResult> {
+    const lanAddr = target.addresses.find((a: PeerAddress) => a.kind === 'lan');
+    const tsAddr = target.addresses.find((a: PeerAddress) => a.kind === 'tailscale');
+    const urls: DirectPairEndpoint[] = [];
+    if (lanAddr) {
+      urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}/clipboard`, tsTarget: '', tier: 'lan' });
+    }
+    if (tsAddr) {
+      const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
+      if (proxyPort > 0) {
+        urls.push({ url: `http://127.0.0.1:${proxyPort}/clipboard`, tsTarget: `${tsAddr.ip}:${tsAddr.port}`, tier: 'tailscale' });
+      } else {
+        urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}/clipboard`, tsTarget: '', tier: 'tailscale' });
+      }
+    }
+    const body: DirectClipboardRequest = {
+      id: `cb-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
+      fromDeviceId: getDeviceId(),
+      fromDeviceName: getDeviceName(),
+      text: text,
+      timestampMs: Date.now()
+    };
+    for (const item of urls) {
+      const req = http.createHttp();
+      try {
+        const headers: Record<string, string> = item.tsTarget
+          ? { 'Content-Type': 'application/json', 'X-Tsnet-Target': item.tsTarget }
+          : { 'Content-Type': 'application/json' };
+        const resp = await req.request(item.url, {
+          method: http.RequestMethod.POST,
+          header: headers,
+          extraData: JSON.stringify(body),
+          connectTimeout: DIRECT_TIMEOUT_MS,
+          readTimeout: 65000
+        });
+        if (resp.responseCode !== 200) {
+          continue;
+        }
+        const data = JSON.parse(resp.result as string) as DirectOfferResponse;
+        if (data.ok && data.accepted === true) {
+          return { ok: true, tier: item.tier };
+        }
+        if (data.ok && data.accepted === false) {
+          return { ok: false, message: '对方拒绝接收剪贴板' };
+        }
+      } catch {
+        // try next tier
+      } finally {
+        req.destroy();
+      }
+    }
+    return { ok: false, message: '直连不可达' };
   }
 
   private async sendDirectOffer(offerUrl: string, meta: FileMeta, tsTarget: string): Promise<boolean | null> {

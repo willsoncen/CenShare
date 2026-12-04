@@ -59,6 +59,12 @@ class ReceiverServer(
         code: String,
         respond: (Boolean) -> Unit,
     ) -> Unit)? = null
+    var onClipboardReceived: ((
+        fromDeviceId: String,
+        fromDeviceName: String,
+        text: String,
+        respond: (Boolean) -> Unit,
+    ) -> Unit)? = null
 
     /** 对方接受我的发送请求后，Relay 回包里带 token；接收方在点“接收”时登记 */
     fun registerPendingTransfer(
@@ -95,6 +101,9 @@ class ReceiverServer(
         if (session.method == Method.POST && session.uri == "/pair") {
             return handlePair(session)
         }
+        if (session.method == Method.POST && session.uri == "/clipboard") {
+            return handleClipboard(session)
+        }
         if (session.method == Method.POST && session.uri == "/offer") {
             return handleOffer(session)
         }
@@ -103,6 +112,44 @@ class ReceiverServer(
                 JSONObject().apply { put("ok", false); put("error", "not_found") }.toString())
         }
         return handleChunk(session)
+    }
+
+    private fun handleClipboard(session: IHTTPSession): Response {
+        val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
+        if (contentLength <= 0 || contentLength > 1024 * 1024) {
+            return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
+        }
+        val json = runCatching {
+            val body = readFully(session.inputStream, contentLength)
+            JSONObject(String(body, Charsets.UTF_8))
+        }.getOrNull() ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
+
+        val fromDeviceId = json.optString("fromDeviceId")
+        val fromDeviceName = json.optString("fromDeviceName").ifBlank { "未知设备" }
+        val text = json.optString("text")
+        if (text.isEmpty()) {
+            return jsonError(Response.Status.BAD_REQUEST, "empty_clipboard")
+        }
+        var accepted = false
+        val cb = onClipboardReceived
+        if (cb != null) {
+            val latch = java.util.concurrent.CountDownLatch(1)
+            val decision = java.util.concurrent.atomic.AtomicBoolean(false)
+            cb.invoke(fromDeviceId, fromDeviceName, text) { ok ->
+                decision.set(ok)
+                latch.countDown()
+            }
+            runCatching { latch.await(60, java.util.concurrent.TimeUnit.SECONDS) }
+            accepted = decision.get()
+        }
+        return newFixedLengthResponse(
+            Response.Status.OK,
+            "application/json",
+            JSONObject().apply {
+                put("ok", true)
+                put("accepted", accepted)
+            }.toString(),
+        )
     }
 
     private fun handlePair(session: IHTTPSession): Response {

@@ -87,6 +87,10 @@ export class DiscoveryManager {
     this.handlers.push(handler);
   }
 
+  offDeviceList(handler: DeviceListHandler): void {
+    this.handlers = this.handlers.filter((h: DeviceListHandler) => h !== handler);
+  }
+
   getDevices(): DiscoveredDevice[] {
     return Array.from(this.devices.values()).sort((a, b) => {
       if (a.online !== b.online) {
@@ -179,7 +183,13 @@ export class DiscoveryManager {
 
   /** 向组播地址发本机公告（同时兼容 Windows 的嵌套 device 和 Android 的扁平格式） */
   async announce(): Promise<void> {
-    if (!this.udpSocket || !this.lanIp) {
+    if (!this.udpSocket) {
+      return;
+    }
+    if (!this.lanIp) {
+      await this.refreshLocalAddresses();
+    }
+    if (!this.lanIp) {
       return;
     }
     const self = buildSelfDevice(this.lanIp);

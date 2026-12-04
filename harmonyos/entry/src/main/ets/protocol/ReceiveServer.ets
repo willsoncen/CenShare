@@ -75,6 +75,14 @@ interface DirectPairResult {
   error?: string;
 }
 
+interface DirectClipboardJson {
+  id?: string;
+  fromDeviceId?: string;
+  fromDeviceName?: string;
+  text?: string;
+  timestampMs?: number;
+}
+
 interface IncomingTransfer {
   meta: FileMeta;
   tmpPath: string;
@@ -86,6 +94,7 @@ interface IncomingTransfer {
 
 export type DirectOfferHandler = (meta: FileMeta, fromDeviceId: string, fromDeviceName: string) => Promise<boolean>;
 export type DirectPairHandler = (fromDeviceId: string, fromDeviceName: string, code: string) => Promise<boolean>;
+export type DirectClipboardHandler = (fromDeviceId: string, fromDeviceName: string, text: string) => Promise<boolean>;
 
 export class ReceiveServer {
   private server: socket.TCPSocketServer | null = null;
@@ -93,6 +102,7 @@ export class ReceiveServer {
   private callbacks: ReceiveCallbacks = {};
   private directOfferHandler: DirectOfferHandler | null = null;
   private directPairHandler: DirectPairHandler | null = null;
+  private directClipboardHandler: DirectClipboardHandler | null = null;
   private downloadDir = '';
 
   constructor(downloadDir: string) {
@@ -114,6 +124,10 @@ export class ReceiveServer {
 
   setDirectPairHandler(handler: DirectPairHandler): void {
     this.directPairHandler = handler;
+  }
+
+  setDirectClipboardHandler(handler: DirectClipboardHandler): void {
+    this.directClipboardHandler = handler;
   }
 
   private ensureDownloadDir(): void {
@@ -264,6 +278,14 @@ export class ReceiveServer {
       return true;
     }
 
+    if (method === 'POST' && path === '/clipboard') {
+      const decoder = util.TextDecoder.create('utf-8');
+      const text = decoder.decodeToString(body);
+      const cbRes = await this.handleClipboard(text);
+      await this.sendJson(client, cbRes.ok ? 200 : 400, JSON.stringify(cbRes));
+      return true;
+    }
+
     if (method === 'POST' && path === '/offer') {
       const decoder = util.TextDecoder.create('utf-8');
       const text = decoder.decodeToString(body);
@@ -298,6 +320,29 @@ export class ReceiveServer {
     packet.set(bodyBytes, headerBytes.byteLength);
     await client.send({ data: packet.buffer });
     await client.close();
+  }
+
+  private async handleClipboard(jsonText: string): Promise<OfferResult> {
+    if (jsonText.length > 1024 * 1024) {
+      return { ok: false, error: 'payload_too_large' };
+    }
+    let parsed: DirectClipboardJson;
+    try {
+      parsed = JSON.parse(jsonText) as DirectClipboardJson;
+    } catch {
+      return { ok: false, error: 'bad_json' };
+    }
+    const fromDeviceId = parsed.fromDeviceId ?? '';
+    const fromDeviceName = parsed.fromDeviceName || '未知设备';
+    const text = parsed.text ?? '';
+    if (!text) {
+      return { ok: false, error: 'empty_clipboard' };
+    }
+    let accepted = false;
+    if (this.directClipboardHandler) {
+      accepted = await this.directClipboardHandler(fromDeviceId, fromDeviceName, text);
+    }
+    return { ok: true, accepted: accepted };
   }
 
   private async handlePair(jsonText: string): Promise<DirectPairResult> {
@@ -454,7 +499,7 @@ export class ReceiveServer {
       fileName: t.meta.fileName,
       fileSize: t.meta.fileSize,
       direction: 'receive',
-      peerName: '',
+      peerName: t.fromDeviceName || '未知设备',
       tier: 'lan', // 直连收到；经 Relay 中转收到的在 Relay 路径里另记
       ok: true,
       timestampMs: Date.now()

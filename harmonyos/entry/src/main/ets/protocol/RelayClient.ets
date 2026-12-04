@@ -37,8 +37,16 @@ export class RelayClient {
     this.handlers.push(handler);
   }
 
+  offMessage(handler: SignalHandler): void {
+    this.handlers = this.handlers.filter((h: SignalHandler) => h !== handler);
+  }
+
   onStatusChange(handler: (connected: boolean) => void): void {
     this.statusHandlers.push(handler);
+  }
+
+  offStatusChange(handler: (connected: boolean) => void): void {
+    this.statusHandlers = this.statusHandlers.filter((h: (connected: boolean) => void) => h !== handler);
   }
 
   private emitStatus(connected: boolean): void {

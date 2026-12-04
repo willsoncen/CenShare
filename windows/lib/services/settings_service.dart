@@ -65,9 +65,9 @@ class SettingsService {
   Future<void> setRelayToken(String token) =>
       _prefs.setString(_kRelayToken, token.trim());
 
-  /// 是否信任已配对设备后自动接收（默认关，协议 §6）。
+  /// 是否信任已配对设备后自动接收（默认开，配对后直发免确认）。
   bool get autoAcceptTrusted =>
-      _prefs.getBool(_kAutoAcceptTrusted) ?? false;
+      _prefs.getBool(_kAutoAcceptTrusted) ?? true;
 
   Future<void> setAutoAcceptTrusted(bool value) =>
       _prefs.setBool(_kAutoAcceptTrusted, value);

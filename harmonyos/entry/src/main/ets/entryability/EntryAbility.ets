@@ -12,6 +12,7 @@ import AbilityConstant from '@ohos.app.ability.AbilityConstant';
 import Want from '@ohos.app.ability.Want';
 import window from '@ohos.window';
 import router from '@ohos.router';
+import pasteboard from '@ohos.pasteboard';
 import { BusinessError } from '@ohos.base';
 import { AppState } from '../common/AppState';
 import { initStore, getRelayUrl, getRelayToken, getDeviceId, addPairedDevice, getTrustedAutoReceive, getPairedDeviceIds } from '../protocol/DeviceStore';
@@ -70,6 +71,51 @@ export default class EntryAbility extends UIAbility {
           resolve(false);
         });
       });
+    });
+    AppState.receiveServer?.setDirectClipboardHandler(async (fromDeviceId, fromDeviceName, text) => {
+      const autoAccept = getTrustedAutoReceive() && getPairedDeviceIds().includes(fromDeviceId);
+      let accepted = autoAccept;
+      if (!accepted) {
+        accepted = await new Promise<boolean>((resolve) => {
+          const ui = AppState.uiContext;
+          if (!ui) {
+            resolve(false);
+            return;
+          }
+          const timer = setTimeout(() => resolve(false), 60000);
+          const preview = text.length > 200 ? `${text.slice(0, 200)}…` : text;
+          ui.getPromptAction().showDialog({
+            title: `${fromDeviceName} 发来剪贴板`,
+            message: preview,
+            buttons: [
+              { text: '忽略', color: '#888888' },
+              { text: '复制', color: '#0B5FFF' }
+            ]
+          }).then((res) => {
+            clearTimeout(timer);
+            resolve(res.index === 1);
+          }).catch(() => {
+            clearTimeout(timer);
+            resolve(false);
+          });
+        });
+      }
+      if (!accepted) {
+        return false;
+      }
+      try {
+        const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+        await pasteboard.getSystemPasteboard().setData(data);
+      } catch {
+        // ignore pasteboard write error
+      }
+      AppState.setLastClipboard(fromDeviceName, text);
+      const compact = text.replace(/\s+/g, ' ').trim();
+      const short = compact.length > 24 ? `${compact.slice(0, 24)}…` : compact;
+      AppState.uiContext?.getPromptAction().showToast({
+        message: `已复制来自 ${fromDeviceName} 的剪贴板：${short}`
+      });
+      return true;
     });
     await AppState.receiveServer?.start();
     await AppState.discovery.startLanDiscovery();

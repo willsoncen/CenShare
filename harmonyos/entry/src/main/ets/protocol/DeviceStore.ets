@@ -187,6 +187,12 @@ export function addPairedDevice(deviceId: string): void {
   }
 }
 
+export function removePairedDevice(deviceId: string): void {
+  const list = getPairedDeviceIds().filter((id: string) => id !== deviceId);
+  store?.putSync(KEY_PAIRED_DEVICES, JSON.stringify(list));
+  store?.flush();
+}
+
 export function getHistory(): TransferHistoryItem[] {
   const raw = (store?.getSync(KEY_HISTORY, '[]') as string) || '[]';
   try {

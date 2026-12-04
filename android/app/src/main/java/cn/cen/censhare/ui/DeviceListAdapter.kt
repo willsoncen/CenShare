@@ -4,6 +4,7 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
+import android.widget.Button
 import android.widget.TextView
 import cn.cen.censhare.R
 import cn.cen.censhare.model.Device
@@ -11,6 +12,7 @@ import cn.cen.censhare.model.Device
 /** 设备列表适配器：每台设备显示名字、平台/在线状态、传输层级标识（局域网 / Tailscale / 中转） */
 class DeviceListAdapter(
     private var devices: List<Device> = emptyList(),
+    private val onSendClipboard: ((Device) -> Unit)? = null,
 ) : BaseAdapter() {
 
     fun update(newDevices: List<Device>) {
@@ -29,6 +31,7 @@ class DeviceListAdapter(
         val name = view.findViewById<TextView>(R.id.tv_device_name)
         val sub = view.findViewById<TextView>(R.id.tv_device_sub)
         val tier = view.findViewById<TextView>(R.id.tv_device_tier)
+        val btnClip = view.findViewById<Button>(R.id.btn_send_clipboard)
 
         name.text = device.deviceName
         val onlineText = if (device.online) "在线" else "离线"
@@ -40,6 +43,13 @@ class DeviceListAdapter(
         if (device.source == cn.cen.censhare.model.DiscoverySource.RELAY) paths += "中转"
         if (paths.isEmpty()) paths += device.bestTier().label
         tier.text = "优先：${device.bestTier().label}（可用：${paths.joinToString(" > ")}）"
+        if (onSendClipboard != null && device.paired && device.online) {
+            btnClip.visibility = View.VISIBLE
+            btnClip.setOnClickListener { onSendClipboard.invoke(device) }
+        } else {
+            btnClip.visibility = View.GONE
+            btnClip.setOnClickListener(null)
+        }
         return view
     }
 }

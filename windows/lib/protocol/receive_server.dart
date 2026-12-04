@@ -47,6 +47,11 @@ class ReceiveServer {
   Future<bool> Function(String fromDeviceId, String fromDeviceName, String code)?
       onDirectPair;
 
+  /// 收到 POST /clipboard 时的回调：返回 true 表示已接受并写入本机剪贴板。
+  Future<bool> Function(
+      String fromDeviceId, String fromDeviceName, String text)?
+      onClipboardReceived;
+
   /// 文件完整接收成功后通知 UI（弹通知 / 刷新历史）。
   void Function(HistoryEntry entry)? onFileReceived;
 
@@ -113,6 +118,8 @@ class ReceiveServer {
         });
       } else if (request.method == 'POST' && request.uri.path == '/pair') {
         await _handlePair(request);
+      } else if (request.method == 'POST' && request.uri.path == '/clipboard') {
+        await _handleClipboard(request);
       } else if (request.method == 'POST' && request.uri.path == '/offer') {
         await _handleOffer(request);
       } else if (request.method == 'POST' &&
@@ -136,7 +143,13 @@ class ReceiveServer {
 
   Future<void> _handlePair(HttpRequest request) async {
     final bodyStr = await utf8.decoder.bind(request).join();
-    final json = jsonDecode(bodyStr) as Map<String, dynamic>;
+    Map<String, dynamic> json;
+    try {
+      json = jsonDecode(bodyStr) as Map<String, dynamic>;
+    } catch (_) {
+      _reply(request, 400, {'ok': false, 'error': 'bad_json'});
+      return;
+    }
     final fromDeviceId = json['fromDeviceId'] as String? ?? '';
     final fromDeviceName = json['fromDeviceName'] as String? ?? '未知设备';
     final code = json['code'] as String? ?? '';
@@ -154,6 +167,34 @@ class ReceiveServer {
       'accepted': accepted,
       if (accepted) 'deviceId': settings.deviceId,
     });
+  }
+
+  Future<void> _handleClipboard(HttpRequest request) async {
+    final bodyStr = await utf8.decoder.bind(request).join();
+    if (bodyStr.length > 1024 * 1024) {
+      _reply(request, 400, {'ok': false, 'error': 'payload_too_large'});
+      return;
+    }
+    Map<String, dynamic> json;
+    try {
+      json = jsonDecode(bodyStr) as Map<String, dynamic>;
+    } catch (_) {
+      _reply(request, 400, {'ok': false, 'error': 'bad_json'});
+      return;
+    }
+    final fromDeviceId = json['fromDeviceId'] as String? ?? '';
+    final fromDeviceName = json['fromDeviceName'] as String? ?? '未知设备';
+    final text = json['text'] as String? ?? '';
+    if (text.isEmpty) {
+      _reply(request, 400, {'ok': false, 'error': 'empty_clipboard'});
+      return;
+    }
+    var accepted = false;
+    if (onClipboardReceived != null) {
+      accepted = await onClipboardReceived!(fromDeviceId, fromDeviceName, text)
+          .timeout(const Duration(seconds: 60), onTimeout: () => false);
+    }
+    _reply(request, 200, {'ok': true, 'accepted': accepted});
   }
 
   Future<void> _handleOffer(HttpRequest request) async {

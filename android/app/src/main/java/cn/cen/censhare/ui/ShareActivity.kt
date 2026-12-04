@@ -186,18 +186,57 @@ class ShareActivity : AppCompatActivity() {
         super.onDestroy()
     }
 
-    /** 点一台设备：未配对先提示；已配对则发当前文件 */
+    private var pairCodeDialog: AlertDialog? = null
+    private var pendingPairDevice: Device? = null
+
+    /** 点一台设备：未配对先配对（直连 /pair 或 Relay）；已配对则发当前文件 */
     private fun onDeviceSelected(device: Device) {
         if (uris.isEmpty()) {
             Toast.makeText(this, R.string.share_no_file, Toast.LENGTH_SHORT).show()
             return
         }
-        if (!Pairing.isPaired(app.registry, device) && app.relayClient.isConnected) {
-            // 发起配对：发请求，等 Relay 回 pair_code 后弹大字码给对方核对。
-            // 之前直接打开输入码的 PairingActivity，却从没发过配对请求，
-            // 输入页里也没有码可输，配对根本走不下去。
-            Pairing.requestPair(app.relayClient, device)
-            Toast.makeText(this, R.string.pair_request_sent, Toast.LENGTH_LONG).show()
+        val hasDirect = device.addresses.any {
+            it.kind == cn.cen.censhare.model.AddressKind.LAN ||
+                it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE
+        }
+        if (!Pairing.isPaired(app.registry, device)) {
+            AlertDialog.Builder(this)
+                .setTitle(device.deviceName)
+                .setMessage("这台设备还没配对。配对后才能直接发文件。")
+                .setPositiveButton("去配对") { _, _ ->
+                    pendingPairDevice = device
+                    if (app.relayClient.isConnected && device.source == cn.cen.censhare.model.DiscoverySource.RELAY) {
+                        Pairing.requestPair(app.relayClient, device)
+                        Toast.makeText(this, R.string.pair_request_sent, Toast.LENGTH_LONG).show()
+                    } else if (hasDirect) {
+                        val code = ((100000..999999).random()).toString()
+                        onPairCode(code)
+                        Thread {
+                            val peerId = kotlinx.coroutines.runBlocking {
+                                app.transferManager.sendDirectPair(device, code)
+                            }
+                            runOnUiThread {
+                                if (peerId != null) {
+                                    app.registry.markPaired(peerId)
+                                    app.discovery.refreshPairing()
+                                    pairCodeDialog?.dismiss()
+                                    pairCodeDialog = null
+                                    Toast.makeText(this, R.string.pair_success, Toast.LENGTH_SHORT).show()
+                                    currentTarget = device
+                                    currentIndex = 0
+                                    sendCurrent()
+                                } else {
+                                    Toast.makeText(this, R.string.pair_failed, Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        }.start()
+                    } else {
+                        Pairing.requestPair(app.relayClient, device)
+                        Toast.makeText(this, R.string.pair_request_sent, Toast.LENGTH_LONG).show()
+                    }
+                }
+                .setNegativeButton("取消", null)
+                .show()
             return
         }
         currentTarget = device
@@ -205,7 +244,7 @@ class ShareActivity : AppCompatActivity() {
         sendCurrent()
     }
 
-    /** 本机发起配对后 Relay 回的 6 位码：大字展示，让对方核对后点确认。 */
+    /** 本机发起配对后展示 6 位码，让对方核对后点确认。 */
     private fun onPairCode(code: String) {
         if (code.isBlank()) return
         val layout = LinearLayout(this).apply {
@@ -226,7 +265,7 @@ class ShareActivity : AppCompatActivity() {
         }
         layout.addView(hint)
         layout.addView(codeView)
-        AlertDialog.Builder(this)
+        pairCodeDialog = AlertDialog.Builder(this)
             .setTitle("配对码")
             .setView(layout)
             .setPositiveButton("关闭", null)
@@ -234,7 +273,7 @@ class ShareActivity : AppCompatActivity() {
             .show()
     }
 
-    /** 发当前下标的文件：算 SHA-256 → 发 request_transfer → 等对方接受 */
+    /** 发当前下标的文件：有直连地址优先直连，否则走 Relay request_transfer */
     private fun sendCurrent() {
         val target = currentTarget ?: return
         val uri = uris.getOrNull(currentIndex) ?: return
@@ -245,7 +284,11 @@ class ShareActivity : AppCompatActivity() {
         }
         currentFile = file
         startService(Intent(this, TransferService::class.java))
-        if (!app.relayClient.isConnected) {
+        val hasDirect = target.addresses.any {
+            it.kind == cn.cen.censhare.model.AddressKind.LAN ||
+                it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE
+        }
+        if (!app.relayClient.isConnected || (hasDirect && target.source != cn.cen.censhare.model.DiscoverySource.RELAY)) {
             setStatus("正在直连发送…")
             app.transferManager.sendDirect(uri, target, file)
             return

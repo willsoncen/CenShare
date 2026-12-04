@@ -44,6 +44,12 @@ class HomePage extends StatefulWidget {
   final void Function(Device device, File file,
       {VoidCallback? onFileConsumed}) onRequestSend;
 
+  /// 显式发起配对（点“配对”按钮）。
+  final void Function(Device device) onRequestPair;
+
+  /// 发送本机剪贴板给目标设备。
+  final void Function(Device device) onSendClipboard;
+
   /// 收起为浮岛。
   final VoidCallback onCollapseToIsland;
 
@@ -60,6 +66,8 @@ class HomePage extends StatefulWidget {
     required this.tailscale,
     required this.historyTick,
     required this.onRequestSend,
+    required this.onRequestPair,
+    required this.onSendClipboard,
     required this.onCollapseToIsland,
     required this.onIslandPositionChanged,
   });
@@ -378,9 +386,25 @@ class _HomePageState extends State<HomePage> {
                           Chip(label: Text(d.bestTier.label)),
                           const SizedBox(width: 4),
                           if (widget.settings.isTrusted(d.deviceId) ||
-                              d.paired)
+                              d.paired) ...[
                             const Chip(label: Text('已配对')),
-                          const SizedBox(width: 8),
+                            const SizedBox(width: 4),
+                            IconButton(
+                              tooltip: '发送剪贴板给 ${d.deviceName}',
+                              onPressed: d.online
+                                  ? () => widget.onSendClipboard(d)
+                                  : null,
+                              icon: const Icon(Icons.content_paste_go),
+                            ),
+                          ] else ...[
+                            OutlinedButton(
+                              onPressed: d.online
+                                  ? () => widget.onRequestPair(d)
+                                  : null,
+                              child: const Text('配对'),
+                            ),
+                          ],
+                          const SizedBox(width: 6),
                           FilledButton(
                             onPressed: d.online ? () => _sendTo(d) : null,
                             child: const Text('发送'),
@@ -480,7 +504,7 @@ class _HomePageState extends State<HomePage> {
         const SizedBox(height: 12),
         SwitchListTile(
           title: const Text('信任设备后自动接收'),
-          subtitle: const Text('默认关闭：每次接收都要点“接收”'),
+          subtitle: const Text('默认开启：已配对设备发来的文件和剪贴板自动接收'),
           value: widget.settings.autoAcceptTrusted,
           onChanged: (v) async {
             await widget.settings.setAutoAcceptTrusted(v);

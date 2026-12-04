@@ -60,6 +60,10 @@ export class TsnetBridge {
     this.listeners.push(l);
   }
 
+  removeListener(l: TsnetListener): void {
+    this.listeners = this.listeners.filter((item: TsnetListener) => item !== l);
+  }
+
   currentIp(): string | undefined {
     return this.latestStatus.state === 'connected' ? this.latestStatus.ip : undefined;
   }

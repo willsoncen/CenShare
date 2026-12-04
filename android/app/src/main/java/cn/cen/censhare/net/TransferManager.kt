@@ -296,6 +296,68 @@ class TransferManager(
         null
     }
 
+    /** 直连发送剪贴板文本：按 LAN → Tailscale 顺序 POST /clipboard。返回 (tier, error) */
+    suspend fun sendClipboard(
+        target: Device,
+        text: String,
+    ): Pair<TransferTier?, String?> = withContext(Dispatchers.IO) {
+        val reg = cn.cen.censhare.model.DeviceRegistry(context)
+        val payload = JSONObject().apply {
+            put("id", UUID.randomUUID().toString())
+            put("fromDeviceId", reg.deviceId)
+            put("fromDeviceName", reg.deviceName)
+            put("text", text)
+            put("timestampMs", System.currentTimeMillis())
+        }.toString()
+        val proxyPort = TsnetBridge.instance?.currentProxyPort() ?: 0
+        val tsClient = if (proxyPort > 0) {
+            directClient.newBuilder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
+                .build()
+        } else {
+            directClient
+        }
+        val candidates = mutableListOf<Triple<cn.cen.censhare.model.DeviceAddress, OkHttpClient, TransferTier>>()
+        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.LAN }?.let {
+            candidates.add(Triple(it, directClient, TransferTier.LAN))
+        }
+        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE }?.let {
+            candidates.add(Triple(it, tsClient, TransferTier.TAILSCALE))
+        }
+        for ((addr, client, tier) in candidates) {
+            val cbUrl = "http://${addr.ip}:${addr.port}/clipboard"
+            val cbClient = client.newBuilder()
+                .readTimeout(65_000L, TimeUnit.MILLISECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(cbUrl)
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            try {
+                val res = cbClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        null
+                    } else {
+                        val json = runCatching { JSONObject(resp.body?.string() ?: "") }.getOrNull()
+                        if (json != null && json.optBoolean("ok", false)) {
+                            if (json.optBoolean("accepted", false)) {
+                                tier to null
+                            } else {
+                                null to "对方拒绝接收剪贴板"
+                            }
+                        } else {
+                            null
+                        }
+                    }
+                }
+                if (res != null) return@withContext res
+            } catch (e: Exception) {
+                Log.w(TAG, "直连 /clipboard 失败 ($cbUrl): ${e.message}")
+            }
+        }
+        null to "直连不可达"
+    }
+
     /** 4 路并发分块 POST，chunkIndex 从 0 开始；任一块失败即整层失败（由上层降级） */
     private suspend fun sendChunks(
         stream: InputStream,
