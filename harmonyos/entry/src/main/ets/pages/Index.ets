@@ -174,7 +174,7 @@ struct Index {
                   .margin({ right: 8 })
                   .onClick(() => {
                     AppState.selectedTarget = d;
-                    if (!d.paired && this.relayOnline) {
+                    if (!d.paired) {
                       this.getUIContext().getPromptAction().showDialog({
                         title: d.deviceName,
                         message: '这台设备还没配对。配对后才能直接发文件。',
@@ -202,22 +202,14 @@ struct Index {
                     .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                     .borderRadius(10)
                   if (!d.paired) {
-                    Button(this.relayOnline ? '配对' : '信任')
+                    Button('配对')
                       .fontSize(11)
                       .height(26)
                       .padding({ left: 8, right: 8 })
                       .margin({ left: 6 })
                       .onClick(() => {
-                        if (this.relayOnline) {
-                          AppState.pendingPairDevice = d;
-                          router.pushUrl({ url: 'pages/PairPage', params: { deviceId: d.deviceId, deviceName: d.deviceName } });
-                        } else {
-                          addPairedDevice(d.deviceId);
-                          AppState.discovery.refreshPairedFlags();
-                          this.getUIContext().getPromptAction().showToast({
-                            message: `已信任 ${d.deviceName}，以后发来的文件将自动接收`
-                          });
-                        }
+                        AppState.pendingPairDevice = d;
+                        router.pushUrl({ url: 'pages/PairPage', params: { deviceId: d.deviceId, deviceName: d.deviceName } });
                       })
                   }
                   Text(d.online ? '' : '离线')

@@ -336,6 +336,52 @@ class TransferManager {
     }
   }
 
+  /// 直连双向配对：向目标 :53317/pair 发 6 位码，返回对方 deviceId 表示确认，null 表示拒绝/失败。
+  Future<String?> sendDirectPair({
+    required Device target,
+    required String code,
+  }) async {
+    final addrs = _directAddressesOf(target);
+    for (final address in addrs) {
+      final client = HttpClient();
+      client.connectionTimeout = directTimeout;
+      if (address.kind == AddressKind.tailscale) {
+        final proxyPort = tailscale?.proxyPort;
+        if (proxyPort != null) {
+          client.findProxy = (_) => 'PROXY 127.0.0.1:$proxyPort';
+        }
+      }
+      try {
+        final uri = Uri.parse('http://${address.ip}:${address.port}/pair');
+        final req = await client.postUrl(uri).timeout(directTimeout);
+        final payload = utf8.encode(jsonEncode({
+          'fromDeviceId': settings.deviceId,
+          'fromDeviceName': settings.deviceName,
+          'code': code,
+        }));
+        req.contentLength = payload.length;
+        req.headers.set('Content-Type', 'application/json; charset=utf-8');
+        req.add(payload);
+        final resp = await req.close().timeout(directOfferTimeout);
+        final body = await resp.transform(utf8.decoder).join();
+        if (resp.statusCode != 200) continue;
+        final json = jsonDecode(body) as Map<String, dynamic>;
+        if (json['ok'] == true && json['accepted'] == true) {
+          final id = json['deviceId'] as String?;
+          return (id != null && id.isNotEmpty) ? id : target.deviceId;
+        }
+        if (json['ok'] == true && json['accepted'] == false) {
+          return null;
+        }
+      } catch (e) {
+        debugPrint('[CenShare TX] direct /pair error: $e');
+      } finally {
+        client.close(force: true);
+      }
+    }
+    return null;
+  }
+
   /// 直连握手：向对方 :53317/offer 发元信息，返回 true=接受，false=拒绝，null=不可达/失败。
   Future<bool?> _sendDirectOffer(
       HttpClient client, DeviceAddress address, TransferFileMeta meta) async {

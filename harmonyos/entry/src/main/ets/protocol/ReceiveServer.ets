@@ -62,6 +62,19 @@ interface OfferResult {
   error?: string;
 }
 
+interface DirectPairJson {
+  fromDeviceId?: string;
+  fromDeviceName?: string;
+  code?: string;
+}
+
+interface DirectPairResult {
+  ok: boolean;
+  accepted?: boolean;
+  deviceId?: string;
+  error?: string;
+}
+
 interface IncomingTransfer {
   meta: FileMeta;
   tmpPath: string;
@@ -72,12 +85,14 @@ interface IncomingTransfer {
 }
 
 export type DirectOfferHandler = (meta: FileMeta, fromDeviceId: string, fromDeviceName: string) => Promise<boolean>;
+export type DirectPairHandler = (fromDeviceId: string, fromDeviceName: string, code: string) => Promise<boolean>;
 
 export class ReceiveServer {
   private server: socket.TCPSocketServer | null = null;
   private transfers: Map<string, IncomingTransfer> = new Map();
   private callbacks: ReceiveCallbacks = {};
   private directOfferHandler: DirectOfferHandler | null = null;
+  private directPairHandler: DirectPairHandler | null = null;
   private downloadDir = '';
 
   constructor(downloadDir: string) {
@@ -95,6 +110,10 @@ export class ReceiveServer {
 
   setDirectOfferHandler(handler: DirectOfferHandler): void {
     this.directOfferHandler = handler;
+  }
+
+  setDirectPairHandler(handler: DirectPairHandler): void {
+    this.directPairHandler = handler;
   }
 
   private ensureDownloadDir(): void {
@@ -237,6 +256,14 @@ export class ReceiveServer {
       return true;
     }
 
+    if (method === 'POST' && path === '/pair') {
+      const decoder = util.TextDecoder.create('utf-8');
+      const text = decoder.decodeToString(body);
+      const pairRes = await this.handlePair(text);
+      await this.sendJson(client, pairRes.ok ? 200 : 400, JSON.stringify(pairRes));
+      return true;
+    }
+
     if (method === 'POST' && path === '/offer') {
       const decoder = util.TextDecoder.create('utf-8');
       const text = decoder.decodeToString(body);
@@ -271,6 +298,30 @@ export class ReceiveServer {
     packet.set(bodyBytes, headerBytes.byteLength);
     await client.send({ data: packet.buffer });
     await client.close();
+  }
+
+  private async handlePair(jsonText: string): Promise<DirectPairResult> {
+    let parsed: DirectPairJson;
+    try {
+      parsed = JSON.parse(jsonText) as DirectPairJson;
+    } catch {
+      return { ok: false, error: 'bad_json' };
+    }
+    const fromDeviceId = parsed.fromDeviceId ?? '';
+    const fromDeviceName = parsed.fromDeviceName || '未知设备';
+    const code = parsed.code ?? '';
+    if (!fromDeviceId || !code) {
+      return { ok: false, error: 'invalid_pair' };
+    }
+    let accepted = false;
+    if (this.directPairHandler) {
+      accepted = await this.directPairHandler(fromDeviceId, fromDeviceName, code);
+    }
+    return {
+      ok: true,
+      accepted: accepted,
+      deviceId: accepted ? getDeviceId() : undefined
+    };
   }
 
   private async handleOffer(jsonText: string): Promise<OfferResult> {

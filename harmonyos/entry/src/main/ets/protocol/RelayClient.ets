@@ -97,13 +97,22 @@ export class RelayClient {
     this.connected = false;
   }
 
-  /** 连接用的 WS 地址：口令非空时以 ?token= 带上；口令为空时原样返回。 */
+  /** 连接用的 WS 地址：自动将 https/http 转为 wss/ws 并补 /ws；口令非空时以 ?token= 带上。 */
   private authUrl(): string {
-    if (!this.relayToken) {
-      return this.relayUrl;
+    let base = this.relayUrl.trim().replace(/\/+$/, '');
+    if (base.startsWith('https://')) {
+      base = 'wss://' + base.slice('https://'.length);
+    } else if (base.startsWith('http://')) {
+      base = 'ws://' + base.slice('http://'.length);
     }
-    const sep = this.relayUrl.includes('?') ? '&' : '?';
-    return `${this.relayUrl}${sep}token=${encodeURIComponent(this.relayToken)}`;
+    if (!base.endsWith('/ws')) {
+      base = `${base}/ws`;
+    }
+    if (!this.relayToken) {
+      return base;
+    }
+    const sep = base.includes('?') ? '&' : '?';
+    return `${base}${sep}token=${encodeURIComponent(this.relayToken)}`;
   }
 
   private send(msg: SignalMessage): void {

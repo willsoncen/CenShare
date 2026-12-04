@@ -43,6 +43,10 @@ class ReceiveServer {
   /// 直连（局域网 / Tailscale，无 Relay）收到 POST /offer 时的确认回调。
   Future<bool> Function(TransferOffer offer)? onDirectOffer;
 
+  /// 直连（局域网 / Tailscale，无 Relay）收到 POST /pair 时的确认回调。
+  Future<bool> Function(String fromDeviceId, String fromDeviceName, String code)?
+      onDirectPair;
+
   /// 文件完整接收成功后通知 UI（弹通知 / 刷新历史）。
   void Function(HistoryEntry entry)? onFileReceived;
 
@@ -107,6 +111,8 @@ class ReceiveServer {
           'osVersion': 'Windows 11',
           'appVersion': '1.0.0',
         });
+      } else if (request.method == 'POST' && request.uri.path == '/pair') {
+        await _handlePair(request);
       } else if (request.method == 'POST' && request.uri.path == '/offer') {
         await _handleOffer(request);
       } else if (request.method == 'POST' &&
@@ -126,6 +132,28 @@ class ReceiveServer {
         await request.response.close();
       } catch (_) {}
     }
+  }
+
+  Future<void> _handlePair(HttpRequest request) async {
+    final bodyStr = await utf8.decoder.bind(request).join();
+    final json = jsonDecode(bodyStr) as Map<String, dynamic>;
+    final fromDeviceId = json['fromDeviceId'] as String? ?? '';
+    final fromDeviceName = json['fromDeviceName'] as String? ?? '未知设备';
+    final code = json['code'] as String? ?? '';
+    if (fromDeviceId.isEmpty || code.isEmpty) {
+      await _reply(request, 400, {'ok': false, 'error': 'invalid_pair'});
+      return;
+    }
+    var accepted = false;
+    if (onDirectPair != null) {
+      accepted = await onDirectPair!(fromDeviceId, fromDeviceName, code)
+          .timeout(const Duration(seconds: 65), onTimeout: () => false);
+    }
+    await _reply(request, 200, {
+      'ok': true,
+      'accepted': accepted,
+      if (accepted) 'deviceId': settings.deviceId,
+    });
   }
 
   Future<void> _handleOffer(HttpRequest request) async {

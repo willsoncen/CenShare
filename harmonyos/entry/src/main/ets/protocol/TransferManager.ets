@@ -61,6 +61,23 @@ interface DirectOfferResponse {
   accepted?: boolean;
 }
 
+interface DirectPairRequest {
+  fromDeviceId: string;
+  fromDeviceName: string;
+  code: string;
+}
+
+interface DirectPairResponse {
+  ok: boolean;
+  accepted?: boolean;
+  deviceId?: string;
+}
+
+interface DirectPairEndpoint {
+  url: string;
+  tsTarget: string;
+}
+
 export class TransferManager {
   private onProgress: ProgressHandler | null = null;
   private onTierChange: TierChangeHandler | null = null;
@@ -181,6 +198,58 @@ export class TransferManager {
       error: 'timeout',
       message: '直连与中转都失败，请检查网络或 Tailscale 是否正常'
     };
+  }
+
+  async sendDirectPair(target: DiscoveredDevice, code: string): Promise<string | null> {
+    const lanAddr = target.addresses.find((a: PeerAddress) => a.kind === 'lan');
+    const tsAddr = target.addresses.find((a: PeerAddress) => a.kind === 'tailscale');
+    const urls: DirectPairEndpoint[] = [];
+    if (lanAddr) {
+      urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}/pair`, tsTarget: '' });
+    }
+    if (tsAddr) {
+      const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
+      if (proxyPort > 0) {
+        urls.push({ url: `http://127.0.0.1:${proxyPort}/pair`, tsTarget: `${tsAddr.ip}:${tsAddr.port}` });
+      } else {
+        urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}/pair`, tsTarget: '' });
+      }
+    }
+    const body: DirectPairRequest = {
+      fromDeviceId: getDeviceId(),
+      fromDeviceName: getDeviceName(),
+      code: code
+    };
+    for (const item of urls) {
+      const req = http.createHttp();
+      try {
+        const headers: Record<string, string> = item.tsTarget
+          ? { 'Content-Type': 'application/json', 'X-Tsnet-Target': item.tsTarget }
+          : { 'Content-Type': 'application/json' };
+        const resp = await req.request(item.url, {
+          method: http.RequestMethod.POST,
+          header: headers,
+          extraData: JSON.stringify(body),
+          connectTimeout: DIRECT_TIMEOUT_MS,
+          readTimeout: 65000
+        });
+        if (resp.responseCode !== 200) {
+          continue;
+        }
+        const data = JSON.parse(resp.result as string) as DirectPairResponse;
+        if (data.ok && data.accepted === true) {
+          return data.deviceId || target.deviceId;
+        }
+        if (data.ok && data.accepted === false) {
+          return null;
+        }
+      } catch {
+        // try next tier
+      } finally {
+        req.destroy();
+      }
+    }
+    return null;
   }
 
   private async sendDirectOffer(offerUrl: string, meta: FileMeta, tsTarget: string): Promise<boolean | null> {

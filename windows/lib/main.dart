@@ -261,6 +261,7 @@ class _ShellState extends State<_Shell> {
     widget.relay.pairResultStream.listen(_onPairResult);
     widget.receiver.onFileReceived = _handleReceived;
     widget.receiver.onDirectOffer = _onDirectOffer;
+    widget.receiver.onDirectPair = _onDirectPair;
     widget.bridge.dropEvents.listen(_onDropEvent);
     WidgetsBinding.instance.addPostFrameCallback((_) => _applyMode());
   }
@@ -696,6 +697,57 @@ class _ShellState extends State<_Shell> {
     }
   }
 
+  Future<bool> _onDirectPair(
+      String fromDeviceId, String fromDeviceName, String code) async {
+    await _ensureFullMode();
+    if (!mounted) return false;
+    final ok = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: Text('$fromDeviceName 请求配对'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Text('请核对对方屏幕上的配对码是否一致：'),
+            const SizedBox(height: 16),
+            SelectableText(
+              code,
+              style: const TextStyle(
+                fontSize: 40,
+                fontWeight: FontWeight.bold,
+                letterSpacing: 8,
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text('一致就点确认配对，配对后双方互传无需再确认。'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('确认配对'),
+          ),
+        ],
+      ),
+    );
+    if (ok == true) {
+      await widget.settings.addTrustedDevice(fromDeviceId);
+      if (mounted) {
+        setState(() {});
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已与 $fromDeviceName 配对，现在可以收发文件了')),
+        );
+      }
+      return true;
+    }
+    return false;
+  }
+
   Future<void> _onPairResult(PairResult result) async {
     if (!mounted) return;
     if (result.ok) {
@@ -769,21 +821,38 @@ class _ShellState extends State<_Shell> {
     if (!mounted) return;
     final hasDirect = device.addresses.any(
         (a) => a.kind == AddressKind.lan || a.kind == AddressKind.tailscale);
-    final needsRelayPair = device.source == DeviceSource.relay || !hasDirect;
-    if (needsRelayPair &&
-        !widget.settings.isTrusted(device.deviceId) &&
-        !device.paired) {
-      // 未配对：记下这次待发送（设备 + 文件），直接发起配对；
-      // 配对码弹框由 pair_code 到达时自动弹（_onPairCode），
-      // 配对成功后 _onPairResult 自动把待发送的文件发出去。
+    if (!widget.settings.isTrusted(device.deviceId) && !device.paired) {
       _pendingSendDevice = device;
       _pendingSendFile = file;
       _pendingSendOnFileConsumed = onFileConsumed;
       _pairingTargetName = device.deviceName;
-      widget.relay.pairRequest(toDeviceName: device.deviceName);
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
-      );
+      if (widget.relay.connected && device.source == DeviceSource.relay) {
+        widget.relay.pairRequest(toDeviceName: device.deviceName);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
+        );
+      } else if (hasDirect) {
+        final code =
+            ((DateTime.now().microsecondsSinceEpoch % 900000) + 100000)
+                .toString();
+        unawaited(_onPairCode(code));
+        unawaited(() async {
+          final peerId = await widget.transfers
+              .sendDirectPair(target: device, code: code);
+          if (!mounted) return;
+          if (peerId != null) {
+            await _onPairResult(
+                PairResult(ok: true, pairedDeviceId: peerId));
+          } else {
+            await _onPairResult(const PairResult(ok: false, pairedDeviceId: ''));
+          }
+        }());
+      } else {
+        widget.relay.pairRequest(toDeviceName: device.deviceName);
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
+        );
+      }
       return;
     }
     onFileConsumed?.call();

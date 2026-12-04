@@ -234,6 +234,52 @@ class TransferManager(
         }
     }
 
+    /** 直连双向配对：向目标 :53317/pair 发 6 位码，返回对方 deviceId 表示确认，null 表示拒绝/失败 */
+    suspend fun sendDirectPair(
+        target: Device,
+        code: String,
+    ): String? = withContext(Dispatchers.IO) {
+        val reg = cn.cen.censhare.model.DeviceRegistry(context)
+        val payload = JSONObject().apply {
+            put("fromDeviceId", reg.deviceId)
+            put("fromDeviceName", reg.deviceName)
+            put("code", code)
+        }.toString()
+        val candidates = mutableListOf<Pair<cn.cen.censhare.model.DeviceAddress, OkHttpClient>>()
+        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.LAN }?.let {
+            candidates.add(it to directClient)
+        }
+        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE }?.let {
+            candidates.add(it to tailscaleClient())
+        }
+        for ((addr, client) in candidates) {
+            val pairUrl = "http://${addr.ip}:${addr.port}/pair"
+            val pairClient = client.newBuilder()
+                .readTimeout(65_000L, TimeUnit.MILLISECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(pairUrl)
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            try {
+                pairClient.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) continue
+                    val json = runCatching { JSONObject(resp.body?.string() ?: "") }.getOrNull() ?: continue
+                    if (json.optBoolean("ok", false) && json.optBoolean("accepted", false)) {
+                        val id = json.optString("deviceId").ifBlank { target.deviceId }
+                        return@withContext id
+                    }
+                    if (json.optBoolean("ok", false) && !json.optBoolean("accepted", false)) {
+                        return@withContext null
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "直连 /pair 失败 ($pairUrl): ${e.message}")
+            }
+        }
+        null
+    }
+
     /** 4 路并发分块 POST，chunkIndex 从 0 开始；任一块失败即整层失败（由上层降级） */
     private suspend fun sendChunks(
         stream: InputStream,

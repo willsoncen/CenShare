@@ -41,6 +41,36 @@ export default class EntryAbility extends UIAbility {
       this.promptIncomingOffer(meta.transferId, fromDeviceName, meta.fileName, meta.fileSize);
       return await decisionPromise;
     });
+    AppState.receiveServer?.setDirectPairHandler(async (fromDeviceId, fromDeviceName, code) => {
+      return await new Promise<boolean>((resolve) => {
+        const ui = AppState.uiContext;
+        if (!ui) {
+          resolve(false);
+          return;
+        }
+        const timer = setTimeout(() => resolve(false), 60000);
+        ui.getPromptAction().showDialog({
+          title: `${fromDeviceName} 请求配对`,
+          message: `请核对对方屏幕上的 6 位配对码是否一致：\n\n${code}\n\n一致就点确认配对，配对后双方互传无需再确认。`,
+          buttons: [
+            { text: '取消', color: '#888888' },
+            { text: '确认配对', color: '#0B5FFF' }
+          ]
+        }).then((res) => {
+          clearTimeout(timer);
+          const ok = res.index === 1;
+          if (ok) {
+            addPairedDevice(fromDeviceId);
+            AppState.discovery.refreshPairedFlags();
+            ui.getPromptAction().showToast({ message: '配对成功，以后可以直接发送' });
+          }
+          resolve(ok);
+        }).catch(() => {
+          clearTimeout(timer);
+          resolve(false);
+        });
+      });
+    });
     await AppState.receiveServer?.start();
     await AppState.discovery.startLanDiscovery();
     AppState.discovery.startTailscaleProbe();

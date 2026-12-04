@@ -205,6 +205,26 @@ class MainActivity : AppCompatActivity() {
                 }
             }
         }
+        app.receiverServer.onDirectPair = { fromDeviceId, fromDeviceName, code, respond ->
+            runOnUiThread {
+                if (!activityResumed || isFinishing) {
+                    respond(false)
+                } else {
+                    AlertDialog.Builder(this)
+                        .setTitle(R.string.pair_offer_title)
+                        .setMessage(getString(R.string.pair_offer_message, fromDeviceName, code))
+                        .setPositiveButton(R.string.pair_confirm) { _, _ ->
+                            app.registry.markPaired(fromDeviceId)
+                            app.discovery.notifyRegistryChanged()
+                            Toast.makeText(this, R.string.pair_success, Toast.LENGTH_SHORT).show()
+                            respond(true)
+                        }
+                        .setNegativeButton("取消") { _, _ -> respond(false) }
+                        .setCancelable(false)
+                        .show()
+                }
+            }
+        }
 
         // 启动前台接收服务 + 发现（Android 8+ 要求服务 5 秒内调 startForeground，
         // 用 startForegroundService 启动，普通 startService 在后台会被系统拒绝）
@@ -272,16 +292,26 @@ class MainActivity : AppCompatActivity() {
             it.kind == cn.cen.censhare.model.AddressKind.LAN ||
                 it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE
         }
-        val needsRelayPair = device.source == cn.cen.censhare.model.DiscoverySource.RELAY || !hasDirect
-        if (needsRelayPair && !Pairing.isPaired(app.registry, device) && app.relayClient.isConnected) {
+        if (!Pairing.isPaired(app.registry, device)) {
             AlertDialog.Builder(this)
                 .setTitle(device.deviceName)
                 .setMessage("这台设备还没配对。配对后才能直接发文件。")
                 .setPositiveButton("去配对") { _, _ ->
-                    // 记下待发送的设备：配对成功后自动打开文件选择器，不用再点一次
                     pendingPairDevice = device
-                    Pairing.requestPair(app.relayClient, device)
-                    Toast.makeText(this, R.string.pair_request_sent, Toast.LENGTH_LONG).show()
+                    if (app.relayClient.isConnected && device.source == cn.cen.censhare.model.DiscoverySource.RELAY) {
+                        Pairing.requestPair(app.relayClient, device)
+                        Toast.makeText(this, R.string.pair_request_sent, Toast.LENGTH_LONG).show()
+                    } else if (hasDirect) {
+                        val code = ((100000..999999).random()).toString()
+                        showPairCodeDialog(code)
+                        lifecycleScope.launch {
+                            val peerId = app.transferManager.sendDirectPair(device, code)
+                            onPairResult(peerId != null, peerId)
+                        }
+                    } else {
+                        Pairing.requestPair(app.relayClient, device)
+                        Toast.makeText(this, R.string.pair_request_sent, Toast.LENGTH_LONG).show()
+                    }
                 }
                 .setNegativeButton("取消", null)
                 .show()
