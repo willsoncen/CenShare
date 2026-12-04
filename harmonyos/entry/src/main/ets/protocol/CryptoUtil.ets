@@ -1,7 +1,5 @@
 /**
- * SHA-256 工具：整文件校验 + 分块校验。
- * HarmonyOS 用 @ohos.security.cryptoFramework 的 Md 算子。
- * 注意：ArkTS 没有 Node 的 crypto / Web Crypto，文件读取走 @ohos.file.fs。
+ * SHA-256 工具：全异步文件读取 + 复用缓冲区，绝不阻塞鸿蒙主 UI 线程。
  */
 import cryptoFramework from '@ohos.security.cryptoFramework';
 import fs from '@ohos.file.fs';
@@ -14,23 +12,28 @@ export async function sha256OfBytes(data: Uint8Array): Promise<string> {
 }
 
 export async function sha256OfFile(filePath: string): Promise<string> {
-  const file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
+  const file = await fs.open(filePath, fs.OpenMode.READ_ONLY);
   try {
-    const stat = fs.statSync(file.fd);
+    const stat = await fs.stat(file.fd);
     const md = cryptoFramework.createMd('SHA256');
-    const bufSize = 1024 * 1024;
+    const bufSize = 512 * 1024;
+    const sharedBuf = new ArrayBuffer(bufSize);
+    const sharedView = new Uint8Array(sharedBuf);
     let offset = 0;
     while (offset < stat.size) {
       const len = Math.min(bufSize, stat.size - offset);
-      const buf = new ArrayBuffer(len);
-      fs.readSync(file.fd, buf, { offset: offset, length: len });
-      await md.update({ data: new Uint8Array(buf) });
-      offset += len;
+      const readLen = await fs.read(file.fd, sharedBuf, { offset: offset, length: len });
+      if (readLen <= 0) {
+        break;
+      }
+      const slice = readLen === bufSize ? sharedView : sharedView.subarray(0, readLen);
+      await md.update({ data: slice });
+      offset += readLen;
     }
     const digest = await md.digest();
     return Array.from(digest.data).map((b: number) => b.toString(16).padStart(2, '0')).join('');
   } finally {
-    fs.closeSync(file);
+    await fs.close(file);
   }
 }
 

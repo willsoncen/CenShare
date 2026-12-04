@@ -85,6 +85,8 @@ export class DiscoveryManager {
   private tsProbeTimer: number = -1;
   private inForeground: boolean = true;
   private isProbing: boolean = false;
+  private lastEmitSignature: string = '';
+  private readonly textDecoder: util.TextDecoder = util.TextDecoder.create('utf-8');
 
   /** 前后台切换：退后台暂停主动轮询与组播广播以省电，回前台立即刷新 */
   setForeground(fg: boolean): void {
@@ -162,8 +164,7 @@ export class DiscoveryManager {
     }
     this.udpSocket.on('message', (data: socket.SocketMessageInfo) => {
       try {
-        const decoder = util.TextDecoder.create('utf-8');
-        const text = decoder.decodeToString(new Uint8Array(data.message));
+        const text = this.textDecoder.decodeToString(new Uint8Array(data.message));
         const pkt = JSON.parse(text) as AnnouncePacket;
         const peer: DeviceInfo | null = pkt.device
           ? pkt.device
@@ -196,7 +197,9 @@ export class DiscoveryManager {
         });
       }
     }, 8000);
-    this.announce();
+    this.announce().catch(() => {
+      // ignore
+    });
   }
 
   private getSelfId(): string {
@@ -244,7 +247,7 @@ export class DiscoveryManager {
 
   /** Relay 推来的在线列表（C 路） */
   mergeRelayDevices(devices: DeviceInfo[]): void {
-    devices.forEach((d: DeviceInfo) => this.upsert(d, 'relay'));
+    devices.forEach((d: DeviceInfo) => this.upsert(d, 'relay', false, true));
     this.emit();
   }
 
@@ -256,7 +259,7 @@ export class DiscoveryManager {
       d.bestTier = 'tailscale';
       d.online = true; // 手动设备默认显示在线，实际可达性由发送时三层尝试决定
       d.paired = paired.includes(d.deviceId);
-      this.upsert(d, 'tailscale', true);
+      this.upsert(d, 'tailscale', true, true);
     });
     this.emit();
   }
@@ -285,7 +288,7 @@ export class DiscoveryManager {
     // 已覆盖跨网保底，自动扫描列为 Phase 2 完善点（见 README）。
   }
 
-  private upsert(device: DeviceInfo, source: 'lan' | 'tailscale' | 'relay', force = false): void {
+  private upsert(device: DeviceInfo, source: 'lan' | 'tailscale' | 'relay', force = false, silent = false): void {
     const existing = this.devices.get(device.deviceId);
     const paired = getPairedDeviceIds().includes(device.deviceId);
     const bestTier = source === 'lan' ? 'lan' : source === 'tailscale' ? 'tailscale' : 'relay';
@@ -324,14 +327,16 @@ export class DiscoveryManager {
       existing.lastSeenMs = Date.now();
       existing.online = true;
     }
-    this.emit();
+    if (!silent) {
+      this.emit();
+    }
   }
 
   /** 30 秒无更新视为离线（与 Relay 规则一致） */
   sweepOffline(): void {
     const now = Date.now();
     let changed = false;
-    this.devices.forEach((d: DiscoveredDevice, id: string) => {
+    this.devices.forEach((d: DiscoveredDevice) => {
       if (d.online && now - (d.lastSeenMs ?? now) > 30000 && !d.manual) {
         d.online = false;
         changed = true;
@@ -347,11 +352,23 @@ export class DiscoveryManager {
     this.devices.forEach((d: DiscoveredDevice) => {
       d.paired = paired.includes(d.deviceId);
     });
-    this.emit();
+    this.emit(true);
   }
 
-  private emit(): void {
+  private computeSignature(list: DiscoveredDevice[]): string {
+    return list.map((d: DiscoveredDevice) => {
+      const addrs = d.addresses.map((a: PeerAddress) => `${a.kind}:${a.ip}:${a.port}`).sort().join(',');
+      return `${d.deviceId}|${d.deviceName}|${d.platform}|${d.model}|${d.source}|${d.online ? 1 : 0}|${d.paired ? 1 : 0}|${addrs}`;
+    }).join(';');
+  }
+
+  private emit(force = false): void {
     const list = this.getDevices();
+    const sig = this.computeSignature(list);
+    if (!force && sig === this.lastEmitSignature) {
+      return;
+    }
+    this.lastEmitSignature = sig;
     this.handlers.forEach((h: DeviceListHandler) => h(list));
   }
 
@@ -440,7 +457,7 @@ export class DiscoveryManager {
             appVersion: info.appVersion ?? '1.0.0',
             addresses: [{ kind: 'tailscale', ip: ip, port: TRANSFER_PORT }]
           };
-          this.upsert(peerDevice, 'tailscale');
+          this.upsert(peerDevice, 'tailscale', false, true);
         } catch {
           // peer not running CenShare
         } finally {
@@ -448,6 +465,7 @@ export class DiscoveryManager {
         }
       });
       await Promise.all(tasks);
+      this.emit();
     } finally {
       this.isProbing = false;
     }

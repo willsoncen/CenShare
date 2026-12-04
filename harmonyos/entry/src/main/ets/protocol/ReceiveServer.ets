@@ -96,6 +96,7 @@ interface IncomingTransfer {
   token: string;
   fromDeviceName: string;
   finalizing: boolean;
+  lastProgressEmitMs: number;
 }
 
 export type DirectOfferHandler = (meta: FileMeta, fromDeviceId: string, fromDeviceName: string) => Promise<boolean>;
@@ -112,6 +113,9 @@ export class ReceiveServer {
   private directClipboardHandler: DirectClipboardHandler | null = null;
   private directUnpairHandler: DirectUnpairHandler | null = null;
   private downloadDir = '';
+  private dirEnsured = false;
+  private readonly textDecoder: util.TextDecoder = util.TextDecoder.create('utf-8');
+  private readonly textEncoder: util.TextEncoder = new util.TextEncoder();
 
   constructor(downloadDir: string) {
     this.downloadDir = downloadDir; // 如 context.filesDir + '/Download/CenShare'
@@ -123,6 +127,15 @@ export class ReceiveServer {
       onDirectOffer: cb.onDirectOffer ?? this.callbacks.onDirectOffer,
       onChunk: cb.onChunk ?? this.callbacks.onChunk,
       onComplete: cb.onComplete ?? this.callbacks.onComplete
+    };
+  }
+
+  clearPageCallbacks(): void {
+    this.callbacks = {
+      onOffer: this.callbacks.onOffer,
+      onDirectOffer: this.callbacks.onDirectOffer,
+      onChunk: undefined,
+      onComplete: undefined
     };
   }
 
@@ -142,23 +155,31 @@ export class ReceiveServer {
     this.directUnpairHandler = handler;
   }
 
-  private ensureDownloadDir(): void {
+  private async ensureDownloadDir(): Promise<void> {
+    if (this.dirEnsured) {
+      return;
+    }
     try {
-      if (!fs.accessSync(this.downloadDir)) {
-        fs.mkdirSync(this.downloadDir, true);
+      const exists = await fs.access(this.downloadDir);
+      if (!exists) {
+        await fs.mkdir(this.downloadDir, true);
       }
+      this.dirEnsured = true;
     } catch {
       try {
-        fs.mkdirSync(this.downloadDir, true);
+        await fs.mkdir(this.downloadDir, true);
+        this.dirEnsured = true;
       } catch {
-        // ignore if already exists
+        this.dirEnsured = true;
       }
     }
   }
 
   /** 注册本次传输的 Token（Relay 或直连 /offer 登记） */
   registerTransfer(meta: FileMeta, token: string, fromDeviceName: string = ''): void {
-    this.ensureDownloadDir();
+    this.ensureDownloadDir().catch(() => {
+      // ignore
+    });
     const tmpPath = `${this.downloadDir}/.tmp-${meta.transferId}`;
     this.transfers.set(meta.transferId, {
       meta: meta,
@@ -167,12 +188,13 @@ export class ReceiveServer {
       receivedBytes: 0,
       token: token,
       fromDeviceName: fromDeviceName,
-      finalizing: false
+      finalizing: false,
+      lastProgressEmitMs: 0
     });
   }
 
   async start(): Promise<void> {
-    this.ensureDownloadDir();
+    await this.ensureDownloadDir();
     this.server = socket.constructTCPSocketServerInstance();
     await this.server.listen({ address: '0.0.0.0', port: TRANSFER_PORT, family: 1 });
     this.server.on('connect', (client: socket.TCPSocketConnection) => {
@@ -221,10 +243,13 @@ export class ReceiveServer {
           let ready = false;
           let full: Uint8Array | null = null;
           if (isChunked) {
-            full = this.mergeChunks(chunks, totalBytes);
-            chunks.length = 0;
-            chunks.push(full);
-            ready = this.isChunkedComplete(full.subarray(headerEnd + 4));
+            // O(1) 检查尾部是否为 \r\n\r\n，避免每收到一个 TCP 包就全量拷贝与重复解析 chunked
+            if (totalBytes >= headerEnd + 9 && this.endsWithDoubleCrlf(chunks)) {
+              full = this.mergeChunks(chunks, totalBytes);
+              chunks.length = 0;
+              chunks.push(full);
+              ready = this.isChunkedComplete(full.subarray(headerEnd + 4));
+            }
           } else if (expectedTotal >= 0 && totalBytes >= expectedTotal) {
             full = this.mergeChunks(chunks, totalBytes);
             ready = true;
@@ -256,6 +281,20 @@ export class ReceiveServer {
     // 注意：本 SDK 的 TCPSocketServer 没有 close() 方法；丢弃引用，
     // 监听随 Ability 销毁 / 进程退出而释放。
     this.server = null;
+  }
+
+  /** O(1) 读取分片尾部最后 4 字节，判断是否以 \r\n\r\n 结尾 */
+  private endsWithDoubleCrlf(chunks: Uint8Array[]): boolean {
+    const tail: number[] = [0, 0, 0, 0];
+    let needed = 4;
+    for (let i = chunks.length - 1; i >= 0 && needed > 0; i--) {
+      const c = chunks[i];
+      for (let j = c.byteLength - 1; j >= 0 && needed > 0; j--) {
+        needed--;
+        tail[needed] = c[j];
+      }
+    }
+    return needed === 0 && tail[0] === 13 && tail[1] === 10 && tail[2] === 13 && tail[3] === 10;
   }
 
   private isChunkedComplete(rawBody: Uint8Array): boolean {
@@ -292,7 +331,7 @@ export class ReceiveServer {
       if (pos + chunkLen + 2 > rawBody.byteLength) {
         return null;
       }
-      outParts.push(rawBody.slice(pos, pos + chunkLen));
+      outParts.push(rawBody.subarray(pos, pos + chunkLen));
       total += chunkLen;
       pos += chunkLen + 2;
     }
@@ -316,8 +355,7 @@ export class ReceiveServer {
   }
 
   private decodeAscii(bytes: Uint8Array): string {
-    const decoder = util.TextDecoder.create('utf-8');
-    return decoder.decodeToString(bytes);
+    return this.textDecoder.decodeToString(bytes);
   }
 
   private async tryHandleRequest(
@@ -347,7 +385,7 @@ export class ReceiveServer {
       if (bytes.byteLength < bodyStart + contentLength) {
         return false; // 体还没收全
       }
-      body = bytes.slice(bodyStart, bodyStart + contentLength);
+      body = bytes.subarray(bodyStart, bodyStart + contentLength);
     }
 
     if (method === 'GET' && path === '/identify') {
@@ -364,32 +402,28 @@ export class ReceiveServer {
     }
 
     if (method === 'POST' && path === '/pair') {
-      const decoder = util.TextDecoder.create('utf-8');
-      const text = decoder.decodeToString(body);
+      const text = this.decodeAscii(body);
       const pairRes = await this.handlePair(text);
       await this.sendJson(client, pairRes.ok ? 200 : 400, JSON.stringify(pairRes));
       return true;
     }
 
     if (method === 'POST' && path === '/unpair') {
-      const decoder = util.TextDecoder.create('utf-8');
-      const text = decoder.decodeToString(body);
+      const text = this.decodeAscii(body);
       const unpairRes = this.handleUnpair(text);
       await this.sendJson(client, unpairRes.ok ? 200 : 400, JSON.stringify(unpairRes));
       return true;
     }
 
     if (method === 'POST' && path === '/clipboard') {
-      const decoder = util.TextDecoder.create('utf-8');
-      const text = decoder.decodeToString(body);
+      const text = this.decodeAscii(body);
       const cbRes = await this.handleClipboard(text);
       await this.sendJson(client, cbRes.ok ? 200 : 400, JSON.stringify(cbRes));
       return true;
     }
 
     if (method === 'POST' && path === '/offer') {
-      const decoder = util.TextDecoder.create('utf-8');
-      const text = decoder.decodeToString(body);
+      const text = this.decodeAscii(body);
       const offerRes = await this.handleOffer(text);
       await this.sendJson(client, offerRes.ok ? 200 : 400, JSON.stringify(offerRes));
       return true;
@@ -411,15 +445,15 @@ export class ReceiveServer {
   }
 
   private async sendJson(client: socket.TCPSocketConnection, status: number, jsonBody: string): Promise<void> {
-    const encoder = new util.TextEncoder();
-    const bodyBytes = encoder.encodeInto(jsonBody);
+    const bodyBytes = this.textEncoder.encodeInto(jsonBody);
     const statusText = status === 200 ? 'OK' : status === 404 ? 'Not Found' : 'Bad Request';
     const respHeader = `HTTP/1.1 ${status} ${statusText}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${bodyBytes.byteLength}\r\nConnection: close\r\n\r\n`;
-    const headerBytes = encoder.encodeInto(respHeader);
-    const packet = new Uint8Array(headerBytes.byteLength + bodyBytes.byteLength);
+    const headerBytes = this.textEncoder.encodeInto(respHeader);
+    const rawBuf = new ArrayBuffer(headerBytes.byteLength + bodyBytes.byteLength);
+    const packet = new Uint8Array(rawBuf);
     packet.set(headerBytes, 0);
     packet.set(bodyBytes, headerBytes.byteLength);
-    await client.send({ data: packet.buffer });
+    await client.send({ data: rawBuf });
     // 略等内核把响应包刷入回环/网卡再关闭连接，避免 tsnet 入站转发收到提前 RST
     setTimeout(() => {
       client.close().catch(() => {
@@ -589,22 +623,27 @@ export class ReceiveServer {
     if (t.receivedChunks.has(chunkIndex)) {
       return { ok: true, chunkIndex: chunkIndex, receivedBytes: t.receivedBytes };
     }
-    this.ensureDownloadDir();
-    // 追加写临时文件（按 chunkIndex 定位写，避免乱序）
-    const file = fs.openSync(t.tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
+    await this.ensureDownloadDir();
+    // 全异步按 chunkIndex 偏移写临时文件，不阻塞 UI 主线程
+    const writeBuf = new ArrayBuffer(body.byteLength);
+    new Uint8Array(writeBuf).set(body);
+    const file = await fs.open(t.tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
     try {
-      const writeBuf = body.byteOffset === 0 && body.byteLength === body.buffer.byteLength
-        ? (body.buffer as ArrayBuffer)
-        : body.slice().buffer;
-      fs.writeSync(file.fd, writeBuf, { offset: chunkIndex * CHUNK_SIZE, length: body.byteLength });
+      await fs.write(file.fd, writeBuf, { offset: chunkIndex * CHUNK_SIZE, length: body.byteLength });
     } finally {
-      fs.closeSync(file);
+      await fs.close(file);
     }
     t.receivedChunks.add(chunkIndex);
     t.receivedBytes += body.byteLength;
-    this.callbacks.onChunk?.(transferId, t.receivedBytes, t.meta.fileSize);
 
-    if (t.receivedChunks.size >= t.meta.chunkCount && !t.finalizing) {
+    const now = Date.now();
+    const isLast = t.receivedChunks.size >= t.meta.chunkCount;
+    if (isLast || now - t.lastProgressEmitMs >= 100) {
+      t.lastProgressEmitMs = now;
+      this.callbacks.onChunk?.(transferId, t.receivedBytes, t.meta.fileSize);
+    }
+
+    if (isLast && !t.finalizing) {
       t.finalizing = true;
       const ok = await this.finalize(t);
       this.transfers.delete(transferId);
@@ -618,7 +657,7 @@ export class ReceiveServer {
       const actual = await sha256OfFile(t.tmpPath);
       if (actual.toLowerCase() !== t.meta.sha256.toLowerCase()) {
         try {
-          fs.unlinkSync(t.tmpPath);
+          await fs.unlink(t.tmpPath);
         } catch {
           // ignore
         }
@@ -626,13 +665,13 @@ export class ReceiveServer {
         return false;
       }
     }
-    const savedPath = this.uniquePath(`${this.downloadDir}/${t.meta.fileName}`);
+    const savedPath = await this.uniquePath(`${this.downloadDir}/${t.meta.fileName}`);
     try {
-      fs.moveFileSync(t.tmpPath, savedPath);
+      await fs.moveFile(t.tmpPath, savedPath);
     } catch {
-      fs.copyFileSync(t.tmpPath, savedPath);
+      await fs.copyFile(t.tmpPath, savedPath);
       try {
-        fs.unlinkSync(t.tmpPath);
+        await fs.unlink(t.tmpPath);
       } catch {
         // ignore
       }
@@ -651,15 +690,15 @@ export class ReceiveServer {
     return true;
   }
 
-  private uniquePath(path: string): string {
-    if (!fs.accessSync(path)) {
+  private async uniquePath(path: string): Promise<string> {
+    if (!(await fs.access(path))) {
       return path;
     }
     const dot = path.lastIndexOf('.');
     const base = dot > 0 ? path.slice(0, dot) : path;
     const ext = dot > 0 ? path.slice(dot) : '';
     let i = 1;
-    while (fs.accessSync(`${base}(${i})${ext}`)) {
+    while (await fs.access(`${base}(${i})${ext}`)) {
       i++;
     }
     return `${base}(${i})${ext}`;

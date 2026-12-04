@@ -44,6 +44,8 @@ export class TsnetBridge {
 
   private context: common.Context | null = null;
   private pollTimer: number = -1;
+  private pollIntervalMs: number = 1500;
+  private inForeground: boolean = true;
   private listeners: TsnetListener[] = [];
   latestStatus: TsnetStatus = { state: 'stopped' };
 
@@ -54,6 +56,21 @@ export class TsnetBridge {
 
   setContext(context: common.Context): void {
     this.context = context;
+  }
+
+  setForeground(fg: boolean): void {
+    if (this.inForeground === fg) {
+      return;
+    }
+    this.inForeground = fg;
+    if (fg) {
+      if (this.latestStatus.state !== 'stopped') {
+        this.pollOnce();
+        this.schedulePolling(this.latestStatus.state === 'connected' ? 10000 : 1500);
+      }
+    } else {
+      this.stopPolling();
+    }
   }
 
   addListener(l: TsnetListener): void {
@@ -171,11 +188,23 @@ export class TsnetBridge {
   }
 
   private startPolling(): void {
-    this.stopPolling();
     this.pollOnce();
+    if (this.inForeground) {
+      this.schedulePolling(this.latestStatus.state === 'connected' ? 10000 : 1500);
+    }
+  }
+
+  private schedulePolling(intervalMs: number): void {
+    if (this.pollTimer >= 0 && this.pollIntervalMs === intervalMs) {
+      return;
+    }
+    this.stopPolling();
+    this.pollIntervalMs = intervalMs;
     this.pollTimer = setInterval(() => {
-      this.pollOnce();
-    }, 1500);
+      if (this.inForeground) {
+        this.pollOnce();
+      }
+    }, intervalMs);
   }
 
   private stopPolling(): void {
@@ -196,10 +225,13 @@ export class TsnetBridge {
         next.authUrl !== this.latestStatus.authUrl ||
         next.error !== this.latestStatus.error;
       this.latestStatus = next;
-      if (next.state === 'connected' && next.ip) {
-        setTailscaleIp(next.ip);
-      }
       if (changed) {
+        if (next.state === 'connected' && next.ip) {
+          setTailscaleIp(next.ip);
+        }
+        if (this.inForeground) {
+          this.schedulePolling(next.state === 'connected' ? 10000 : 1500);
+        }
         this.emit();
       }
     } catch {

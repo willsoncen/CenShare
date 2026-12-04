@@ -1,13 +1,10 @@
 /**
- * 本机设备身份与本地持久化。
+ * 本机设备身份与本地持久化（带内存写穿缓存，避免高频热路径重复 Sync 读盘与 JSON.parse 导致 UI 卡顿）。
  * deviceId 为 UUID v4，首次生成后保存在 Preferences 里，不变。
- * 配对过的设备、手动添加的 Tailscale 收藏设备、传输历史都存在本地，
- * 不上传 Relay（Relay 只做内存注册表，重启即清空）。
  */
 import preferences from '@ohos.data.preferences';
 import common from '@ohos.app.ability.common';
-import { DeviceInfo, DiscoveredDevice, PeerAddress, TransferHistoryItem } from './Types';
-import { PROTOCOL_VERSION } from './Types';
+import { DeviceInfo, DiscoveredDevice, PeerAddress, TransferHistoryItem, PROTOCOL_VERSION } from './Types';
 import deviceInfo from '@ohos.deviceInfo';
 
 const STORE_NAME = 'censhare';
@@ -25,16 +22,45 @@ const KEY_PAIRED_DEVICES = 'pairedDevices';
 const KEY_HISTORY = 'history';
 
 let store: preferences.Preferences | null = null;
+let flushTimer: number = -1;
 
-export async function initStore(context: common.Context): Promise<void> {
-  if (store) {
+// 内存缓存：initStore 时加载一次，读取 O(1) 零 I/O，写入先更新内存再防抖异步刷盘
+let cDeviceId: string = '';
+let cDeviceName: string = '';
+let cRelayUrl: string = '';
+let cRelayToken: string = '';
+let cTailscaleIp: string = '';
+let cTailscaleEnabled: boolean = true;
+let cTailscaleAuthKey: string = '';
+let cTailscaleControlUrl: string = '';
+let cTrustedAutoReceive: boolean = true;
+let cManualDevices: DiscoveredDevice[] = [];
+let cPairedDeviceIds: string[] = [];
+let cHistory: TransferHistoryItem[] = [];
+
+function scheduleFlush(): void {
+  if (!store) {
     return;
   }
-  store = await preferences.getPreferences(context, STORE_NAME);
+  if (flushTimer >= 0) {
+    clearTimeout(flushTimer);
+  }
+  flushTimer = setTimeout(() => {
+    flushTimer = -1;
+    store?.flush().catch(() => {
+      // ignore flush error
+    });
+  }, 200);
+}
+
+function defaultDeviceName(): string {
+  if (deviceInfo.deviceType === 'tablet') {
+    return deviceInfo.marketName || 'MatePad';
+  }
+  return deviceInfo.marketName || 'nova 14 Pro';
 }
 
 function uuidV4(): string {
-  // HarmonyOS 没有 crypto.randomUUID() 的稳定等价物时，用时间戳 + 随机数拼 UUID v4 格式。
   const hex = (n: number): string => {
     let s = '';
     for (let i = 0; i < n; i++) {
@@ -45,168 +71,204 @@ function uuidV4(): string {
   return `${hex(8)}-${hex(4)}-4${hex(3)}-${['8', '9', 'a', 'b'][Math.floor(Math.random() * 4)]}${hex(3)}-${hex(12)}`;
 }
 
-export function getDeviceId(): string {
-  let id = store?.getSync(KEY_DEVICE_ID, '') as string;
-  if (!id) {
-    id = uuidV4();
-    store?.putSync(KEY_DEVICE_ID, id);
-    store?.flush();
+export async function initStore(context: common.Context): Promise<void> {
+  if (store) {
+    return;
   }
-  return id;
+  store = await preferences.getPreferences(context, STORE_NAME);
+
+  cDeviceId = (await store.get(KEY_DEVICE_ID, '')) as string;
+  if (!cDeviceId) {
+    cDeviceId = uuidV4();
+    await store.put(KEY_DEVICE_ID, cDeviceId);
+    scheduleFlush();
+  }
+  cDeviceName = ((await store.get(KEY_DEVICE_NAME, '')) as string) || defaultDeviceName();
+  cRelayUrl = ((await store.get(KEY_RELAY_URL, '')) as string) || DEFAULT_RELAY_WS_URL;
+  cRelayToken = ((await store.get(KEY_RELAY_TOKEN, '')) as string) || '';
+  cTailscaleIp = ((await store.get(KEY_TAILSCALE_IP, '')) as string) || '';
+  cTailscaleEnabled = ((await store.get(KEY_TAILSCALE_ENABLED, true)) as boolean) ?? true;
+  cTailscaleAuthKey = ((await store.get(KEY_TAILSCALE_AUTH_KEY, '')) as string) || '';
+  cTailscaleControlUrl = ((await store.get(KEY_TAILSCALE_CONTROL_URL, '')) as string) || '';
+  cTrustedAutoReceive = ((await store.get(KEY_TRUSTED_AUTO_RECEIVE, true)) as boolean) ?? true;
+
+  try {
+    cManualDevices = JSON.parse(((await store.get(KEY_MANUAL_DEVICES, '[]')) as string) || '[]') as DiscoveredDevice[];
+  } catch {
+    cManualDevices = [];
+  }
+  try {
+    cPairedDeviceIds = JSON.parse(((await store.get(KEY_PAIRED_DEVICES, '[]')) as string) || '[]') as string[];
+  } catch {
+    cPairedDeviceIds = [];
+  }
+  try {
+    cHistory = JSON.parse(((await store.get(KEY_HISTORY, '[]')) as string) || '[]') as TransferHistoryItem[];
+  } catch {
+    cHistory = [];
+  }
+}
+
+export function getDeviceId(): string {
+  if (!cDeviceId) {
+    cDeviceId = uuidV4();
+    store?.putSync(KEY_DEVICE_ID, cDeviceId);
+    scheduleFlush();
+  }
+  return cDeviceId;
 }
 
 export function getDeviceName(): string {
-  const saved = store?.getSync(KEY_DEVICE_NAME, '') as string;
-  if (saved) {
-    return saved;
-  }
-  if (deviceInfo.deviceType === 'tablet') {
-    return deviceInfo.marketName || 'MatePad';
-  }
-  return deviceInfo.marketName || 'nova 14 Pro';
+  return cDeviceName || defaultDeviceName();
 }
 
 export function setDeviceName(name: string): void {
+  if (cDeviceName === name) {
+    return;
+  }
+  cDeviceName = name;
   store?.putSync(KEY_DEVICE_NAME, name);
-  store?.flush();
+  scheduleFlush();
 }
 
-/** 默认中转：缺省为空串，用户在设置里自己填（存在本机 Preferences 里），不写死真实地址，也不用占位地址当缺省值 */
 export const DEFAULT_RELAY_WS_URL = '';
 export const DEFAULT_RELAY_HTTP_URL = '';
 
 export function getRelayUrl(): string {
-  // 缺省为空串；用户在设置里填后才有值，未填时 Relay 不连接。
-  return (store?.getSync(KEY_RELAY_URL, '') as string) || DEFAULT_RELAY_WS_URL;
+  return cRelayUrl;
 }
 
 export function getRelayHttpUrl(): string {
-  // 由 WS 地址推导：wss://host/ws → https://host（与用户填的地址保持一致）。
   return getRelayUrl().replace('wss://', 'https://').replace('ws://', 'http://').replace(/\/ws$/, '');
 }
 
 export function setRelayUrl(url: string): void {
+  if (cRelayUrl === url) {
+    return;
+  }
+  cRelayUrl = url;
   store?.putSync(KEY_RELAY_URL, url);
-  store?.flush();
+  scheduleFlush();
 }
 
-/**
- * 中转口令（防蹭用）：只存在本机 Preferences 里，用户在设置页填，
- * 代码里不写死。缺省为空，表示不带口令连接。
- */
 export function getRelayToken(): string {
-  return (store?.getSync(KEY_RELAY_TOKEN, '') as string) || '';
+  return cRelayToken;
 }
 
 export function setRelayToken(token: string): void {
+  if (cRelayToken === token) {
+    return;
+  }
+  cRelayToken = token;
   store?.putSync(KEY_RELAY_TOKEN, token);
-  store?.flush();
+  scheduleFlush();
 }
 
-/**
- * 本机 Tailscale IP（100.x）。
- * HarmonyOS 上 Tailscale 由 ClashBox 出站提供，应用无法直接读取 ClashBox 的
- * Tailscale 接口地址，因此默认由用户在设置里填一次；以后若 ClashBox 暴露
- * 本地查询接口，可在此改为自动读取。
- */
 export function getTailscaleIp(): string {
-  return (store?.getSync(KEY_TAILSCALE_IP, '') as string) || '';
+  return cTailscaleIp;
 }
 
 export function setTailscaleIp(ip: string): void {
+  if (cTailscaleIp === ip) {
+    return;
+  }
+  cTailscaleIp = ip;
   store?.putSync(KEY_TAILSCALE_IP, ip);
-  store?.flush();
+  scheduleFlush();
 }
 
 export function getTailscaleEnabled(): boolean {
-  return (store?.getSync(KEY_TAILSCALE_ENABLED, true) as boolean) ?? true;
+  return cTailscaleEnabled;
 }
 
 export function setTailscaleEnabled(v: boolean): void {
+  if (cTailscaleEnabled === v) {
+    return;
+  }
+  cTailscaleEnabled = v;
   store?.putSync(KEY_TAILSCALE_ENABLED, v);
-  store?.flush();
+  scheduleFlush();
 }
 
 export function getTailscaleAuthKey(): string {
-  return (store?.getSync(KEY_TAILSCALE_AUTH_KEY, '') as string) || '';
+  return cTailscaleAuthKey;
 }
 
 export function setTailscaleAuthKey(key: string): void {
-  store?.putSync(KEY_TAILSCALE_AUTH_KEY, key.trim());
-  store?.flush();
+  const trimmed = key.trim();
+  if (cTailscaleAuthKey === trimmed) {
+    return;
+  }
+  cTailscaleAuthKey = trimmed;
+  store?.putSync(KEY_TAILSCALE_AUTH_KEY, trimmed);
+  scheduleFlush();
 }
 
 export function getTailscaleControlUrl(): string {
-  return (store?.getSync(KEY_TAILSCALE_CONTROL_URL, '') as string) || '';
+  return cTailscaleControlUrl;
 }
 
 export function setTailscaleControlUrl(url: string): void {
-  store?.putSync(KEY_TAILSCALE_CONTROL_URL, url.trim());
-  store?.flush();
+  const trimmed = url.trim();
+  if (cTailscaleControlUrl === trimmed) {
+    return;
+  }
+  cTailscaleControlUrl = trimmed;
+  store?.putSync(KEY_TAILSCALE_CONTROL_URL, trimmed);
+  scheduleFlush();
 }
 
-/** 信任设备后自动接收（配对设备默认开） */
 export function getTrustedAutoReceive(): boolean {
-  return (store?.getSync(KEY_TRUSTED_AUTO_RECEIVE, true) as boolean) ?? true;
+  return cTrustedAutoReceive;
 }
 
 export function setTrustedAutoReceive(v: boolean): void {
+  if (cTrustedAutoReceive === v) {
+    return;
+  }
+  cTrustedAutoReceive = v;
   store?.putSync(KEY_TRUSTED_AUTO_RECEIVE, v);
-  store?.flush();
+  scheduleFlush();
 }
 
 export function getManualDevices(): DiscoveredDevice[] {
-  const raw = (store?.getSync(KEY_MANUAL_DEVICES, '[]') as string) || '[]';
-  try {
-    return JSON.parse(raw) as DiscoveredDevice[];
-  } catch {
-    return [];
-  }
+  return cManualDevices.slice();
 }
 
 export function saveManualDevices(list: DiscoveredDevice[]): void {
-  store?.putSync(KEY_MANUAL_DEVICES, JSON.stringify(list));
-  store?.flush();
+  cManualDevices = list.slice();
+  store?.putSync(KEY_MANUAL_DEVICES, JSON.stringify(cManualDevices));
+  scheduleFlush();
 }
 
 export function getPairedDeviceIds(): string[] {
-  const raw = (store?.getSync(KEY_PAIRED_DEVICES, '[]') as string) || '[]';
-  try {
-    return JSON.parse(raw) as string[];
-  } catch {
-    return [];
-  }
+  return cPairedDeviceIds;
 }
 
 export function addPairedDevice(deviceId: string): void {
-  const list = getPairedDeviceIds();
-  if (!list.includes(deviceId)) {
-    list.push(deviceId);
-    store?.putSync(KEY_PAIRED_DEVICES, JSON.stringify(list));
-    store?.flush();
+  if (!cPairedDeviceIds.includes(deviceId)) {
+    cPairedDeviceIds = [...cPairedDeviceIds, deviceId];
+    store?.putSync(KEY_PAIRED_DEVICES, JSON.stringify(cPairedDeviceIds));
+    scheduleFlush();
   }
 }
 
 export function removePairedDevice(deviceId: string): void {
-  const list = getPairedDeviceIds().filter((id: string) => id !== deviceId);
-  store?.putSync(KEY_PAIRED_DEVICES, JSON.stringify(list));
-  store?.flush();
-}
-
-export function getHistory(): TransferHistoryItem[] {
-  const raw = (store?.getSync(KEY_HISTORY, '[]') as string) || '[]';
-  try {
-    return JSON.parse(raw) as TransferHistoryItem[];
-  } catch {
-    return [];
+  if (cPairedDeviceIds.includes(deviceId)) {
+    cPairedDeviceIds = cPairedDeviceIds.filter((id: string) => id !== deviceId);
+    store?.putSync(KEY_PAIRED_DEVICES, JSON.stringify(cPairedDeviceIds));
+    scheduleFlush();
   }
 }
 
+export function getHistory(): TransferHistoryItem[] {
+  return cHistory.slice();
+}
+
 export function addHistory(item: TransferHistoryItem): void {
-  const list = getHistory();
-  list.unshift(item);
-  store?.putSync(KEY_HISTORY, JSON.stringify(list.slice(0, 100)));
-  store?.flush();
+  cHistory = [item, ...cHistory].slice(0, 100);
+  store?.putSync(KEY_HISTORY, JSON.stringify(cHistory));
+  scheduleFlush();
 }
 
 export function buildSelfDevice(lanIp: string): DeviceInfo {

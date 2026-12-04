@@ -89,20 +89,42 @@ struct Index {
   }
 
   refreshStatus(): void {
-    this.deviceName = getDeviceName();
+    const nextName = getDeviceName();
+    if (this.deviceName !== nextName) {
+      this.deviceName = nextName;
+    }
     const lanIp = AppState.discovery.getLanIp();
-    this.lanReady = lanIp.length > 0;
-    this.lanLabel = lanIp ? `局域网 ${lanIp}` : '局域网 未就绪';
-    this.relayOnline = AppState.relay?.isConnected() ?? false;
+    const nextLanReady = lanIp.length > 0;
+    if (this.lanReady !== nextLanReady) {
+      this.lanReady = nextLanReady;
+    }
+    const nextLanLabel = lanIp ? `局域网 ${lanIp}` : '局域网 未就绪';
+    if (this.lanLabel !== nextLanLabel) {
+      this.lanLabel = nextLanLabel;
+    }
+    const nextRelayOnline = AppState.relay?.isConnected() ?? false;
+    if (this.relayOnline !== nextRelayOnline) {
+      this.relayOnline = nextRelayOnline;
+    }
+    const nextHistCount = getHistory().length;
+    if (this.historyCount !== nextHistCount) {
+      this.historyCount = nextHistCount;
+    }
     this.refreshTsnet();
   }
 
   refreshTsnet(): void {
     const st = AppState.tsnet.latestStatus;
-    this.tsnetConnected = st.state === 'connected';
-    this.tsnetLabel = st.state === 'connected'
+    const nextConnected = st.state === 'connected';
+    if (this.tsnetConnected !== nextConnected) {
+      this.tsnetConnected = nextConnected;
+    }
+    const nextLabel = st.state === 'connected'
       ? `Tailscale ${st.ip ?? ''}`.trim()
       : `Tailscale ${AppState.tsnet.statusLabel()}`;
+    if (this.tsnetLabel !== nextLabel) {
+      this.tsnetLabel = nextLabel;
+    }
   }
 
   private platformLetter(p: Platform): string {
@@ -523,7 +545,7 @@ struct Index {
                 .backgroundColor('#FFFFFF')
                 .border({ width: 1, color: '#E5EAF2', radius: 16 })
               }
-            }, (d: DiscoveredDevice) => d.deviceId)
+            }, (d: DiscoveredDevice) => `${d.deviceId}|${d.deviceName}|${d.online ? 1 : 0}|${d.paired ? 1 : 0}|${d.source}`)
           }
           .width('100%')
           .padding({ left: 16, right: 16 })

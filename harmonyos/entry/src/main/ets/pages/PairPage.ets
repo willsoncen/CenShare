@@ -120,76 +120,98 @@ struct PairPage {
 
   build(): void {
     Navigation() {
-      Column({ space: 20 }) {
-        Text(`与 ${this.deviceName} 配对`)
-          .fontSize(20)
-          .fontWeight(FontWeight.Bold)
-          .width('100%')
-          .textAlign(TextAlign.Center)
-
-        if (this.mode === 'show') {
-          Text(this.isReceiver ? '请核对对方屏幕上的 6 位配对码' : '请让对方在他的设备上核对并确认以下 6 位配对码')
-            .fontSize(14)
-            .fontColor('#888888')
-            .width('100%')
-            .textAlign(TextAlign.Center)
-          Text(this.myCode || '------')
-            .fontSize(48)
+      Column({ space: 18 }) {
+        Column({ space: 14 }) {
+          Text(`与 ${this.deviceName} 配对`)
+            .fontSize(19)
             .fontWeight(FontWeight.Bold)
-            .letterSpacing(12)
+            .fontColor('#0F172A')
             .width('100%')
             .textAlign(TextAlign.Center)
-          Text('配对码 10 分钟内有效，只能用一次')
-            .fontSize(12)
-            .fontColor('#AAAAAA')
-            .width('100%')
-            .textAlign(TextAlign.Center)
-          if (this.isReceiver && this.myCode) {
+
+          if (this.mode === 'show') {
+            Text(this.isReceiver ? '请核对对方屏幕上的 6 位配对码' : '请让对方在他的设备上核对并确认以下 6 位配对码')
+              .fontSize(13.5)
+              .fontColor('#64748B')
+              .width('100%')
+              .textAlign(TextAlign.Center)
+            Text(this.myCode || '------')
+              .fontSize(44)
+              .fontWeight(FontWeight.Bold)
+              .fontColor('#2563EB')
+              .letterSpacing(10)
+              .width('100%')
+              .textAlign(TextAlign.Center)
+              .padding({ top: 10, bottom: 10 })
+              .backgroundColor('#EFF6FF')
+              .borderRadius(14)
+            Text('配对码 10 分钟内有效，一次有效')
+              .fontSize(12)
+              .fontColor('#94A3B8')
+              .width('100%')
+              .textAlign(TextAlign.Center)
+            if (this.isReceiver && this.myCode) {
+              Button('确认配对', { type: ButtonType.Capsule })
+                .width('70%')
+                .height(46)
+                .backgroundColor('#2563EB')
+                .onClick(() => this.confirmInput())
+            }
+            if (this.isReceiver) {
+              Button('手动输入对方的码')
+                .fontColor('#334155')
+                .backgroundColor('#F1F5F9')
+                .onClick(() => { this.mode = 'input'; })
+            }
+          } else {
+            Text('请输入对方设备上显示的 6 位配对码')
+              .fontSize(13.5)
+              .fontColor('#64748B')
+              .width('100%')
+              .textAlign(TextAlign.Center)
+            TextInput({ text: this.inputCode, placeholder: '6 位数字' })
+              .width('65%')
+              .maxLength(6)
+              .inputFilter('^[0-9]*$', (err: string) => { void err; })
+              .fontSize(28)
+              .textAlign(TextAlign.Center)
+              .backgroundColor('#F8FAFC')
+              .borderRadius(12)
+              .onChange((v: string) => { this.inputCode = v; })
             Button('确认配对', { type: ButtonType.Capsule })
-              .width('60%')
-              .height(48)
+              .width('70%')
+              .height(46)
+              .backgroundColor('#2563EB')
               .onClick(() => this.confirmInput())
           }
-          if (this.isReceiver) {
-            Button('手动输入对方的码')
-              .onClick(() => { this.mode = 'input'; })
-          }
-        } else {
-          Text('请输入对方设备上显示的 6 位配对码')
-            .fontSize(14)
-            .fontColor('#888888')
-            .width('100%')
-            .textAlign(TextAlign.Center)
-          TextInput({ text: this.inputCode, placeholder: '6 位数字' })
-            .width('60%')
-            .maxLength(6)
-            .inputFilter('^[0-9]*$', (err: string) => { void err; })
-            .fontSize(28)
-            .textAlign(TextAlign.Center)
-            .onChange((v: string) => { this.inputCode = v; })
-          Button('确认配对', { type: ButtonType.Capsule })
-            .width('60%')
-            .height(48)
-            .onClick(() => this.confirmInput())
-        }
 
-        if (this.status) {
-          Text(this.status)
-            .fontSize(14)
-            .fontColor('#0A7D32')
-            .width('100%')
-            .textAlign(TextAlign.Center)
+          if (this.status) {
+            Text(this.status)
+              .fontSize(13.5)
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#059669')
+              .width('100%')
+              .textAlign(TextAlign.Center)
+          }
         }
+        .width('100%')
+        .padding(20)
+        .backgroundColor('#FFFFFF')
+        .border({ width: 1, color: '#E5EAF2', radius: 18 })
 
         Blank()
-        Button('取消')
+        Button('返回', { type: ButtonType.Capsule })
           .width('100%')
+          .height(46)
+          .fontColor('#334155')
+          .backgroundColor('#FFFFFF')
+          .border({ width: 1, color: '#D5DCE7', radius: 23 })
           .onClick(() => router.back())
       }
       .width('100%')
       .height('100%')
-      .padding({ left: 24, right: 24, top: 32, bottom: 16 })
-      .backgroundColor('#F5F5F5')
+      .padding({ left: 16, right: 16, top: 20, bottom: 16 })
+      .backgroundColor('#F4F6FA')
     }
     .title('设备配对')
     .titleMode(NavigationTitleMode.Mini)

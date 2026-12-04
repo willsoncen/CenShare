@@ -58,6 +58,8 @@ struct SendPage {
 
   aboutToDisappear(): void {
     AppState.discovery.offDeviceList(this.deviceListHandler);
+    AppState.transfer.setProgressHandler(null);
+    AppState.transfer.setTierChangeHandler(null);
   }
 
   async pickFile(): Promise<void> {
@@ -150,8 +152,9 @@ struct SendPage {
         this.status = tierStatusLabel(tier);
       });
       AppState.transfer.setProgressHandler((p) => {
-        this.progress = Math.round((p.sentBytes / p.fileSize) * 100);
-        this.status = `${tierStatusLabel(p.tier)} ${this.progress}%`;
+        const pct = p.fileSize > 0 ? Math.round((p.sentBytes / p.fileSize) * 100) : 100;
+        this.progress = pct;
+        this.status = `${tierStatusLabel(p.tier)} ${pct}%`;
       });
 
       const relay = AppState.relay;
@@ -192,33 +195,35 @@ struct SendPage {
 
   build(): void {
     Navigation() {
-      Column({ space: 14 }) {
+      Column({ space: 12 }) {
         // 目标设备（支持页内快选切换）
-        Column({ space: 8 }) {
+        Column({ space: 10 }) {
           Text('发送给')
-            .fontSize(14)
-            .fontColor('#888888')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#64748B')
             .width('100%')
           if (this.devices.length === 0) {
             Text('附近暂无设备，请返回首页检查网络')
-              .fontSize(15)
-              .fontColor('#999999')
+              .fontSize(14)
+              .fontColor('#94A3B8')
               .width('100%')
           } else {
             Flex({ wrap: FlexWrap.Wrap }) {
               ForEach(this.devices, (d: DiscoveredDevice) => {
                 Text(`${d.deviceName}${d.paired ? '' : '（未配对）'}`)
                   .fontSize(13)
-                  .fontColor(this.target?.deviceId === d.deviceId ? '#FFFFFF' : '#333333')
-                  .backgroundColor(this.target?.deviceId === d.deviceId ? '#0B5FFF' : '#F0F2F5')
-                  .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-                  .borderRadius(14)
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(this.target?.deviceId === d.deviceId ? '#FFFFFF' : '#334155')
+                  .backgroundColor(this.target?.deviceId === d.deviceId ? '#2563EB' : '#F1F5F9')
+                  .padding({ left: 12, right: 12, top: 7, bottom: 7 })
+                  .borderRadius(12)
                   .margin({ right: 8, bottom: 8 })
                   .onClick(() => {
                     this.target = d;
                     AppState.selectedTarget = d;
                   })
-              }, (d: DiscoveredDevice) => d.deviceId)
+              }, (d: DiscoveredDevice) => `${d.deviceId}|${d.deviceName}|${d.paired ? 1 : 0}|${this.target?.deviceId === d.deviceId ? 1 : 0}`)
             }
             .width('100%')
           }
@@ -226,29 +231,38 @@ struct SendPage {
         .width('100%')
         .padding(14)
         .backgroundColor('#FFFFFF')
-        .borderRadius(10)
+        .border({ width: 1, color: '#E5EAF2', radius: 16 })
 
         // 文件或剪贴板选择
-        Column({ space: 8 }) {
+        Column({ space: 10 }) {
           Text('文件 / 剪贴板')
-            .fontSize(14)
-            .fontColor('#888888')
+            .fontSize(13)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#64748B')
             .width('100%')
           Text(this.fileName || '未选择文件')
-            .fontSize(16)
+            .fontSize(15.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(this.fileName ? '#0F172A' : '#94A3B8')
             .maxLines(2)
             .textOverflow({ overflow: TextOverflow.Ellipsis })
             .width('100%')
           Row({ space: 10 }) {
             Button('选文档')
               .height(36)
+              .fontSize(13)
+              .backgroundColor('#2563EB')
               .onClick(() => this.pickFile())
             Button('选图片')
               .height(36)
+              .fontSize(13)
+              .fontColor('#1E293B')
+              .backgroundColor('#F1F5F9')
               .onClick(() => this.pickImage())
             PasteButton({ text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
               .height(36)
               .fontSize(13)
+              .backgroundColor('#2563EB')
               .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
                 if (result === PasteButtonOnClickResult.SUCCESS) {
                   const text = this.extractPasteboardTextSync();
@@ -262,49 +276,60 @@ struct SendPage {
         .width('100%')
         .padding(14)
         .backgroundColor('#FFFFFF')
-        .borderRadius(10)
+        .border({ width: 1, color: '#E5EAF2', radius: 16 })
 
         // 传输状态
         Column({ space: 8 }) {
           Text(this.status)
-            .fontSize(15)
+            .fontSize(14.5)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#0F172A')
             .width('100%')
           if (this.currentTier) {
-            Text(`当前通道：${this.currentTier === 'lan' ? '局域网直连' : this.currentTier === 'tailscale' ? 'Tailscale 直连' : 'a1-01 中转'}（按 局域网 > Tailscale > 中转 顺序自动切换）`)
+            Text(`当前通道：${this.currentTier === 'lan' ? '局域网直连' : this.currentTier === 'tailscale' ? 'Tailscale 直连' : 'a1-01 中转'}（局域网 > Tailscale > 中转）`)
               .fontSize(12)
-              .fontColor('#888888')
+              .fontColor('#64748B')
               .width('100%')
           }
           Progress({ value: this.progress, total: 100, type: ProgressType.Linear })
+            .color('#2563EB')
             .width('100%')
         }
         .width('100%')
         .padding(14)
         .backgroundColor('#FFFFFF')
-        .borderRadius(10)
+        .border({ width: 1, color: '#E5EAF2', radius: 16 })
 
         Blank()
 
         Button(this.sending ? '发送中…' : '发送文件', { type: ButtonType.Capsule })
           .width('100%')
-          .height(48)
+          .height(46)
+          .fontSize(15)
+          .fontWeight(FontWeight.Medium)
+          .backgroundColor('#2563EB')
           .enabled(!!this.target && !!this.filePath && !this.sending)
           .onClick(() => this.send())
 
-        Button('取消', { type: ButtonType.Capsule })
-          .width('100%')
-          .height(48)
-          .enabled(this.sending)
-          .onClick(() => {
-            AppState.transfer.cancel();
-            this.status = '已取消';
-            this.sending = false;
-          })
+        if (this.sending) {
+          Button('取消发送', { type: ButtonType.Capsule })
+            .width('100%')
+            .height(44)
+            .fontSize(14)
+            .fontColor('#DC2626')
+            .backgroundColor('#FFFFFF')
+            .border({ width: 1, color: '#FECACA', radius: 22 })
+            .onClick(() => {
+              AppState.transfer.cancel();
+              this.status = '已取消';
+              this.sending = false;
+            })
+        }
       }
       .width('100%')
       .height('100%')
       .padding({ left: 16, right: 16, top: 12, bottom: 16 })
-      .backgroundColor('#F5F5F5')
+      .backgroundColor('#F4F6FA')
     }
     .title('发送')
     .titleMode(NavigationTitleMode.Mini)

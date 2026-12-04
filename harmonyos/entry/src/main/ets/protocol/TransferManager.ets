@@ -104,11 +104,11 @@ export class TransferManager {
   private onTierChange: TierChangeHandler | null = null;
   private cancelled = false;
 
-  setProgressHandler(h: ProgressHandler): void {
+  setProgressHandler(h: ProgressHandler | null): void {
     this.onProgress = h;
   }
 
-  setTierChangeHandler(h: TierChangeHandler): void {
+  setTierChangeHandler(h: TierChangeHandler | null): void {
     this.onTierChange = h;
   }
 
@@ -116,14 +116,15 @@ export class TransferManager {
     this.cancelled = true;
   }
 
-  /** 准备文件元数据：算 SHA-256、分块数 */
+  /** 准备文件元数据：全异步读文件大小 + 算 SHA-256，不阻塞 UI 线程 */
   async buildFileMeta(filePath: string, fileName: string, mimeType: string): Promise<FileMeta> {
-    const file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
+    const file = await fs.open(filePath, fs.OpenMode.READ_ONLY);
     let fileSize = 0;
     try {
-      fileSize = fs.statSync(file.fd).size;
+      const stat = await fs.stat(file.fd);
+      fileSize = stat.size;
     } finally {
-      fs.closeSync(file);
+      await fs.close(file);
     }
     const sha256 = await sha256OfFile(filePath);
     const chunkCount = Math.max(1, Math.ceil(fileSize / CHUNK_SIZE));
@@ -418,7 +419,7 @@ export class TransferManager {
     return { ok: true, tier: tier };
   }
 
-  /** 逐块上传到指定 URL；任一块失败即返回失败（由调用方决定是否降级到下一层）。 */
+  /** 逐块上传到指定 URL（全异步文件读取 + 复用缓冲 + 进度节流，绝不阻塞 UI 线程） */
   private async uploadInChunks(
     filePath: string,
     meta: FileMeta,
@@ -429,7 +430,10 @@ export class TransferManager {
     retryOn503: boolean,
     tsTarget: string
   ): Promise<UploadResult> {
-    const file = fs.openSync(filePath, fs.OpenMode.READ_ONLY);
+    const file = await fs.open(filePath, fs.OpenMode.READ_ONLY);
+    const sharedBuf = new ArrayBuffer(CHUNK_SIZE);
+    const sharedView = new Uint8Array(sharedBuf);
+    let lastProgressMs = 0;
     try {
       for (let chunkIndex = 0; chunkIndex < meta.chunkCount; chunkIndex++) {
         if (this.cancelled) {
@@ -437,40 +441,46 @@ export class TransferManager {
         }
         const offset = chunkIndex * CHUNK_SIZE;
         const len = Math.min(CHUNK_SIZE, meta.fileSize - offset);
-        const rawBuf = new ArrayBuffer(len);
-        const fullBytes = new Uint8Array(rawBuf);
-        let filled = 0;
+        let filled = await fs.read(file.fd, sharedBuf, { offset: offset, length: len });
+        if (filled < 0) {
+          filled = 0;
+        }
         while (filled < len) {
           const piece = new ArrayBuffer(len - filled);
-          const n = fs.readSync(file.fd, piece, { offset: offset + filled, length: len - filled });
+          const n = await fs.read(file.fd, piece, { offset: offset + filled, length: len - filled });
           if (n <= 0) {
             break;
           }
-          fullBytes.set(new Uint8Array(piece, 0, n), filled);
+          sharedView.set(new Uint8Array(piece, 0, n), filled);
           filled += n;
         }
-        const buf: ArrayBuffer = filled === len ? rawBuf : rawBuf.slice(0, filled);
+        const buf: ArrayBuffer = filled === CHUNK_SIZE ? sharedBuf : sharedBuf.slice(0, filled);
 
         const url = `${baseUrl}?transferId=${meta.transferId}&token=${encodeURIComponent(token)}&chunkIndex=${chunkIndex}`;
         const ok = await this.postChunk(url, buf, meta, chunkIndex, Math.max(readTimeoutMs, 30000), retryOn503, tsTarget);
         if (!ok) {
           return { ok: false, error: 'timeout' };
         }
-        const progress: TransferProgress = {
-          transferId: meta.transferId,
-          fileName: meta.fileName,
-          fileSize: meta.fileSize,
-          sentBytes: offset + filled,
-          chunkIndex: chunkIndex,
-          chunkCount: meta.chunkCount,
-          tier: tier,
-          tierLabel: tierLabel(tier)
-        };
-        this.onProgress?.(progress);
+        const now = Date.now();
+        const isLast = chunkIndex === meta.chunkCount - 1;
+        if (isLast || now - lastProgressMs >= 100) {
+          lastProgressMs = now;
+          const progress: TransferProgress = {
+            transferId: meta.transferId,
+            fileName: meta.fileName,
+            fileSize: meta.fileSize,
+            sentBytes: offset + filled,
+            chunkIndex: chunkIndex,
+            chunkCount: meta.chunkCount,
+            tier: tier,
+            tierLabel: tierLabel(tier)
+          };
+          this.onProgress?.(progress);
+        }
       }
       return { ok: true };
     } finally {
-      fs.closeSync(file);
+      await fs.close(file);
     }
   }
 

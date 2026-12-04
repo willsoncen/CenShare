@@ -21,10 +21,17 @@ import { PendingShareFile } from '../protocol/Types';
 
 export default class EntryAbility extends UIAbility {
   private sweepTimer: number = -1;
+  private servicesStarted: boolean = false;
+  private storeReadyPromise: Promise<void> | null = null;
 
-  async onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): Promise<void> {
+  onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     AppState.context = this.context;
     AppState.initTsnet(this.context);
+    this.extractShareFiles(want);
+    this.storeReadyPromise = this.initCoreAsync();
+  }
+
+  private async initCoreAsync(): Promise<void> {
     await initStore(this.context);
     DiscoveryManager.selfDeviceId = getDeviceId();
 
@@ -34,10 +41,7 @@ export default class EntryAbility extends UIAbility {
         AppState.discovery.triggerTailscaleProbe();
       }
     });
-    AppState.tsnet.start();
 
-    const addrs = await AppState.discovery.refreshLocalAddresses();
-    const lanIp = addrs.lanIp;
     AppState.initReceiveServer(`${this.context.filesDir}/Download/CenShare`);
     AppState.receiveServer?.setDirectOfferHandler(async (meta, _fromDeviceId, fromDeviceName) => {
       const decisionPromise = AppState.waitForDirectOfferDecision(meta.transferId, fromDeviceName, meta);
@@ -57,7 +61,7 @@ export default class EntryAbility extends UIAbility {
           message: `请核对对方屏幕上的 6 位配对码是否一致：\n\n${code}\n\n一致就点确认配对，配对后双方互传无需再确认。`,
           buttons: [
             { text: '取消', color: '#888888' },
-            { text: '确认配对', color: '#0B5FFF' }
+            { text: '确认配对', color: '#2563EB' }
           ]
         }).then((res) => {
           clearTimeout(timer);
@@ -91,7 +95,7 @@ export default class EntryAbility extends UIAbility {
             message: preview,
             buttons: [
               { text: '忽略', color: '#888888' },
-              { text: '复制', color: '#0B5FFF' }
+              { text: '复制', color: '#2563EB' }
             ]
           }).then((res) => {
             clearTimeout(timer);
@@ -135,11 +139,8 @@ export default class EntryAbility extends UIAbility {
         message: `${fromDeviceName} 已取消与本机的配对`
       });
     });
-    await AppState.receiveServer?.start();
-    await AppState.discovery.startLanDiscovery();
-    AppState.discovery.startTailscaleProbe();
+
     AppState.discovery.loadManualDevices();
-    this.sweepTimer = setInterval(() => AppState.discovery.sweepOffline(), 15000);
 
     AppState.setRelayMessageHandler((msg) => {
       if (msg.type === 'device_list') {
@@ -185,6 +186,32 @@ export default class EntryAbility extends UIAbility {
         }
       }
     });
+  }
+
+  /** 首帧渲染完成后再异步拉起接收服务、局域网组播、Relay 与内嵌 tsnet，避免冷启动卡顿 */
+  private async startBackgroundServices(): Promise<void> {
+    if (this.servicesStarted) {
+      return;
+    }
+    this.servicesStarted = true;
+    if (this.storeReadyPromise) {
+      await this.storeReadyPromise;
+    }
+    try {
+      await AppState.receiveServer?.start();
+    } catch {
+      // ignore listen error
+    }
+    const addrs = await AppState.discovery.refreshLocalAddresses();
+    const lanIp = addrs.lanIp;
+    AppState.discovery.startLanDiscovery().catch(() => {
+      // ignore multicast failure
+    });
+    AppState.discovery.startTailscaleProbe();
+    if (this.sweepTimer >= 0) {
+      clearInterval(this.sweepTimer);
+    }
+    this.sweepTimer = setInterval(() => AppState.discovery.sweepOffline(), 15000);
 
     const relayUrl = getRelayUrl();
     if (relayUrl) {
@@ -194,7 +221,12 @@ export default class EntryAbility extends UIAbility {
       });
     }
 
-    this.extractShareFiles(want);
+    // 延迟启动 libtsnet.so Go 运行时，保证首页交互丝滑后再建立 Tailscale 节点
+    setTimeout(() => {
+      AppState.tsnet.start().catch(() => {
+        // ignore tsnet startup error
+      });
+    }, 250);
   }
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
@@ -222,6 +254,11 @@ export default class EntryAbility extends UIAbility {
       } catch {
         // ignore
       }
+      setTimeout(() => {
+        this.startBackgroundServices().catch(() => {
+          // ignore
+        });
+      }, 120);
     });
   }
 
@@ -348,10 +385,12 @@ export default class EntryAbility extends UIAbility {
 
   onForeground(): void {
     AppState.discovery.setForeground(true);
+    AppState.tsnet.setForeground(true);
   }
 
   onBackground(): void {
     AppState.discovery.setForeground(false);
+    AppState.tsnet.setForeground(false);
   }
 
   async onDestroy(): Promise<void> {
@@ -359,6 +398,7 @@ export default class EntryAbility extends UIAbility {
       clearInterval(this.sweepTimer);
       this.sweepTimer = -1;
     }
+    AppState.tsnet.stop();
     await AppState.discovery.stop();
     await AppState.relay?.disconnect();
     await AppState.receiveServer?.stop();
