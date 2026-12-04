@@ -93,6 +93,11 @@ export interface ClipboardSendResult {
   message?: string;
 }
 
+interface DirectUnpairRequest {
+  fromDeviceId: string;
+  fromDeviceName: string;
+}
+
 export class TransferManager {
   private onProgress: ProgressHandler | null = null;
   private onTierChange: TierChangeHandler | null = null;
@@ -319,6 +324,50 @@ export class TransferManager {
       }
     }
     return { ok: false, message: '直连不可达' };
+  }
+
+  async sendUnpair(target: DiscoveredDevice): Promise<boolean> {
+    const lanAddr = target.addresses.find((a: PeerAddress) => a.kind === 'lan');
+    const tsAddr = target.addresses.find((a: PeerAddress) => a.kind === 'tailscale');
+    const urls: DirectPairEndpoint[] = [];
+    if (lanAddr) {
+      urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}/unpair`, tsTarget: '', tier: 'lan' });
+    }
+    if (tsAddr) {
+      const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
+      if (proxyPort > 0) {
+        urls.push({ url: `http://127.0.0.1:${proxyPort}/unpair`, tsTarget: `${tsAddr.ip}:${tsAddr.port}`, tier: 'tailscale' });
+      } else {
+        urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}/unpair`, tsTarget: '', tier: 'tailscale' });
+      }
+    }
+    const body: DirectUnpairRequest = {
+      fromDeviceId: getDeviceId(),
+      fromDeviceName: getDeviceName()
+    };
+    for (const item of urls) {
+      const req = http.createHttp();
+      try {
+        const headers: Record<string, string> = item.tsTarget
+          ? { 'Content-Type': 'application/json', 'X-Tsnet-Target': item.tsTarget }
+          : { 'Content-Type': 'application/json' };
+        const resp = await req.request(item.url, {
+          method: http.RequestMethod.POST,
+          header: headers,
+          extraData: JSON.stringify(body),
+          connectTimeout: DIRECT_TIMEOUT_MS,
+          readTimeout: DIRECT_TIMEOUT_MS
+        });
+        if (resp.responseCode === 200) {
+          return true;
+        }
+      } catch {
+        // try next tier
+      } finally {
+        req.destroy();
+      }
+    }
+    return false;
   }
 
   private async sendDirectOffer(offerUrl: string, meta: FileMeta, tsTarget: string): Promise<boolean | null> {

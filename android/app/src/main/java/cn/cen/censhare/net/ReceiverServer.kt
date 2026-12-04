@@ -65,6 +65,10 @@ class ReceiverServer(
         text: String,
         respond: (Boolean) -> Unit,
     ) -> Unit)? = null
+    var onUnpairReceived: ((
+        fromDeviceId: String,
+        fromDeviceName: String,
+    ) -> Unit)? = null
 
     /** 对方接受我的发送请求后，Relay 回包里带 token；接收方在点“接收”时登记 */
     fun registerPendingTransfer(
@@ -101,6 +105,9 @@ class ReceiverServer(
         if (session.method == Method.POST && session.uri == "/pair") {
             return handlePair(session)
         }
+        if (session.method == Method.POST && session.uri == "/unpair") {
+            return handleUnpair(session)
+        }
         if (session.method == Method.POST && session.uri == "/clipboard") {
             return handleClipboard(session)
         }
@@ -112,6 +119,31 @@ class ReceiverServer(
                 JSONObject().apply { put("ok", false); put("error", "not_found") }.toString())
         }
         return handleChunk(session)
+    }
+
+    private fun handleUnpair(session: IHTTPSession): Response {
+        val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
+        if (contentLength <= 0 || contentLength > 64 * 1024) {
+            return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
+        }
+        val json = runCatching {
+            val body = readFully(session.inputStream, contentLength)
+            JSONObject(String(body, Charsets.UTF_8))
+        }.getOrNull() ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
+
+        val fromDeviceId = json.optString("fromDeviceId")
+        val fromDeviceName = json.optString("fromDeviceName").ifBlank { "对方设备" }
+        if (fromDeviceId.isBlank()) {
+            return jsonError(Response.Status.BAD_REQUEST, "invalid_unpair")
+        }
+        val reg = cn.cen.censhare.model.DeviceRegistry(appContext)
+        reg.removePaired(fromDeviceId)
+        onUnpairReceived?.invoke(fromDeviceId, fromDeviceName)
+        return newFixedLengthResponse(
+            Response.Status.OK,
+            "application/json",
+            JSONObject().apply { put("ok", true) }.toString(),
+        )
     }
 
     private fun handleClipboard(session: IHTTPSession): Response {

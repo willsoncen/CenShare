@@ -26,7 +26,7 @@ enum IslandStatus {
   /// 发送失败（3 秒后回到暂存态，可再悬停一台设备重试）。
   failure,
 
-  /// 刚收到文件（3 秒后收起）。
+  /// 刚收到文件或剪贴板（3 秒后收起）。
   received,
 
   /// 一般提示（比如配对成功），2.5 秒后收起。
@@ -36,9 +36,9 @@ enum IslandStatus {
 /// 悬停发送的防误触时间：鼠标在设备上停满这么久才发。
 const hoverSendDelay = Duration(milliseconds: 600);
 
-/// 屏幕边缘的浮岛：平时是一个小胶囊，拖文件上来就展开成设备列表，
-/// 鼠标悬停在设备上满 0.6 秒就把暂存的文件发过去；点一下胶囊打开
-/// 完整窗口。窗口本身的大小/位置由 shell 通过 WindowBridge 同步。
+/// 屏幕边缘的灵动岛：深空黑渐变胶囊 + 细高光描边；
+/// 拖文件上来丝滑展开为设备卡片，悬停 0.6 秒或松手即发；
+/// 同时支持一键发剪贴板与点击胶囊打开完整窗口。
 class IslandView extends StatefulWidget {
   final IslandPosition position;
   final bool relayConnected;
@@ -50,6 +50,7 @@ class IslandView extends StatefulWidget {
   final ValueChanged<Device?>? onDragTargetChanged;
   final VoidCallback onOpenFullWindow;
   final Future<void> Function(Device device) onHoverSend;
+  final Future<void> Function(Device device)? onSendClipboard;
   final VoidCallback onClearStaged;
   final void Function(File file) onRemoveStagedFile;
 
@@ -65,6 +66,7 @@ class IslandView extends StatefulWidget {
     this.onDragTargetChanged,
     required this.onOpenFullWindow,
     required this.onHoverSend,
+    this.onSendClipboard,
     required this.onClearStaged,
     required this.onRemoveStagedFile,
   });
@@ -154,35 +156,76 @@ class IslandViewState extends State<IslandView> {
     }
   }
 
-  // ---------- 胶囊 ----------
+  // ---------- 视觉配色 ----------
 
-  Color get _statusColor {
+  Color get _accentColor {
     switch (widget.status) {
       case IslandStatus.success:
-        return Colors.green;
+        return const Color(0xFF34D399);
       case IslandStatus.failure:
-        return Colors.red;
+        return const Color(0xFFF87171);
       case IslandStatus.sending:
-        return Colors.blue;
+        return const Color(0xFF60A5FA);
       case IslandStatus.received:
       case IslandStatus.info:
-        return Colors.lightBlue;
+        return const Color(0xFF38BDF8);
       case IslandStatus.dragOver:
       case IslandStatus.staged:
-        return Colors.orange;
+        return const Color(0xFFFBBF24);
       case IslandStatus.idle:
-        return widget.relayConnected ? Colors.green : Colors.grey;
+        return widget.sendableDevices.isNotEmpty || widget.relayConnected
+            ? const Color(0xFF34D399)
+            : const Color(0xFF64748B);
     }
   }
 
-  String get _pillText {
+  Color get _borderColor {
+    if (widget.status == IslandStatus.dragOver ||
+        widget.status == IslandStatus.staged) {
+      return const Color(0xFFFBBF24).withValues(alpha: 0.45);
+    }
+    if (widget.status == IslandStatus.sending) {
+      return const Color(0xFF60A5FA).withValues(alpha: 0.5);
+    }
+    if (widget.status == IslandStatus.success) {
+      return const Color(0xFF34D399).withValues(alpha: 0.5);
+    }
+    if (widget.status == IslandStatus.failure) {
+      return const Color(0xFFF87171).withValues(alpha: 0.5);
+    }
+    if (_pillHovered) {
+      return Colors.white.withValues(alpha: 0.24);
+    }
+    return Colors.white.withValues(alpha: 0.13);
+  }
+
+  IconData get _statusIcon {
+    switch (widget.status) {
+      case IslandStatus.success:
+        return Icons.check_rounded;
+      case IslandStatus.failure:
+        return Icons.close_rounded;
+      case IslandStatus.received:
+        return Icons.download_done_rounded;
+      case IslandStatus.info:
+        return Icons.auto_awesome_rounded;
+      case IslandStatus.dragOver:
+      case IslandStatus.staged:
+        return Icons.file_upload_outlined;
+      case IslandStatus.sending:
+      case IslandStatus.idle:
+        return Icons.bolt_rounded;
+    }
+  }
+
+  String get _pillTitle {
     switch (widget.status) {
       case IslandStatus.dragOver:
-        return '松开鼠标，暂存文件';
+        return '松手放入灵动岛';
       case IslandStatus.staged:
-        return '待发送 ${widget.stagedFiles.length} 个文件';
+        return '已暂存 ${widget.stagedFiles.length} 个文件';
       case IslandStatus.sending:
-        return widget.message.isNotEmpty ? widget.message : '正在发送…';
+        return widget.message.isNotEmpty ? widget.message : '正在极速传输…';
       case IslandStatus.success:
         return widget.message.isNotEmpty ? widget.message : '发送成功';
       case IslandStatus.failure:
@@ -191,71 +234,158 @@ class IslandViewState extends State<IslandView> {
       case IslandStatus.info:
         return widget.message.isNotEmpty ? widget.message : 'CenShare';
       case IslandStatus.idle:
-        return 'CenShare · ${widget.sendableDevices.length} 台设备';
+        return 'CenShare';
     }
+  }
+
+  // ---------- 胶囊 ----------
+
+  Widget _buildStatusBadge() {
+    if (widget.status == IslandStatus.sending) {
+      return Container(
+        width: 24,
+        height: 24,
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+          color: _accentColor.withValues(alpha: 0.18),
+          shape: BoxShape.circle,
+        ),
+        child: CircularProgressIndicator(
+          strokeWidth: 2,
+          valueColor: AlwaysStoppedAnimation<Color>(_accentColor),
+        ),
+      );
+    }
+    return Container(
+      width: 24,
+      height: 24,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            _accentColor.withValues(alpha: 0.28),
+            _accentColor.withValues(alpha: 0.10),
+          ],
+        ),
+        border: Border.all(
+          color: _accentColor.withValues(alpha: 0.45),
+          width: 1,
+        ),
+      ),
+      child: Icon(_statusIcon, color: _accentColor, size: 14),
+    );
   }
 
   Widget _buildPill() {
     final horizontal = widget.position.isHorizontal;
+    final onlineCount = widget.sendableDevices.length;
     final content = horizontal
         ? Row(
-            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              Container(
-                width: 8,
-                height: 8,
-                decoration: BoxDecoration(
-                  color: _statusColor,
-                  shape: BoxShape.circle,
-                ),
-              ),
-              const SizedBox(width: 8),
-              if (widget.status == IslandStatus.sending)
-                const SizedBox(
-                  width: 14,
-                  height: 14,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              if (widget.status == IslandStatus.sending)
-                const SizedBox(width: 8),
-              Flexible(
+              _buildStatusBadge(),
+              const SizedBox(width: 10),
+              Expanded(
                 child: Text(
-                  _pillText,
-                  style: const TextStyle(color: Colors.white, fontSize: 13),
+                  _pillTitle,
+                  style: const TextStyle(
+                    color: Color(0xFFF8FAFC),
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    letterSpacing: 0.2,
+                  ),
                   overflow: TextOverflow.ellipsis,
                   maxLines: 1,
                 ),
               ),
+              if (widget.status == IslandStatus.idle) ...[
+                const SizedBox(width: 6),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: onlineCount > 0
+                        ? const Color(0xFF10B981).withValues(alpha: 0.16)
+                        : Colors.white.withValues(alpha: 0.08),
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(
+                      color: onlineCount > 0
+                          ? const Color(0xFF34D399).withValues(alpha: 0.35)
+                          : Colors.white.withValues(alpha: 0.08),
+                      width: 0.8,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Container(
+                        width: 6,
+                        height: 6,
+                        decoration: BoxDecoration(
+                          color: onlineCount > 0
+                              ? const Color(0xFF34D399)
+                              : const Color(0xFF94A3B8),
+                          shape: BoxShape.circle,
+                        ),
+                      ),
+                      const SizedBox(width: 5),
+                      Text(
+                        '$onlineCount 台',
+                        style: TextStyle(
+                          color: onlineCount > 0
+                              ? const Color(0xFFA7F3D0)
+                              : const Color(0xFF94A3B8),
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ],
           )
         : Column(
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
+              _buildStatusBadge(),
+              const SizedBox(height: 10),
               Container(
-                width: 8,
-                height: 8,
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
                 decoration: BoxDecoration(
-                  color: _statusColor,
-                  shape: BoxShape.circle,
+                  color: Colors.white.withValues(alpha: 0.09),
+                  borderRadius: BorderRadius.circular(8),
                 ),
-              ),
-              const SizedBox(height: 8),
-              const Icon(Icons.share, color: Colors.white, size: 16),
-              const SizedBox(height: 4),
-              Text(
-                '${widget.sendableDevices.length}',
-                style: const TextStyle(color: Colors.white, fontSize: 12),
+                child: Text(
+                  '$onlineCount',
+                  style: const TextStyle(
+                    color: Color(0xFFE2E8F0),
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
               ),
             ],
           );
+
     return GestureDetector(
       onTap: widget.onOpenFullWindow,
       child: MouseRegion(
+        cursor: SystemMouseCursors.click,
         onEnter: (_) => setState(() => _pillHovered = true),
         onExit: (_) => setState(() => _pillHovered = false),
-        child: Container(
-          color: _pillHovered ? const Color(0xFF2E2E2E) : Colors.transparent,
-          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+        child: AnimatedContainer(
+          duration: const Duration(milliseconds: 180),
+          curve: Curves.easeOutCubic,
+          color: _pillHovered
+              ? Colors.white.withValues(alpha: 0.05)
+              : Colors.transparent,
+          padding: EdgeInsets.symmetric(
+            horizontal: horizontal ? 12 : 6,
+            vertical: horizontal ? 6 : 12,
+          ),
           child: content,
         ),
       ),
@@ -265,189 +395,376 @@ class IslandViewState extends State<IslandView> {
   // ---------- 展开面板 ----------
 
   Widget _buildPanel() {
-    // 整个面板是一个 ListView：内容比窗口高时可以滚动，不会溢出报错。
     final horizontal = widget.position.isHorizontal;
     final children = <Widget>[];
+
     if (widget.status == IslandStatus.dragOver && widget.stagedFiles.isEmpty) {
-      children.add(const Text(
-        '松开鼠标，把文件暂存到这里',
-        style: TextStyle(color: Colors.orange, fontSize: 13),
-      ));
-    }
-    if (widget.stagedFiles.isNotEmpty) {
-      children.add(Row(
-        children: [
-          const Icon(Icons.attach_file, color: Colors.white70, size: 14),
-          const SizedBox(width: 4),
-          Expanded(
-            child: Text(
-              widget.stagedFiles.length == 1
-                  ? _fileLabel(widget.stagedFiles.first)
-                  : '${widget.stagedFiles.length} 个文件',
-              style: const TextStyle(color: Colors.white, fontSize: 13),
-              overflow: TextOverflow.ellipsis,
-            ),
+      children.add(Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: const Color(0xFFFBBF24).withValues(alpha: 0.12),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: const Color(0xFFFBBF24).withValues(alpha: 0.35),
           ),
-          InkWell(
-            onTap: widget.onClearStaged,
-            child: const Text('清空',
-                style: TextStyle(color: Colors.white54, fontSize: 12)),
-          ),
-        ],
-      ));
-      children.add(const SizedBox(height: 4));
-      children.add(const Text(
-        '鼠标悬停在设备上 0.6 秒就发过去',
-        style: TextStyle(color: Colors.white54, fontSize: 12),
-      ));
-    }
-    if (widget.status == IslandStatus.sending) {
-      children.add(const Padding(
-        padding: EdgeInsets.only(top: 8),
-        child: Row(
+        ),
+        child: const Row(
           children: [
-            SizedBox(
-              width: 14,
-              height: 14,
-              child: CircularProgressIndicator(strokeWidth: 2),
-            ),
+            Icon(Icons.file_upload_outlined,
+                color: Color(0xFFFBBF24), size: 16),
             SizedBox(width: 8),
-            Text('正在发送…', style: TextStyle(color: Colors.white)),
+            Expanded(
+              child: Text(
+                '松开鼠标暂存，或直接拖到下方设备松手即发',
+                style: TextStyle(color: Color(0xFFFDE68A), fontSize: 12),
+              ),
+            ),
           ],
         ),
       ));
     }
-    if (widget.status == IslandStatus.failure) {
-      children.add(Padding(
-        padding: const EdgeInsets.only(top: 8),
-        child: Text(
-          widget.message,
-          style: const TextStyle(color: Colors.redAccent, fontSize: 13),
+
+    if (widget.stagedFiles.isNotEmpty) {
+      children.add(Container(
+        padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+        decoration: BoxDecoration(
+          color: const Color(0xFF1A2234),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: Colors.white.withValues(alpha: 0.08)),
+        ),
+        child: Row(
+          children: [
+            Container(
+              width: 28,
+              height: 28,
+              decoration: BoxDecoration(
+                color: const Color(0xFF3B82F6).withValues(alpha: 0.18),
+                borderRadius: BorderRadius.circular(8),
+              ),
+              child: const Icon(Icons.insert_drive_file_rounded,
+                  color: Color(0xFF60A5FA), size: 16),
+            ),
+            const SizedBox(width: 9),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    widget.stagedFiles.length == 1
+                        ? _fileLabel(widget.stagedFiles.first)
+                        : '已暂存 ${widget.stagedFiles.length} 个文件',
+                    style: const TextStyle(
+                      color: Color(0xFFF8FAFC),
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 1),
+                  const Text(
+                    '悬停或点击下方设备立即发送',
+                    style: TextStyle(color: Color(0xFF94A3B8), fontSize: 11),
+                  ),
+                ],
+              ),
+            ),
+            InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: widget.onClearStaged,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+                decoration: BoxDecoration(
+                  color: Colors.white.withValues(alpha: 0.06),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: const Text('清空',
+                    style: TextStyle(color: Color(0xFFCBD5E1), fontSize: 11)),
+              ),
+            ),
+          ],
         ),
       ));
     }
-    if (widget.status == IslandStatus.received ||
+
+    if (widget.status == IslandStatus.failure ||
+        widget.status == IslandStatus.received ||
         widget.status == IslandStatus.info) {
+      final isErr = widget.status == IslandStatus.failure;
+      final tone = isErr ? const Color(0xFFF87171) : const Color(0xFF38BDF8);
       children.add(Padding(
-        padding: const EdgeInsets.only(top: 8),
-        child: Text(
-          widget.message,
-          style: const TextStyle(color: Colors.lightBlue, fontSize: 13),
+        padding: const EdgeInsets.only(top: 6),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+          decoration: BoxDecoration(
+            color: tone.withValues(alpha: 0.12),
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(color: tone.withValues(alpha: 0.3)),
+          ),
+          child: Text(
+            widget.message,
+            style: TextStyle(color: tone, fontSize: 12),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+          ),
         ),
       ));
     }
-    children.add(const SizedBox(height: 6));
+
+    children.add(const SizedBox(height: 8));
     if (widget.sendableDevices.isEmpty) {
-      children.add(const Text('没有可发送的设备',
-          style: TextStyle(color: Colors.white70, fontSize: 13)));
-      children.add(const SizedBox(height: 6));
-      children.add(FilledButton(
-        onPressed: widget.onOpenFullWindow,
-        child: const Text('打开完整窗口去配对'),
+      children.add(Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+        decoration: BoxDecoration(
+          color: Colors.white.withValues(alpha: 0.04),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Row(
+          children: [
+            const Expanded(
+              child: Text(
+                '暂无已配对在线设备',
+                style: TextStyle(color: Color(0xFF94A3B8), fontSize: 12.5),
+              ),
+            ),
+            TextButton(
+              onPressed: widget.onOpenFullWindow,
+              style: TextButton.styleFrom(
+                foregroundColor: const Color(0xFF60A5FA),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                minimumSize: Size.zero,
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+              ),
+              child: const Text('去配对', style: TextStyle(fontSize: 12)),
+            ),
+          ],
+        ),
       ));
     } else {
-      children.addAll(
-          widget.sendableDevices.map((d) => _deviceRow(d)));
+      for (final d in widget.sendableDevices) {
+        children.add(_deviceCard(d));
+        children.add(const SizedBox(height: 6));
+      }
     }
+
     return Container(
       decoration: BoxDecoration(
         border: Border(
           top: horizontal && widget.position == IslandPosition.top
-              ? const BorderSide(color: Color(0xFF3A3A3A))
+              ? BorderSide(color: Colors.white.withValues(alpha: 0.08))
               : BorderSide.none,
           bottom: horizontal && widget.position == IslandPosition.bottom
-              ? const BorderSide(color: Color(0xFF3A3A3A))
+              ? BorderSide(color: Colors.white.withValues(alpha: 0.08))
               : BorderSide.none,
           left: !horizontal && widget.position == IslandPosition.left
-              ? const BorderSide(color: Color(0xFF3A3A3A))
+              ? BorderSide(color: Colors.white.withValues(alpha: 0.08))
               : BorderSide.none,
           right: !horizontal && widget.position == IslandPosition.right
-              ? const BorderSide(color: Color(0xFF3A3A3A))
+              ? BorderSide(color: Colors.white.withValues(alpha: 0.08))
               : BorderSide.none,
         ),
       ),
       child: ListView(
-        padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+        padding: const EdgeInsets.fromLTRB(10, 8, 10, 10),
         children: children,
       ),
     );
   }
 
-  Widget _deviceRow(Device device) {
+  Color _platformColor(String platform) {
+    if (platform == 'android') return const Color(0xFF34D399);
+    if (platform == 'harmonyos') return const Color(0xFF38BDF8);
+    return const Color(0xFF818CF8);
+  }
+
+  IconData _platformIcon(String platform) {
+    if (platform == 'windows') return Icons.laptop_windows_rounded;
+    if (platform == 'android') return Icons.smartphone_rounded;
+    return Icons.phone_android_rounded;
+  }
+
+  Widget _deviceCard(Device device) {
     final key = _deviceKeys.putIfAbsent(device.deviceId, () => GlobalKey());
     final hovered = _hoveredDeviceId == device.deviceId;
     final dragHovered = _dragHoveredDeviceId == device.deviceId;
     final active = hovered || dragHovered;
     final canSend = widget.stagedFiles.isNotEmpty &&
         widget.status != IslandStatus.sending;
+    final pColor = _platformColor(device.platform);
+
     return MouseRegion(
       key: key,
+      cursor: canSend ? SystemMouseCursors.click : SystemMouseCursors.basic,
       onEnter: canSend ? (_) => _onDeviceEnter(device) : null,
       onExit: canSend ? (_) => _onDeviceExit(device) : null,
-      child: Container(
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
         decoration: BoxDecoration(
-          color: active ? const Color(0xFF24344A) : Colors.transparent,
-          borderRadius: BorderRadius.circular(8),
-          border: dragHovered
-              ? Border.all(color: Colors.blueAccent, width: 1.5)
-              : null,
+          color: active
+              ? const Color(0xFF1E2E4A)
+              : const Color(0xFF151C2B),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(
+            color: dragHovered
+                ? const Color(0xFF60A5FA)
+                : active
+                    ? const Color(0xFF60A5FA).withValues(alpha: 0.55)
+                    : Colors.white.withValues(alpha: 0.07),
+            width: dragHovered ? 1.4 : 1,
+          ),
         ),
-        child: Stack(
-          children: [
-            if (hovered)
-              Positioned.fill(
-                child: TweenAnimationBuilder<double>(
-                  tween: Tween<double>(begin: 0, end: 1),
-                  duration: hoverSendDelay,
-                  builder: (context, value, child) {
-                    return Align(
-                      alignment: Alignment.centerLeft,
-                      child: FractionallySizedBox(
-                        widthFactor: value,
-                        child: Container(
-                          decoration: BoxDecoration(
-                            color: Colors.blue.withValues(alpha: 0.35),
-                            borderRadius: BorderRadius.circular(8),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(11),
+          child: Stack(
+            children: [
+              if (hovered)
+                Positioned.fill(
+                  child: TweenAnimationBuilder<double>(
+                    tween: Tween<double>(begin: 0, end: 1),
+                    duration: hoverSendDelay,
+                    builder: (context, value, child) {
+                      return Align(
+                        alignment: Alignment.centerLeft,
+                        child: FractionallySizedBox(
+                          widthFactor: value,
+                          child: Container(
+                            decoration: BoxDecoration(
+                              gradient: LinearGradient(
+                                colors: [
+                                  const Color(0xFF3B82F6)
+                                      .withValues(alpha: 0.28),
+                                  const Color(0xFF60A5FA)
+                                      .withValues(alpha: 0.14),
+                                ],
+                              ),
+                            ),
                           ),
                         ),
+                      );
+                    },
+                  ),
+                ),
+              InkWell(
+                onTap: canSend
+                    ? () => unawaited(widget.onHoverSend(device))
+                    : null,
+                child: Padding(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+                  child: Row(
+                    children: [
+                      Container(
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: pColor.withValues(alpha: 0.16),
+                          borderRadius: BorderRadius.circular(10),
+                          border: Border.all(
+                            color: pColor.withValues(alpha: 0.35),
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Icon(_platformIcon(device.platform),
+                            color: pColor, size: 18),
                       ),
-                    );
-                  },
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              device.deviceName,
+                              style: const TextStyle(
+                                color: Color(0xFFF8FAFC),
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            const SizedBox(height: 2),
+                            Row(
+                              children: [
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 6, vertical: 1),
+                                  decoration: BoxDecoration(
+                                    color:
+                                        Colors.white.withValues(alpha: 0.08),
+                                    borderRadius: BorderRadius.circular(6),
+                                  ),
+                                  child: Text(
+                                    device.bestTier.label,
+                                    style: const TextStyle(
+                                      color: Color(0xFFCBD5E1),
+                                      fontSize: 10.5,
+                                    ),
+                                  ),
+                                ),
+                                if (device.model.isNotEmpty) ...[
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Text(
+                                      device.model,
+                                      style: const TextStyle(
+                                        color: Color(0xFF94A3B8),
+                                        fontSize: 11,
+                                      ),
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 6),
+                      if (dragHovered)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 8, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: const Color(0xFF3B82F6),
+                            borderRadius: BorderRadius.circular(8),
+                          ),
+                          child: const Text(
+                            '松手即发',
+                            style: TextStyle(
+                                color: Colors.white,
+                                fontSize: 11,
+                                fontWeight: FontWeight.w600),
+                          ),
+                        )
+                      else if (hovered)
+                        const Text(
+                          '发送中…',
+                          style: TextStyle(
+                              color: Color(0xFF93C5FD),
+                              fontSize: 11,
+                              fontWeight: FontWeight.w600),
+                        )
+                      else if (!canSend && widget.onSendClipboard != null)
+                        IconButton(
+                          tooltip: '发送剪贴板',
+                          iconSize: 17,
+                          padding: const EdgeInsets.all(4),
+                          constraints: const BoxConstraints(),
+                          color: const Color(0xFF94A3B8),
+                          onPressed: () =>
+                              unawaited(widget.onSendClipboard!(device)),
+                          icon: const Icon(Icons.content_paste_go_rounded),
+                        )
+                      else
+                        const Icon(Icons.arrow_forward_ios_rounded,
+                            color: Color(0xFF64748B), size: 13),
+                    ],
+                  ),
                 ),
               ),
-            ListTile(
-              dense: true,
-              onTap: canSend ? () => unawaited(widget.onHoverSend(device)) : null,
-              contentPadding:
-                  const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-              leading: Icon(
-                device.platform == 'windows'
-                    ? Icons.computer
-                    : device.platform == 'android'
-                        ? Icons.smartphone
-                        : Icons.tablet,
-                color: Colors.white,
-                size: 20,
-              ),
-              title: Text(
-                device.deviceName,
-                style: const TextStyle(color: Colors.white, fontSize: 14),
-              ),
-              subtitle: Text(
-                '${device.model} · ${device.bestTier.label}',
-                style: const TextStyle(color: Colors.white54, fontSize: 12),
-              ),
-              trailing: dragHovered
-                  ? const Text('松手即发',
-                      style: TextStyle(
-                          color: Colors.lightBlueAccent, fontSize: 12))
-                  : hovered
-                      ? const Text('即将发送',
-                          style: TextStyle(color: Colors.white, fontSize: 12))
-                      : const Icon(Icons.chevron_right,
-                          color: Colors.white38, size: 18),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -456,7 +773,7 @@ class IslandViewState extends State<IslandView> {
   static String _fileLabel(File file) {
     final name = file.path.split(Platform.pathSeparator).last;
     final size = file.existsSync() ? file.lengthSync() : 0;
-    return '$name（${formatFileSize(size)}）';
+    return '$name · ${formatFileSize(size)}';
   }
 
   // ---------- 整体 ----------
@@ -466,19 +783,35 @@ class IslandViewState extends State<IslandView> {
     final horizontal = widget.position.isHorizontal;
     final pillFirst = widget.position == IslandPosition.top ||
         widget.position == IslandPosition.left;
+    final radius = _expanded ? 18.0 : (horizontal ? 22.0 : 23.0);
     final children = <Widget>[
       SizedBox(
-        width: horizontal ? double.infinity : 48,
-        height: horizontal ? 48 : double.infinity,
+        width: horizontal ? double.infinity : 46,
+        height: horizontal ? 44 : double.infinity,
         child: _buildPill(),
       ),
       if (_expanded) Expanded(child: _buildPanel()),
     ];
     return Material(
-      color: const Color(0xFF1E1E1E),
-      child: Flex(
-        direction: horizontal ? Axis.vertical : Axis.horizontal,
-        children: pillFirst ? children : children.reversed.toList(),
+      color: Colors.transparent,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 180),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(radius),
+          gradient: const LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [Color(0xFF0C1018), Color(0xFF131A29)],
+          ),
+          border: Border.all(color: _borderColor, width: 1),
+        ),
+        child: ClipRRect(
+          borderRadius: BorderRadius.circular(radius - 1),
+          child: Flex(
+            direction: horizontal ? Axis.vertical : Axis.horizontal,
+            children: pillFirst ? children : children.reversed.toList(),
+          ),
+        ),
       ),
     );
   }

@@ -264,6 +264,7 @@ class _ShellState extends State<_Shell> {
     widget.receiver.onDirectOffer = _onDirectOffer;
     widget.receiver.onDirectPair = _onDirectPair;
     widget.receiver.onClipboardReceived = _onClipboardReceived;
+    widget.receiver.onUnpairReceived = _onUnpairReceived;
     widget.bridge.dropEvents.listen(_onDropEvent);
     WidgetsBinding.instance.addPostFrameCallback((_) => _applyMode());
   }
@@ -278,23 +279,23 @@ class _ShellState extends State<_Shell> {
 
   // ---------- 窗口模式 ----------
 
-  /// 浮岛几何（逻辑像素）：胶囊平时 240x48（竖向 48x240），
+  /// 浮岛几何（逻辑像素）：胶囊平时 248x44（竖向 46x220），
   /// 展开后面板按可发送设备数算高，最多显示 4 台（多了滚动）。
   ({int width, int height, int cornerRadius}) _islandGeometry() {
     final horizontal = _islandPosition.isHorizontal;
     if (!_islandExpanded) {
       if (horizontal) {
-        return (width: 240, height: 48, cornerRadius: 24);
+        return (width: 248, height: 44, cornerRadius: 22);
       }
-      return (width: 48, height: 240, cornerRadius: 24);
+      return (width: 46, height: 220, cornerRadius: 23);
     }
     final int count =
         _sendableDevices.length > 4 ? 4 : _sendableDevices.length;
-    final panelH = 100 + count * 56;
+    final panelH = 108 + count * 64;
     if (horizontal) {
-      return (width: 320, height: 48 + panelH, cornerRadius: 14);
+      return (width: 340, height: 44 + panelH, cornerRadius: 18);
     }
-    return (width: 48 + 320, height: 240, cornerRadius: 14);
+    return (width: 46 + 332, height: 260, cornerRadius: 18);
   }
 
   /// 启动时按设置切一次模式。
@@ -739,6 +740,7 @@ class _ShellState extends State<_Shell> {
     );
     if (ok == true) {
       await widget.settings.addTrustedDevice(fromDeviceId);
+      widget.discovery.refreshPairing();
       if (mounted) {
         setState(() {});
         ScaffoldMessenger.of(context).showSnackBar(
@@ -762,7 +764,8 @@ class _ShellState extends State<_Shell> {
           '对方设备';
       _pairingTargetName = null;
       if (id.isNotEmpty) {
-        widget.settings.addTrustedDevice(id);
+        await widget.settings.addTrustedDevice(id);
+        widget.discovery.refreshPairing();
       }
       if (_mode == AppMode.island) {
         setState(() {
@@ -1015,6 +1018,41 @@ class _ShellState extends State<_Shell> {
     }
   }
 
+  Future<void> _onUnpairReceived(
+      String fromDeviceId, String fromDeviceName) async {
+    await widget.settings.removeTrustedDevice(fromDeviceId);
+    widget.discovery.refreshPairing();
+    if (!mounted) return;
+    setState(() {});
+    if (_mode == AppMode.island) {
+      setState(() {
+        _islandStatus = IslandStatus.info;
+        _islandMessage = '$fromDeviceName 已取消配对';
+      });
+      _scheduleIslandReset(const Duration(seconds: 2, milliseconds: 500));
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('$fromDeviceName 已取消与本机的配对')),
+      );
+    }
+  }
+
+  /// 双向取消配对：先清除本地信任并刷新列表，再异步通知对方同步取消。
+  Future<void> unpairDevice(Device device) async {
+    await widget.settings.removeTrustedDevice(device.deviceId);
+    widget.discovery.refreshPairing();
+    final synced = await widget.transfers.sendUnpair(target: device);
+    if (!mounted) return;
+    setState(() {});
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(synced
+            ? '已与 ${device.deviceName} 同步取消配对'
+            : '已取消与 ${device.deviceName} 的配对（对方离线，下次可重新配对）'),
+      ),
+    );
+  }
+
   // ---------- 界面 ----------
 
   @override
@@ -1034,6 +1072,7 @@ class _ShellState extends State<_Shell> {
         onDragTargetChanged: (d) => _dragTargetDevice = d,
         onOpenFullWindow: _switchToFull,
         onHoverSend: _sendStagedTo,
+        onSendClipboard: sendClipboardTo,
         onClearStaged: _clearStaged,
         onRemoveStagedFile: _removeStagedFile,
       );
@@ -1048,6 +1087,7 @@ class _ShellState extends State<_Shell> {
       historyTick: _historyTick,
       onRequestSend: requestSend,
       onRequestPair: requestPair,
+      onUnpairDevice: unpairDevice,
       onSendClipboard: sendClipboardTo,
       onCollapseToIsland: _switchToIsland,
       onIslandPositionChanged: _setIslandPosition,

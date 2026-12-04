@@ -107,7 +107,15 @@ struct Index {
       if (res.index === 1) {
         removePairedDevice(d.deviceId);
         AppState.discovery.refreshPairedFlags();
-        this.getUIContext().getPromptAction().showToast({ message: `已取消与 ${d.deviceName} 的配对` });
+        AppState.transfer.sendUnpair(d).then((synced) => {
+          this.getUIContext().getPromptAction().showToast({
+            message: synced ? `已与 ${d.deviceName} 同步取消配对` : `已取消与 ${d.deviceName} 的配对`
+          });
+        }).catch(() => {
+          this.getUIContext().getPromptAction().showToast({
+            message: `已取消与 ${d.deviceName} 的配对`
+          });
+        });
       }
     }).catch(() => {
       // ignore

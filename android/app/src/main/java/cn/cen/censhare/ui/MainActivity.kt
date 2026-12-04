@@ -104,7 +104,18 @@ class MainActivity : AppCompatActivity() {
                     .setPositiveButton("取消配对") { _, _ ->
                         app.registry.removePaired(device.deviceId)
                         app.discovery.refreshPairing()
-                        Toast.makeText(this, "已取消配对", Toast.LENGTH_SHORT).show()
+                        Thread {
+                            val synced = kotlinx.coroutines.runBlocking {
+                                app.transferManager.sendUnpair(device)
+                            }
+                            runOnUiThread {
+                                Toast.makeText(
+                                    this,
+                                    if (synced) "已与 ${device.deviceName} 同步取消配对" else "已取消配对（对方离线，下次可重新配对）",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }.start()
                     }
                     .setNegativeButton("保留", null)
                     .show()
@@ -249,6 +260,13 @@ class MainActivity : AppCompatActivity() {
                         .setCancelable(false)
                         .show()
                 }
+            }
+        }
+
+        app.receiverServer.onUnpairReceived = { _, fromDeviceName ->
+            runOnUiThread {
+                app.discovery.refreshPairing()
+                Toast.makeText(this, "$fromDeviceName 已取消与本机的配对", Toast.LENGTH_SHORT).show()
             }
         }
 

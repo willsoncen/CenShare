@@ -52,6 +52,10 @@ class ReceiveServer {
       String fromDeviceId, String fromDeviceName, String text)?
       onClipboardReceived;
 
+  /// 收到 POST /unpair 时的回调：对方已取消配对，本机同步取消。
+  Future<void> Function(String fromDeviceId, String fromDeviceName)?
+      onUnpairReceived;
+
   /// 文件完整接收成功后通知 UI（弹通知 / 刷新历史）。
   void Function(HistoryEntry entry)? onFileReceived;
 
@@ -118,6 +122,8 @@ class ReceiveServer {
         });
       } else if (request.method == 'POST' && request.uri.path == '/pair') {
         await _handlePair(request);
+      } else if (request.method == 'POST' && request.uri.path == '/unpair') {
+        await _handleUnpair(request);
       } else if (request.method == 'POST' && request.uri.path == '/clipboard') {
         await _handleClipboard(request);
       } else if (request.method == 'POST' && request.uri.path == '/offer') {
@@ -139,6 +145,28 @@ class ReceiveServer {
         await request.response.close();
       } catch (_) {}
     }
+  }
+
+  Future<void> _handleUnpair(HttpRequest request) async {
+    final bodyStr = await utf8.decoder.bind(request).join();
+    Map<String, dynamic> json;
+    try {
+      json = jsonDecode(bodyStr) as Map<String, dynamic>;
+    } catch (_) {
+      _reply(request, 400, {'ok': false, 'error': 'bad_json'});
+      return;
+    }
+    final fromDeviceId = json['fromDeviceId'] as String? ?? '';
+    final fromDeviceName = json['fromDeviceName'] as String? ?? '对方设备';
+    if (fromDeviceId.isEmpty) {
+      _reply(request, 400, {'ok': false, 'error': 'invalid_unpair'});
+      return;
+    }
+    await settings.removeTrustedDevice(fromDeviceId);
+    if (onUnpairReceived != null) {
+      await onUnpairReceived!(fromDeviceId, fromDeviceName);
+    }
+    _reply(request, 200, {'ok': true});
   }
 
   Future<void> _handlePair(HttpRequest request) async {

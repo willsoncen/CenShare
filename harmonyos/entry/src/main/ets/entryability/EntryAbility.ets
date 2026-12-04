@@ -15,7 +15,7 @@ import router from '@ohos.router';
 import pasteboard from '@ohos.pasteboard';
 import { BusinessError } from '@ohos.base';
 import { AppState } from '../common/AppState';
-import { initStore, getRelayUrl, getRelayToken, getDeviceId, addPairedDevice, getTrustedAutoReceive, getPairedDeviceIds } from '../protocol/DeviceStore';
+import { initStore, getRelayUrl, getRelayToken, getDeviceId, addPairedDevice, removePairedDevice, getTrustedAutoReceive, getPairedDeviceIds } from '../protocol/DeviceStore';
 import { DiscoveryManager } from '../protocol/DiscoveryManager';
 import { PendingShareFile } from '../protocol/Types';
 
@@ -116,6 +116,13 @@ export default class EntryAbility extends UIAbility {
         message: `已复制来自 ${fromDeviceName} 的剪贴板：${short}`
       });
       return true;
+    });
+    AppState.receiveServer?.setDirectUnpairHandler((fromDeviceId, fromDeviceName) => {
+      removePairedDevice(fromDeviceId);
+      AppState.discovery.refreshPairedFlags();
+      AppState.uiContext?.getPromptAction().showToast({
+        message: `${fromDeviceName} 已取消与本机的配对`
+      });
     });
     await AppState.receiveServer?.start();
     await AppState.discovery.startLanDiscovery();

@@ -298,15 +298,21 @@ class DiscoveryService {
     }
   }
 
+  /// 配对状态变化（配对成功 / 取消配对 / 收到对方取消配对）后立即刷新列表。
+  void refreshPairing() {
+    _emit();
+  }
+
   /// 三路合并去重：同一 deviceId 只留一条，来源优先级
   /// 局域网 > Tailscale/手动 > 中转；地址取并集。
   void _emit() {
     final merged = <String, Device>{};
 
     void merge(Device d) {
+      final isPaired = settings.isTrusted(d.deviceId);
       final existing = merged[d.deviceId];
       if (existing == null) {
-        merged[d.deviceId] = d;
+        merged[d.deviceId] = d.copyWith(paired: isPaired);
         return;
       }
       final addresses = <String, DeviceAddress>{};
@@ -323,7 +329,7 @@ class DiscoveryService {
         lastSeen: d.lastSeen.isAfter(existing.lastSeen)
             ? d.lastSeen
             : existing.lastSeen,
-        paired: existing.paired || d.paired,
+        paired: isPaired,
       );
     }
 

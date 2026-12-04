@@ -276,7 +276,7 @@ export class DiscoveryManager {
         bestTier: bestTier,
         online: true,
         lastSeenMs: Date.now(),
-        paired: paired || existing?.paired || false
+        paired: paired
       };
       // 保留已有的更优地址（合并 addresses，不丢已知的 lan/tailscale 地址）
       if (existing) {
@@ -294,7 +294,7 @@ export class DiscoveryManager {
       existing.addresses = Array.from(known.values());
       existing.deviceName = device.deviceName || existing.deviceName;
       existing.model = device.model || existing.model;
-      existing.paired = paired || existing.paired || false;
+      existing.paired = paired;
       existing.lastSeenMs = Date.now();
       existing.online = true;
     }

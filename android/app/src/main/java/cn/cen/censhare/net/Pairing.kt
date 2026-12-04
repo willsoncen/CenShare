@@ -43,7 +43,7 @@ object Pairing {
         return true
     }
 
-    /** 本地是否已与该设备配对 */
+    /** 本地是否已与该设备配对（以本地配对表为唯一依据，取消配对后可重新配对） */
     fun isPaired(registry: DeviceRegistry, device: Device): Boolean =
-        device.paired || device.manual || registry.isPaired(device.deviceId)
+        registry.isPaired(device.deviceId)
 }

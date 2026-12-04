@@ -83,6 +83,11 @@ interface DirectClipboardJson {
   timestampMs?: number;
 }
 
+interface DirectUnpairJson {
+  fromDeviceId?: string;
+  fromDeviceName?: string;
+}
+
 interface IncomingTransfer {
   meta: FileMeta;
   tmpPath: string;
@@ -95,6 +100,7 @@ interface IncomingTransfer {
 export type DirectOfferHandler = (meta: FileMeta, fromDeviceId: string, fromDeviceName: string) => Promise<boolean>;
 export type DirectPairHandler = (fromDeviceId: string, fromDeviceName: string, code: string) => Promise<boolean>;
 export type DirectClipboardHandler = (fromDeviceId: string, fromDeviceName: string, text: string) => Promise<boolean>;
+export type DirectUnpairHandler = (fromDeviceId: string, fromDeviceName: string) => void;
 
 export class ReceiveServer {
   private server: socket.TCPSocketServer | null = null;
@@ -103,6 +109,7 @@ export class ReceiveServer {
   private directOfferHandler: DirectOfferHandler | null = null;
   private directPairHandler: DirectPairHandler | null = null;
   private directClipboardHandler: DirectClipboardHandler | null = null;
+  private directUnpairHandler: DirectUnpairHandler | null = null;
   private downloadDir = '';
 
   constructor(downloadDir: string) {
@@ -128,6 +135,10 @@ export class ReceiveServer {
 
   setDirectClipboardHandler(handler: DirectClipboardHandler): void {
     this.directClipboardHandler = handler;
+  }
+
+  setDirectUnpairHandler(handler: DirectUnpairHandler): void {
+    this.directUnpairHandler = handler;
   }
 
   private ensureDownloadDir(): void {
@@ -278,6 +289,14 @@ export class ReceiveServer {
       return true;
     }
 
+    if (method === 'POST' && path === '/unpair') {
+      const decoder = util.TextDecoder.create('utf-8');
+      const text = decoder.decodeToString(body);
+      const unpairRes = this.handleUnpair(text);
+      await this.sendJson(client, unpairRes.ok ? 200 : 400, JSON.stringify(unpairRes));
+      return true;
+    }
+
     if (method === 'POST' && path === '/clipboard') {
       const decoder = util.TextDecoder.create('utf-8');
       const text = decoder.decodeToString(body);
@@ -320,6 +339,24 @@ export class ReceiveServer {
     packet.set(bodyBytes, headerBytes.byteLength);
     await client.send({ data: packet.buffer });
     await client.close();
+  }
+
+  private handleUnpair(jsonText: string): OfferResult {
+    let parsed: DirectUnpairJson;
+    try {
+      parsed = JSON.parse(jsonText) as DirectUnpairJson;
+    } catch {
+      return { ok: false, error: 'bad_json' };
+    }
+    const fromDeviceId = parsed.fromDeviceId ?? '';
+    const fromDeviceName = parsed.fromDeviceName || '对方设备';
+    if (!fromDeviceId) {
+      return { ok: false, error: 'invalid_unpair' };
+    }
+    if (this.directUnpairHandler) {
+      this.directUnpairHandler(fromDeviceId, fromDeviceName);
+    }
+    return { ok: true };
   }
 
   private async handleClipboard(jsonText: string): Promise<OfferResult> {

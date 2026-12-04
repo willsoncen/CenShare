@@ -358,6 +358,45 @@ class TransferManager(
         null to "直连不可达"
     }
 
+    /** 直连同步取消配对：通知对方移除本机配对记录 */
+    suspend fun sendUnpair(target: Device): Boolean = withContext(Dispatchers.IO) {
+        val reg = cn.cen.censhare.model.DeviceRegistry(context)
+        val payload = JSONObject().apply {
+            put("fromDeviceId", reg.deviceId)
+            put("fromDeviceName", reg.deviceName)
+        }.toString()
+        val proxyPort = TsnetBridge.instance?.currentProxyPort() ?: 0
+        val tsClient = if (proxyPort > 0) {
+            directClient.newBuilder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
+                .build()
+        } else {
+            directClient
+        }
+        val candidates = mutableListOf<Pair<cn.cen.censhare.model.DeviceAddress, OkHttpClient>>()
+        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.LAN }?.let {
+            candidates.add(it to directClient)
+        }
+        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE }?.let {
+            candidates.add(it to tsClient)
+        }
+        for ((addr, client) in candidates) {
+            val unpairUrl = "http://${addr.ip}:${addr.port}/unpair"
+            val req = Request.Builder()
+                .url(unpairUrl)
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            try {
+                client.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) return@withContext true
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "直连 /unpair 失败 ($unpairUrl): ${e.message}")
+            }
+        }
+        false
+    }
+
     /** 4 路并发分块 POST，chunkIndex 从 0 开始；任一块失败即整层失败（由上层降级） */
     private suspend fun sendChunks(
         stream: InputStream,

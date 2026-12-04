@@ -103,12 +103,11 @@ class Discovery(
         listener?.onDevicesChanged(currentDevices())
     }
 
-    /** 取消配对后刷新列表：merge 只会把 paired 往 true 合并，
-     * 取消配对后要按 Registry 重新算一遍，否则列表里一直显示已配对。 */
+    /** 取消配对/配对后刷新列表：以本地 Registry 为唯一依据。 */
     fun refreshPairing() {
         var changed = false
         devices.forEach { (id, d) ->
-            val shouldBePaired = d.manual || registry.isPaired(id)
+            val shouldBePaired = registry.isPaired(id)
             if (d.paired != shouldBePaired) {
                 devices[id] = d.copy(paired = shouldBePaired)
                 changed = true
@@ -123,22 +122,19 @@ class Discovery(
         val existing = devices[device.deviceId]
         val merged = when {
             existing == null -> device
-            // 手动收藏的配对状态要保留
             existing.manual -> existing.copy(
                 addresses = mergeAddresses(existing.addresses, device.addresses),
                 online = true,
                 lastSeenMs = System.currentTimeMillis(),
             )
-            device.addresses.size > existing.addresses.size -> device.copy(
-                paired = existing.paired || registry.isPaired(device.deviceId),
-            )
+            device.addresses.size > existing.addresses.size -> device
             else -> existing.copy(
                 addresses = mergeAddresses(existing.addresses, device.addresses),
                 online = true,
                 lastSeenMs = System.currentTimeMillis(),
             )
         }
-        val withPair = merged.copy(paired = merged.paired || registry.isPaired(device.deviceId))
+        val withPair = merged.copy(paired = registry.isPaired(device.deviceId))
         if (withPair != existing) {
             devices[device.deviceId] = withPair
             pushUpdate()

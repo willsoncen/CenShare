@@ -47,6 +47,9 @@ class HomePage extends StatefulWidget {
   /// 显式发起配对（点“配对”按钮）。
   final void Function(Device device) onRequestPair;
 
+  /// 双向取消配对（清除本地信任并同步通知对方）。
+  final Future<void> Function(Device device) onUnpairDevice;
+
   /// 发送本机剪贴板给目标设备。
   final void Function(Device device) onSendClipboard;
 
@@ -67,6 +70,7 @@ class HomePage extends StatefulWidget {
     required this.historyTick,
     required this.onRequestSend,
     required this.onRequestPair,
+    required this.onUnpairDevice,
     required this.onSendClipboard,
     required this.onCollapseToIsland,
     required this.onIslandPositionChanged,
@@ -182,17 +186,7 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (confirm != true || !mounted) return;
-    await widget.settings.removeTrustedDevice(device.deviceId);
-    setState(() {
-      _devices = _devices
-          .map((d) => d.deviceId == device.deviceId
-              ? d.copyWith(paired: false)
-              : d)
-          .toList();
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('已取消与 ${device.deviceName} 的配对')),
-    );
+    await widget.onUnpairDevice(device);
   }
 
   /// 点“发送”：文件交给 shell，shell 负责配对检查 / 发起配对 /
@@ -385,9 +379,12 @@ class _HomePageState extends State<HomePage> {
                         children: [
                           Chip(label: Text(d.bestTier.label)),
                           const SizedBox(width: 4),
-                          if (widget.settings.isTrusted(d.deviceId) ||
-                              d.paired) ...[
-                            const Chip(label: Text('已配对')),
+                          if (widget.settings.isTrusted(d.deviceId)) ...[
+                            ActionChip(
+                              label: const Text('已配对'),
+                              tooltip: '点击取消配对',
+                              onPressed: () => _unpairDevice(d),
+                            ),
                             const SizedBox(width: 4),
                             IconButton(
                               tooltip: '发送剪贴板给 ${d.deviceName}',

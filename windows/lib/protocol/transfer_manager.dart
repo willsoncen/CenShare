@@ -435,6 +435,40 @@ class TransferManager {
     return null;
   }
 
+  /// 直连同步取消配对：通知对方移除本机信任记录。
+  Future<bool> sendUnpair({required Device target}) async {
+    final addrs = _directAddressesOf(target);
+    for (final address in addrs) {
+      final client = HttpClient();
+      client.connectionTimeout = directTimeout;
+      if (address.kind == AddressKind.tailscale) {
+        final proxyPort = tailscale?.proxyPort;
+        if (proxyPort != null) {
+          client.findProxy = (_) => 'PROXY 127.0.0.1:$proxyPort';
+        }
+      }
+      try {
+        final uri = Uri.parse('http://${address.ip}:${address.port}/unpair');
+        final req = await client.postUrl(uri).timeout(directTimeout);
+        final payload = utf8.encode(jsonEncode({
+          'fromDeviceId': settings.deviceId,
+          'fromDeviceName': settings.deviceName,
+        }));
+        req.contentLength = payload.length;
+        req.headers.set('Content-Type', 'application/json; charset=utf-8');
+        req.add(payload);
+        final resp = await req.close().timeout(directTimeout);
+        await resp.drain<void>();
+        if (resp.statusCode == 200) return true;
+      } catch (e) {
+        debugPrint('[CenShare TX] direct /unpair error: $e');
+      } finally {
+        client.close(force: true);
+      }
+    }
+    return false;
+  }
+
   /// 直连握手：向对方 :53317/offer 发元信息，返回 true=接受，false=拒绝，null=不可达/失败。
   Future<bool?> _sendDirectOffer(
       HttpClient client, DeviceAddress address, TransferFileMeta meta) async {
