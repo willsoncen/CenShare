@@ -330,6 +330,18 @@ class _ShellState extends State<_Shell> {
     widget.receiver.onClipboardReceived = _onClipboardReceived;
     widget.receiver.onUnpairReceived = _onUnpairReceived;
     widget.bridge.dropEvents.listen(_onDropEvent);
+    widget.bridge.trayEvents.listen((action) {
+      if (!mounted) return;
+      if (action == 'openFull') {
+        unawaited(_switchToFull());
+      } else if (action == 'toggleIsland') {
+        if (_mode == AppMode.island) {
+          unawaited(_switchToFull());
+        } else {
+          unawaited(_switchToIsland());
+        }
+      }
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) => _applyMode());
   }
 

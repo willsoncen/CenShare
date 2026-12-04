@@ -87,7 +87,28 @@ struct SendPage {
     }
   }
 
-  private async sendClipboardToCurrent(): Promise<void> {
+  private extractPasteboardTextSync(): string {
+    try {
+      const data = pasteboard.getSystemPasteboard().getDataSync();
+      const plain = data.getPrimaryText() ?? '';
+      if (plain.length > 0) {
+        return plain;
+      }
+      const html = data.getPrimaryHtml() ?? '';
+      if (html.length > 0) {
+        return html.replace(/<[^>]+>/g, '').trim();
+      }
+      const uri = data.getPrimaryUri() ?? '';
+      if (uri.length > 0) {
+        return uri;
+      }
+    } catch {
+      // ignore
+    }
+    return '';
+  }
+
+  private async sendClipboardTextToCurrent(text: string): Promise<void> {
     if (!this.target) {
       this.status = '请先选择目标设备';
       return;
@@ -95,14 +116,6 @@ struct SendPage {
     if (!this.target.paired) {
       AppState.pendingPairDevice = this.target;
       router.pushUrl({ url: 'pages/PairPage', params: { deviceId: this.target.deviceId, deviceName: this.target.deviceName } });
-      return;
-    }
-    let text = '';
-    try {
-      const data = await pasteboard.getSystemPasteboard().getData();
-      text = data.getPrimaryText() ?? '';
-    } catch {
-      this.status = '读取本机剪贴板失败';
       return;
     }
     if (!text) {
@@ -238,7 +251,8 @@ struct SendPage {
               .fontSize(13)
               .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
                 if (result === PasteButtonOnClickResult.SUCCESS) {
-                  this.sendClipboardToCurrent();
+                  const text = this.extractPasteboardTextSync();
+                  this.sendClipboardTextToCurrent(text);
                 } else {
                   this.status = '未获得剪贴板授权';
                 }

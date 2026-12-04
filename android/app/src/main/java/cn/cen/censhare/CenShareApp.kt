@@ -29,6 +29,23 @@ class CenShareApp : Application() {
     lateinit var tsnetBridge: TsnetBridge
         private set
 
+    @Volatile var lastClipboardFrom: String = ""
+    @Volatile var lastClipboardText: String = ""
+    @Volatile var pendingClipboardApply: Boolean = false
+
+    fun applyClipboardText(fromDeviceName: String, text: String) {
+        lastClipboardFrom = fromDeviceName
+        lastClipboardText = text
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        mainHandler.post {
+            val ok = runCatching {
+                val cm = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("CenShare", text))
+            }.isSuccess
+            pendingClipboardApply = !ok
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
@@ -51,6 +68,14 @@ class CenShareApp : Application() {
         }
         transferManager = TransferManager(this, relayClient)
         receiverServer = ReceiverServer(this)
+        receiverServer.onClipboardReceived = { fromDeviceId, fromDeviceName, text, respond ->
+            if (registry.autoAcceptTrusted && registry.isPaired(fromDeviceId)) {
+                applyClipboardText(fromDeviceName, text)
+                respond(true)
+            } else {
+                respond(false)
+            }
+        }
         history = HistoryStore(this)
         Thread {
             runCatching { Thread.sleep(500) }

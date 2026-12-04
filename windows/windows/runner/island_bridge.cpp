@@ -343,6 +343,11 @@ void IslandBridge::SetIslandMode(const std::string& position, int width,
   corner_radius_ = corner_radius;
   ApplyWindowStyles(true);
   ApplyIslandGeometry();
+  ShowWindow(window_, SW_SHOW);
+}
+
+void IslandBridge::NotifyTrayAction(const std::string& action) {
+  Invoke(action, flutter::EncodableValue());
 }
 
 void IslandBridge::SetFullMode(int width, int height) {
@@ -364,6 +369,8 @@ void IslandBridge::SetFullMode(int width, int height) {
   const int y = work.top + (work.bottom - work.top - h) / 2;
   SetWindowPos(window_, HWND_NOTOPMOST, x, y, w, h,
                SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+  ShowWindow(window_, SW_SHOW);
+  SetForegroundWindow(window_);
 }
 
 void IslandBridge::SetIslandGeometry(const std::string& position, int width,

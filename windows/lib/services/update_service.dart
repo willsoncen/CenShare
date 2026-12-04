@@ -189,6 +189,12 @@ class UpdateService {
           await zipFile.delete();
           continue;
         }
+        final head = await zipFile.openRead(0, 2).first;
+        if (head.length < 2 || head[0] != 0x50 || head[1] != 0x4B) {
+          lastErr = '下载的不是有效 ZIP 更新包';
+          await zipFile.delete();
+          continue;
+        }
         downloaded = true;
         break;
       } catch (e) {
@@ -204,8 +210,10 @@ class UpdateService {
 
     final unzipRes = await Process.run('powershell', [
       '-NoProfile',
+      '-ExecutionPolicy',
+      'Bypass',
       '-Command',
-      'Expand-Archive -Force -Path "${zipFile.path}" -DestinationPath "${extractDir.path}"',
+      'Expand-Archive -Force -LiteralPath "${zipFile.path}" -DestinationPath "${extractDir.path}"',
     ]);
     if (unzipRes.exitCode != 0) {
       throw Exception('解压更新包失败：${unzipRes.stderr}');
@@ -214,27 +222,34 @@ class UpdateService {
     final srcRelease = Directory('${extractDir.path}\\Release');
     final srcPath =
         await srcRelease.exists() ? srcRelease.path : extractDir.path;
+    final newExe = File('$srcPath\\censhare.exe');
+    if (!await newExe.exists()) {
+      throw Exception('更新包结构异常，未找到 censhare.exe');
+    }
     final dstDir = File(Platform.resolvedExecutable).parent.path;
+    final logFile = '$tempDir\\censhare-update.log';
 
+    // 用 UTF-8 BOM 写 PowerShell 脚本并用 robocopy 覆盖整个目录（避免 Copy-Item 嵌套 data\data 或静默失败）。
     final scriptFile = File('$tempDir\\censhare-apply-update.ps1');
-    await scriptFile.writeAsString('''
-param([int]\$AppPid, [string]\$SrcDir, [string]\$DstDir)
-\$deadline = (Get-Date).AddSeconds(15)
+    const scriptBody = '''
+param([int]\$AppPid, [string]\$SrcDir, [string]\$DstDir, [string]\$LogFile)
+Start-Transcript -Path \$LogFile -Force | Out-Null
+\$deadline = (Get-Date).AddSeconds(20)
 while ((Get-Process -Id \$AppPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt \$deadline)) {
   Start-Sleep -Milliseconds 200
 }
 Get-Process -Name 'censhare-tsnet' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 500
-for (\$i = 0; \$i -lt 5; \$i++) {
-  try {
-    Copy-Item -Path (Join-Path \$SrcDir '*') -Destination \$DstDir -Recurse -Force -ErrorAction Stop
-    break
-  } catch {
-    Start-Sleep -Milliseconds 500
-  }
-}
-Start-Process -FilePath (Join-Path \$DstDir 'censhare.exe')
-''');
+Get-Process -Name 'censhare' -ErrorAction SilentlyContinue | Where-Object { \$_.Id -eq \$AppPid } | Stop-Process -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 600
+& robocopy \$SrcDir \$DstDir /E /IS /IT /R:10 /W:1 /NP
+\$rc = \$LASTEXITCODE
+Write-Output "robocopy exit code: \$rc"
+Start-Sleep -Milliseconds 300
+\$exe = Join-Path \$DstDir 'censhare.exe'
+Start-Process -FilePath \$exe -WorkingDirectory \$DstDir
+Stop-Transcript | Out-Null
+''';
+    await scriptFile.writeAsBytes([0xEF, 0xBB, 0xBF, ...utf8.encode(scriptBody)]);
 
     await Process.start(
       'powershell',
@@ -252,9 +267,12 @@ Start-Process -FilePath (Join-Path \$DstDir 'censhare.exe')
         srcPath,
         '-DstDir',
         dstDir,
+        '-LogFile',
+        logFile,
       ],
       mode: ProcessStartMode.detached,
     );
+    await Future.delayed(const Duration(milliseconds: 300));
     exit(0);
   }
 }

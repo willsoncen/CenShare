@@ -66,6 +66,7 @@ class IslandBridge {
   // Re-apply the current mode (used after a DPI change).
   void ReapplyMode();
   void OnTimer(UINT_PTR timer_id);
+  void NotifyTrayAction(const std::string& action);
 
   // Called by IslandDropTarget.
   void OnDragEnter();

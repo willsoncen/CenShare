@@ -318,41 +318,48 @@ class TransferManager(
             directClient
         }
         val candidates = mutableListOf<Triple<cn.cen.censhare.model.DeviceAddress, OkHttpClient, TransferTier>>()
-        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.LAN }?.let {
-            candidates.add(Triple(it, directClient, TransferTier.LAN))
-        }
-        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE }?.let {
-            candidates.add(Triple(it, tsClient, TransferTier.TAILSCALE))
+        val lan = target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.LAN }
+        val ts = target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE }
+        if (target.source == cn.cen.censhare.model.DiscoverySource.TAILSCALE) {
+            ts?.let { candidates.add(Triple(it, tsClient, TransferTier.TAILSCALE)) }
+            lan?.let { candidates.add(Triple(it, directClient, TransferTier.LAN)) }
+        } else {
+            lan?.let { candidates.add(Triple(it, directClient, TransferTier.LAN)) }
+            ts?.let { candidates.add(Triple(it, tsClient, TransferTier.TAILSCALE)) }
         }
         for ((addr, client, tier) in candidates) {
             val cbUrl = "http://${addr.ip}:${addr.port}/clipboard"
             val cbClient = client.newBuilder()
-                .readTimeout(65_000L, TimeUnit.MILLISECONDS)
+                .connectTimeout(2_000L, TimeUnit.MILLISECONDS)
+                .readTimeout(15_000L, TimeUnit.MILLISECONDS)
                 .build()
-            val req = Request.Builder()
-                .url(cbUrl)
-                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                .build()
-            try {
-                val res = cbClient.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) {
-                        null
-                    } else {
-                        val json = runCatching { JSONObject(resp.body?.string() ?: "") }.getOrNull()
-                        if (json != null && json.optBoolean("ok", false)) {
-                            if (json.optBoolean("accepted", false)) {
-                                tier to null
-                            } else {
-                                null to "对方拒绝接收剪贴板"
-                            }
-                        } else {
+            for (attempt in 0 until 2) {
+                val req = Request.Builder()
+                    .url(cbUrl)
+                    .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                    .build()
+                try {
+                    val res = cbClient.newCall(req).execute().use { resp ->
+                        if (!resp.isSuccessful) {
                             null
+                        } else {
+                            val json = runCatching { JSONObject(resp.body?.string() ?: "") }.getOrNull()
+                            if (json != null && json.optBoolean("ok", false)) {
+                                if (json.optBoolean("accepted", false)) {
+                                    tier to null
+                                } else {
+                                    null to "对方拒绝接收剪贴板"
+                                }
+                            } else {
+                                null
+                            }
                         }
                     }
+                    if (res != null) return@withContext res
+                } catch (e: Exception) {
+                    Log.w(TAG, "直连 /clipboard 失败 ($cbUrl, attempt=$attempt): ${e.message}")
+                    if (attempt == 0) delay(150)
                 }
-                if (res != null) return@withContext res
-            } catch (e: Exception) {
-                Log.w(TAG, "直连 /clipboard 失败 ($cbUrl): ${e.message}")
             }
         }
         null to "直连不可达"

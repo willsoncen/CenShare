@@ -105,12 +105,21 @@ export default class EntryAbility extends UIAbility {
       if (!accepted) {
         return false;
       }
+      let wrote = false;
       try {
         const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
-        await pasteboard.getSystemPasteboard().setData(data);
+        pasteboard.getSystemPasteboard().setDataSync(data);
+        wrote = true;
       } catch {
-        // ignore pasteboard write error
+        try {
+          const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
+          await pasteboard.getSystemPasteboard().setData(data);
+          wrote = true;
+        } catch {
+          wrote = false;
+        }
       }
+      AppState.pendingClipboardApply = !wrote;
       AppState.setLastClipboard(fromDeviceName, text);
       const compact = text.replace(/\s+/g, ' ').trim();
       const short = compact.length > 24 ? `${compact.slice(0, 24)}…` : compact;

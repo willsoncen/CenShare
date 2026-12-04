@@ -180,6 +180,7 @@ export class ReceiveServer {
       let totalBytes = 0;
       let headerEnd = -1;
       let expectedTotal = -1;
+      let isChunked = false;
       let handled = false;
       let processing = false;
       let sentContinue = false;
@@ -203,8 +204,10 @@ export class ReceiveServer {
           if (headerEnd >= 0) {
             const headerText = this.decodeAscii(merged.subarray(0, headerEnd));
             const headers = this.parseHeaders(headerText);
+            const te = (headers['transfer-encoding'] ?? '').toLowerCase();
+            isChunked = te.includes('chunked');
             const contentLength = parseInt(headers['content-length'] ?? '0', 10);
-            expectedTotal = headerEnd + 4 + (isNaN(contentLength) ? 0 : contentLength);
+            expectedTotal = isChunked ? -1 : headerEnd + 4 + (isNaN(contentLength) ? 0 : contentLength);
             if (!sentContinue && (headers['expect'] ?? '').toLowerCase() === '100-continue') {
               sentContinue = true;
               client.send({ data: 'HTTP/1.1 100 Continue\r\n\r\n' }).catch(() => {
@@ -214,24 +217,36 @@ export class ReceiveServer {
           }
         }
 
-        if (headerEnd >= 0 && expectedTotal >= 0 && totalBytes >= expectedTotal) {
-          processing = true;
-          const full = this.mergeChunks(chunks, totalBytes);
-          chunks.length = 0;
-          this.tryHandleRequest(client, full, headerEnd)
-            .then((done) => {
-              handled = done;
-              processing = false;
-            })
-            .catch(async () => {
-              handled = true;
-              processing = false;
-              try {
-                await this.sendJson(client, 500, JSON.stringify({ ok: false, error: 'internal_error' }));
-              } catch {
-                // ignore
-              }
-            });
+        if (headerEnd >= 0) {
+          let ready = false;
+          let full: Uint8Array | null = null;
+          if (isChunked) {
+            full = this.mergeChunks(chunks, totalBytes);
+            chunks.length = 0;
+            chunks.push(full);
+            ready = this.isChunkedComplete(full.subarray(headerEnd + 4));
+          } else if (expectedTotal >= 0 && totalBytes >= expectedTotal) {
+            full = this.mergeChunks(chunks, totalBytes);
+            ready = true;
+          }
+          if (ready && full) {
+            processing = true;
+            chunks.length = 0;
+            this.tryHandleRequest(client, full, headerEnd, isChunked)
+              .then((done) => {
+                handled = done;
+                processing = false;
+              })
+              .catch(async () => {
+                handled = true;
+                processing = false;
+                try {
+                  await this.sendJson(client, 500, JSON.stringify({ ok: false, error: 'internal_error' }));
+                } catch {
+                  // ignore
+                }
+              });
+          }
         }
       });
     });
@@ -243,7 +258,51 @@ export class ReceiveServer {
     this.server = null;
   }
 
+  private isChunkedComplete(rawBody: Uint8Array): boolean {
+    return this.decodeChunkedBody(rawBody) !== null;
+  }
+
+  private decodeChunkedBody(rawBody: Uint8Array): Uint8Array | null {
+    const outParts: Uint8Array[] = [];
+    let total = 0;
+    let pos = 0;
+    while (pos < rawBody.byteLength) {
+      let lineEnd = -1;
+      for (let i = pos; i + 1 < rawBody.byteLength; i++) {
+        if (rawBody[i] === 13 && rawBody[i + 1] === 10) {
+          lineEnd = i;
+          break;
+        }
+      }
+      if (lineEnd < 0) {
+        return null;
+      }
+      const sizeText = this.decodeAscii(rawBody.subarray(pos, lineEnd)).split(';')[0].trim();
+      const chunkLen = parseInt(sizeText, 16);
+      if (isNaN(chunkLen) || chunkLen < 0) {
+        return null;
+      }
+      pos = lineEnd + 2;
+      if (chunkLen === 0) {
+        if (pos + 2 <= rawBody.byteLength) {
+          return this.mergeChunks(outParts, total);
+        }
+        return null;
+      }
+      if (pos + chunkLen + 2 > rawBody.byteLength) {
+        return null;
+      }
+      outParts.push(rawBody.slice(pos, pos + chunkLen));
+      total += chunkLen;
+      pos += chunkLen + 2;
+    }
+    return null;
+  }
+
   private mergeChunks(chunks: Uint8Array[], totalBytes: number): Uint8Array {
+    if (chunks.length === 0) {
+      return new Uint8Array(0);
+    }
     if (chunks.length === 1) {
       return chunks[0];
     }
@@ -261,7 +320,12 @@ export class ReceiveServer {
     return decoder.decodeToString(bytes);
   }
 
-  private async tryHandleRequest(client: socket.TCPSocketConnection, bytes: Uint8Array, headerEnd: number): Promise<boolean> {
+  private async tryHandleRequest(
+    client: socket.TCPSocketConnection,
+    bytes: Uint8Array,
+    headerEnd: number,
+    isChunked: boolean
+  ): Promise<boolean> {
     const headerText = this.decodeAscii(bytes.subarray(0, headerEnd));
     const firstLine = headerText.split('\r\n')[0] ?? '';
     const parts = firstLine.split(' ');
@@ -270,12 +334,21 @@ export class ReceiveServer {
     const path = rawTarget.split('?')[0] ?? '/';
 
     const headers = this.parseHeaders(headerText);
-    const contentLength = parseInt(headers['content-length'] ?? '0', 10);
     const bodyStart = headerEnd + 4;
-    if (bytes.byteLength < bodyStart + contentLength) {
-      return false; // 体还没收全
+    let body: Uint8Array;
+    if (isChunked) {
+      const decoded = this.decodeChunkedBody(bytes.subarray(bodyStart));
+      if (decoded === null) {
+        return false;
+      }
+      body = decoded;
+    } else {
+      const contentLength = parseInt(headers['content-length'] ?? '0', 10);
+      if (bytes.byteLength < bodyStart + contentLength) {
+        return false; // 体还没收全
+      }
+      body = bytes.slice(bodyStart, bodyStart + contentLength);
     }
-    const body = bytes.slice(bodyStart, bodyStart + contentLength);
 
     if (method === 'GET' && path === '/identify') {
       const payload: IdentifyPayload = {
@@ -341,13 +414,18 @@ export class ReceiveServer {
     const encoder = new util.TextEncoder();
     const bodyBytes = encoder.encodeInto(jsonBody);
     const statusText = status === 200 ? 'OK' : status === 404 ? 'Not Found' : 'Bad Request';
-    const respHeader = `HTTP/1.1 ${status} ${statusText}\r\nContent-Type: application/json\r\nContent-Length: ${bodyBytes.byteLength}\r\nConnection: close\r\n\r\n`;
+    const respHeader = `HTTP/1.1 ${status} ${statusText}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${bodyBytes.byteLength}\r\nConnection: close\r\n\r\n`;
     const headerBytes = encoder.encodeInto(respHeader);
     const packet = new Uint8Array(headerBytes.byteLength + bodyBytes.byteLength);
     packet.set(headerBytes, 0);
     packet.set(bodyBytes, headerBytes.byteLength);
     await client.send({ data: packet.buffer });
-    await client.close();
+    // 略等内核把响应包刷入回环/网卡再关闭连接，避免 tsnet 入站转发收到提前 RST
+    setTimeout(() => {
+      client.close().catch(() => {
+        // ignore close error
+      });
+    }, 80);
   }
 
   private handleUnpair(jsonText: string): OfferResult {

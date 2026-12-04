@@ -23,6 +23,7 @@ struct Index {
   @State pendingOfferFile: string = '';
   @State lastClipFrom: string = '';
   @State lastClipText: string = '';
+  @State quickClipText: string = '';
   @State historyCount: number = 0;
 
   private tsnetHandler = (_st: TsnetStatus): void => {
@@ -75,6 +76,15 @@ struct Index {
     this.pendingOfferFile = AppState.pendingOffer?.file.fileName ?? '';
     this.lastClipFrom = AppState.lastClipboardFrom;
     this.lastClipText = AppState.lastClipboardText;
+    if (AppState.pendingClipboardApply && AppState.lastClipboardText) {
+      try {
+        const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, AppState.lastClipboardText);
+        pasteboard.getSystemPasteboard().setDataSync(data);
+        AppState.pendingClipboardApply = false;
+      } catch {
+        // retry on manual copy click
+      }
+    }
     this.refreshStatus();
   }
 
@@ -152,17 +162,31 @@ struct Index {
     });
   }
 
-  private async sendClipboardToTargets(targets: DiscoveredDevice[]): Promise<void> {
+  /** 在 PasteButton onClick 同步调用，第一时间消费鸿蒙临时剪贴板授权并兼容纯文本/HTML/URI */
+  private extractPasteboardTextSync(): string {
+    try {
+      const data = pasteboard.getSystemPasteboard().getDataSync();
+      const plain = data.getPrimaryText() ?? '';
+      if (plain.length > 0) {
+        return plain;
+      }
+      const html = data.getPrimaryHtml() ?? '';
+      if (html.length > 0) {
+        return html.replace(/<[^>]+>/g, '').trim();
+      }
+      const uri = data.getPrimaryUri() ?? '';
+      if (uri.length > 0) {
+        return uri;
+      }
+    } catch {
+      // ignore sync error
+    }
+    return '';
+  }
+
+  private async sendTextToTargets(text: string, targets: DiscoveredDevice[]): Promise<void> {
     if (targets.length === 0) {
       this.getUIContext().getPromptAction().showToast({ message: '没有在线的已配对设备' });
-      return;
-    }
-    let text = '';
-    try {
-      const data = await pasteboard.getSystemPasteboard().getData();
-      text = data.getPrimaryText() ?? '';
-    } catch {
-      this.getUIContext().getPromptAction().showToast({ message: '读取剪贴板失败' });
       return;
     }
     if (!text) {
@@ -192,7 +216,8 @@ struct Index {
     }
     try {
       const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, this.lastClipText);
-      await pasteboard.getSystemPasteboard().setData(data);
+      pasteboard.getSystemPasteboard().setDataSync(data);
+      AppState.pendingClipboardApply = false;
       this.getUIContext().getPromptAction().showToast({ message: '已再次复制到剪贴板' });
     } catch {
       this.getUIContext().getPromptAction().showToast({ message: '复制失败' });
@@ -326,28 +351,62 @@ struct Index {
           .margin({ left: 16, right: 16, bottom: 10 })
         }
 
-        // 设备列表标题 + 一键发送剪贴板安全控件
+        // 快捷剪贴板发送卡（既支持系统 PasteButton 一键读取，也支持粘贴/输入文字直发）
+        Row({ space: 8 }) {
+          TextInput({ text: this.quickClipText, placeholder: '粘贴或输入文字发给已配对设备…' })
+            .layoutWeight(1)
+            .height(36)
+            .fontSize(13)
+            .backgroundColor('#F8FAFC')
+            .borderRadius(10)
+            .onChange((v: string) => {
+              this.quickClipText = v;
+            })
+          if (this.quickClipText.trim().length > 0) {
+            Button('发送')
+              .height(34)
+              .fontSize(12.5)
+              .backgroundColor('#2563EB')
+              .padding({ left: 12, right: 12 })
+              .onClick(() => {
+                const txt = this.quickClipText.trim();
+                const pairedOnline = this.devices.filter((dev: DiscoveredDevice) => dev.paired && dev.online);
+                this.quickClipText = '';
+                this.sendTextToTargets(txt, pairedOnline);
+              })
+          } else {
+            PasteButton({ text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+              .height(34)
+              .fontSize(12)
+              .backgroundColor('#2563EB')
+              .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+                if (result === PasteButtonOnClickResult.SUCCESS) {
+                  // 同步在 onClick 回调里立即读取，确保临时授权不过期
+                  const text = this.extractPasteboardTextSync();
+                  const pairedOnline = this.devices.filter((dev: DiscoveredDevice) => dev.paired && dev.online);
+                  this.sendTextToTargets(text, pairedOnline);
+                } else {
+                  this.getUIContext().getPromptAction().showToast({ message: '未获得剪贴板授权，也可在左侧输入框长按粘贴发送' });
+                }
+              })
+          }
+        }
+        .width('100%')
+        .padding({ left: 12, right: 12, top: 8, bottom: 8 })
+        .backgroundColor('#FFFFFF')
+        .border({ width: 1, color: '#E5EAF2', radius: 14 })
+        .margin({ left: 16, right: 16, bottom: 8 })
+
+        // 设备列表标题
         Row({ space: 8 }) {
           Text(`附近设备（${this.devices.length}）`)
             .fontSize(14.5)
             .fontWeight(FontWeight.Bold)
             .fontColor('#334155')
             .layoutWeight(1)
-          PasteButton({ text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
-            .height(30)
-            .fontSize(12)
-            .backgroundColor('#2563EB')
-            .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
-              if (result === PasteButtonOnClickResult.SUCCESS) {
-                const pairedOnline = this.devices.filter((dev: DiscoveredDevice) => dev.paired && dev.online);
-                this.sendClipboardToTargets(pairedOnline);
-              } else {
-                this.getUIContext().getPromptAction().showToast({ message: '未获得剪贴板授权' });
-              }
-            })
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 4, bottom: 8 })
+        .padding({ left: 16, right: 16, top: 2, bottom: 6 })
         .alignItems(VerticalAlign.Center)
 
         if (this.devices.length === 0) {

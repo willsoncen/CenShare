@@ -241,24 +241,34 @@ class MainActivity : AppCompatActivity() {
         }
         app.receiverServer.onClipboardReceived = { fromDeviceId, fromDeviceName, text, respond ->
             val autoAccept = app.registry.autoAcceptTrusted && app.registry.isPaired(fromDeviceId)
-            runOnUiThread {
-                if (autoAccept) {
-                    writeToSystemClipboard(fromDeviceName, text)
-                    respond(true)
-                } else if (!activityResumed || isFinishing) {
-                    respond(false)
-                } else {
-                    val preview = if (text.length > 200) text.take(200) + "…" else text
-                    AlertDialog.Builder(this)
-                        .setTitle("$fromDeviceName 发来剪贴板")
-                        .setMessage(preview)
-                        .setPositiveButton("复制") { _, _ ->
-                            writeToSystemClipboard(fromDeviceName, text)
-                            respond(true)
+            if (autoAccept) {
+                app.applyClipboardText(fromDeviceName, text)
+                respond(true)
+                runOnUiThread {
+                    if (activityResumed && !isFinishing) {
+                        val preview = text.replace(Regex("\\s+"), " ").trim().let {
+                            if (it.length > 24) it.take(24) + "…" else it
                         }
-                        .setNegativeButton("忽略") { _, _ -> respond(false) }
-                        .setCancelable(false)
-                        .show()
+                        Toast.makeText(this, "已复制来自 $fromDeviceName 的剪贴板：$preview", Toast.LENGTH_LONG).show()
+                    }
+                }
+            } else {
+                runOnUiThread {
+                    if (!activityResumed || isFinishing) {
+                        respond(false)
+                    } else {
+                        val preview = if (text.length > 200) text.take(200) + "…" else text
+                        AlertDialog.Builder(this)
+                            .setTitle("$fromDeviceName 发来剪贴板")
+                            .setMessage(preview)
+                            .setPositiveButton("复制") { _, _ ->
+                                writeToSystemClipboard(fromDeviceName, text)
+                                respond(true)
+                            }
+                            .setNegativeButton("忽略") { _, _ -> respond(false) }
+                            .setCancelable(false)
+                            .show()
+                    }
                 }
             }
         }
@@ -280,6 +290,10 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         activityResumed = true
         app.discovery.setForeground(true)
+        if (app.pendingClipboardApply && app.lastClipboardText.isNotEmpty()) {
+            app.pendingClipboardApply = false
+            writeToSystemClipboard(app.lastClipboardFrom, app.lastClipboardText)
+        }
         // 从 ShareActivity 返回时发现可能已被停掉，这里补启动（已在跑时 start() 直接返回）
         // 顺带恢复配对回调：ShareActivity 会改写 pairCode/pairResult 监听，回来要指回本页
         app.discovery.pairCodeListener = { code ->

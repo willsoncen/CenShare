@@ -382,54 +382,66 @@ class TransferManager {
     return null;
   }
 
-  /// 直连发送剪贴板文本：按 LAN → Tailscale 顺序 POST /clipboard。
+  /// 直连发送剪贴板文本：按当前发现通道优先排序（LAN/Tailscale），失败自动重试一次。
   /// 返回实际走的层，拒绝抛 TransferException，不可达返回 null。
   Future<TransferTier?> sendClipboard({
     required Device target,
     required String text,
   }) async {
-    final addrs = _directAddressesOf(target);
+    final rawAddrs = _directAddressesOf(target);
+    final addrs = target.source == DeviceSource.tailscale
+        ? rawAddrs.reversed.toList()
+        : rawAddrs;
+    final payload = utf8.encode(jsonEncode({
+      'id': newUuidV4(),
+      'fromDeviceId': settings.deviceId,
+      'fromDeviceName': settings.deviceName,
+      'text': text,
+      'timestampMs': DateTime.now().millisecondsSinceEpoch,
+    }));
     for (final address in addrs) {
       final tier = address.kind == AddressKind.lan
           ? TransferTier.lan
           : TransferTier.tailscale;
-      final client = HttpClient();
-      client.connectionTimeout = directTimeout;
-      if (address.kind == AddressKind.tailscale) {
-        final proxyPort = tailscale?.proxyPort;
-        if (proxyPort != null) {
-          client.findProxy = (_) => 'PROXY 127.0.0.1:$proxyPort';
+      for (var attempt = 0; attempt < 2; attempt++) {
+        final client = HttpClient();
+        client.connectionTimeout = const Duration(seconds: 2);
+        if (address.kind == AddressKind.tailscale) {
+          final proxyPort = tailscale?.proxyPort;
+          if (proxyPort != null) {
+            client.findProxy = (_) => 'PROXY 127.0.0.1:$proxyPort';
+          }
         }
-      }
-      try {
-        final uri = Uri.parse('http://${address.ip}:${address.port}/clipboard');
-        final req = await client.postUrl(uri).timeout(directTimeout);
-        final payload = utf8.encode(jsonEncode({
-          'id': newUuidV4(),
-          'fromDeviceId': settings.deviceId,
-          'fromDeviceName': settings.deviceName,
-          'text': text,
-          'timestampMs': DateTime.now().millisecondsSinceEpoch,
-        }));
-        req.contentLength = payload.length;
-        req.headers.set('Content-Type', 'application/json; charset=utf-8');
-        req.add(payload);
-        final resp = await req.close().timeout(directOfferTimeout);
-        final body = await resp.transform(utf8.decoder).join();
-        if (resp.statusCode != 200) continue;
-        final json = jsonDecode(body) as Map<String, dynamic>;
-        if (json['ok'] == true && json['accepted'] == true) {
-          return tier;
+        try {
+          final uri =
+              Uri.parse('http://${address.ip}:${address.port}/clipboard');
+          final req =
+              await client.postUrl(uri).timeout(const Duration(seconds: 2));
+          req.contentLength = payload.length;
+          req.headers.set('Content-Type', 'application/json; charset=utf-8');
+          req.add(payload);
+          final resp =
+              await req.close().timeout(const Duration(seconds: 15));
+          final body = await resp.transform(utf8.decoder).join();
+          if (resp.statusCode != 200) break;
+          final json = jsonDecode(body) as Map<String, dynamic>;
+          if (json['ok'] == true && json['accepted'] == true) {
+            return tier;
+          }
+          if (json['ok'] == true && json['accepted'] == false) {
+            throw const TransferException('对方拒绝接收剪贴板', 'transfer_cancelled');
+          }
+          break;
+        } on TransferException {
+          rethrow;
+        } catch (e) {
+          debugPrint('[CenShare TX] direct /clipboard error (attempt=$attempt): $e');
+          if (attempt == 0) {
+            await Future.delayed(const Duration(milliseconds: 150));
+          }
+        } finally {
+          client.close(force: true);
         }
-        if (json['ok'] == true && json['accepted'] == false) {
-          throw const TransferException('对方拒绝接收剪贴板', 'transfer_cancelled');
-        }
-      } on TransferException {
-        rethrow;
-      } catch (e) {
-        debugPrint('[CenShare TX] direct /clipboard error: $e');
-      } finally {
-        client.close(force: true);
       }
     }
     return null;

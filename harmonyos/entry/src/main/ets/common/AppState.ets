@@ -35,6 +35,7 @@ export class AppState {
   /** 最近收到的剪贴板文本 */
   static lastClipboardFrom: string = '';
   static lastClipboardText: string = '';
+  static pendingClipboardApply: boolean = false;
   private static offerListeners: Array<(offer: PendingOffer | null) => void> = [];
   private static pairOfferListeners: Array<(offer: PairOfferMessage | null) => void> = [];
   private static pairCodeListeners: Array<(code: string) => void> = [];

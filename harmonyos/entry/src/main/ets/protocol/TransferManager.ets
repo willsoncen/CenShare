@@ -26,6 +26,7 @@
  */
 import http from '@ohos.net.http';
 import fs from '@ohos.file.fs';
+import util from '@ohos.util';
 import {
   CHUNK_SIZE, DIRECT_TIMEOUT_MS, RELAY_CHUNK_TIMEOUT_MS,
   DiscoveredDevice, FileMeta, HttpChunkAck, PeerAddress, TransferErrorCode,
@@ -261,6 +262,11 @@ export class TransferManager {
     return null;
   }
 
+  private utf8ByteLength(text: string): number {
+    const encoder = new util.TextEncoder();
+    return encoder.encodeInto(text).byteLength;
+  }
+
   async sendClipboard(target: DiscoveredDevice, text: string): Promise<ClipboardSendResult> {
     const urls = this.orderedEndpoints(target, '/clipboard');
     const body: DirectClipboardRequest = {
@@ -270,33 +276,47 @@ export class TransferManager {
       text: text,
       timestampMs: Date.now()
     };
+    const jsonStr = JSON.stringify(body);
+    const byteLen = String(this.utf8ByteLength(jsonStr));
     for (const item of urls) {
-      const req = http.createHttp();
-      try {
-        const headers: Record<string, string> = item.tsTarget
-          ? { 'Content-Type': 'application/json', 'X-Tsnet-Target': item.tsTarget }
-          : { 'Content-Type': 'application/json' };
-        const resp = await req.request(item.url, {
-          method: http.RequestMethod.POST,
-          header: headers,
-          extraData: JSON.stringify(body),
-          connectTimeout: 2000,
-          readTimeout: 15000
-        });
-        if (resp.responseCode !== 200) {
-          continue;
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const req = http.createHttp();
+        try {
+          const headers: Record<string, string> = item.tsTarget
+            ? {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Content-Length': byteLen,
+                'X-Tsnet-Target': item.tsTarget
+              }
+            : {
+                'Content-Type': 'application/json; charset=utf-8',
+                'Content-Length': byteLen
+              };
+          const resp = await req.request(item.url, {
+            method: http.RequestMethod.POST,
+            header: headers,
+            extraData: jsonStr,
+            connectTimeout: 2000,
+            readTimeout: 15000
+          });
+          if (resp.responseCode !== 200) {
+            break;
+          }
+          const data = JSON.parse(resp.result as string) as DirectOfferResponse;
+          if (data.ok && data.accepted === true) {
+            return { ok: true, tier: item.tier };
+          }
+          if (data.ok && data.accepted === false) {
+            return { ok: false, message: '对方拒绝接收剪贴板' };
+          }
+          break;
+        } catch {
+          if (attempt === 0) {
+            await new Promise<void>((resolve) => setTimeout(resolve, 150));
+          }
+        } finally {
+          req.destroy();
         }
-        const data = JSON.parse(resp.result as string) as DirectOfferResponse;
-        if (data.ok && data.accepted === true) {
-          return { ok: true, tier: item.tier };
-        }
-        if (data.ok && data.accepted === false) {
-          return { ok: false, message: '对方拒绝接收剪贴板' };
-        }
-      } catch {
-        // try next tier
-      } finally {
-        req.destroy();
       }
     }
     return { ok: false, message: '直连不可达' };

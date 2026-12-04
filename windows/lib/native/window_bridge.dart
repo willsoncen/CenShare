@@ -51,9 +51,13 @@ class WindowBridge {
   static const MethodChannel _channel = MethodChannel('censhare/island');
 
   final _dropController = StreamController<DropEvent>.broadcast();
+  final _trayController = StreamController<String>.broadcast();
 
   /// 文件拖拽事件流：enter / over / leave / drop。
   Stream<DropEvent> get dropEvents => _dropController.stream;
+
+  /// 任务栏托盘菜单事件：openFull / toggleIsland。
+  Stream<String> get trayEvents => _trayController.stream;
 
   WindowBridge() {
     _channel.setMethodCallHandler(_handleCall);
@@ -61,6 +65,12 @@ class WindowBridge {
 
   Future<dynamic> _handleCall(MethodCall call) async {
     switch (call.method) {
+      case 'onTrayOpenFull':
+        _trayController.add('openFull');
+        break;
+      case 'onTrayToggleIsland':
+        _trayController.add('toggleIsland');
+        break;
       case 'onDragEnter':
         _dropController.add(const DropEvent(DropEventKind.enter));
         break;

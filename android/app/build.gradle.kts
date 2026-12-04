@@ -13,8 +13,8 @@ android {
         applicationId = "cn.cen.censhare"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "1.0.11"
+        versionCode = System.getenv("CENSHARE_VERSION_CODE")?.toIntOrNull() ?: 100
+        versionName = "1.0.${System.getenv("CENSHARE_VERSION_CODE")?.toIntOrNull() ?: 100}"
         buildConfigField("String", "BUILD_TIME", "\"${System.getenv("CENSHARE_BUILD_TIME") ?: ""}\"")
         buildConfigField("String", "COMMIT_SHA", "\"${System.getenv("CENSHARE_COMMIT_SHA") ?: ""}\"")
 
@@ -23,14 +23,14 @@ android {
         // 不要在这里写死真实地址或口令，也不要从环境变量读。
     }
 
-    // v1 + v2 都签：只签 v2 的 APK 在部分机型（Pixel）上
-    // 经 Package Installer 安装会直接报“应用未安装”，
-    // 连 Play Protect 提示都出不来。
-    // 注意：这里引用 debug keystore，workflow 里“Ensure debug keystore
-    // exists”那步会在 Gradle 配置之前先把它生成好，否则配置期
-    // 读不到 keystore 文件会直接让构建失败。
+    // 使用仓库内固定 debug.keystore（标准 androiddebugkey），确保每次 CI 构建
+    // 签名证书完全一致，Android 在线更新可直接覆盖升级，不会报签名冲突。
     signingConfigs {
         getByName("debug") {
+            storeFile = file("debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
             isV1SigningEnabled = true
             isV2SigningEnabled = true
         }

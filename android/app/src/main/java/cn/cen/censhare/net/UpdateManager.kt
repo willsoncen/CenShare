@@ -186,6 +186,11 @@ object UpdateManager {
                         throw IllegalStateException("下载的 APK 不完整")
                     }
                 }
+                val head = ByteArray(2)
+                apkFile.inputStream().use { it.read(head) }
+                if (head[0].toInt() != 0x50 || head[1].toInt() != 0x4B) {
+                    throw IllegalStateException("下载的不是有效 APK（镜像返回异常页面）")
+                }
                 downloaded = true
                 break
             } catch (e: Exception) {
@@ -204,6 +209,7 @@ object UpdateManager {
         )
         val intent = Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
+            clipData = android.content.ClipData.newRawUri("", uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
         }
         context.startActivity(intent)
