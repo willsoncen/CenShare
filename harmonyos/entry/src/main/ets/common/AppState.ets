@@ -10,7 +10,7 @@ import { TransferManager } from '../protocol/TransferManager';
 import { ReceiveServer } from '../protocol/ReceiveServer';
 import { PairingManager } from '../protocol/PairingManager';
 import { TsnetBridge } from '../protocol/TsnetBridge';
-import { DiscoveredDevice, PendingOffer, PendingShareFile } from '../protocol/Types';
+import { DiscoveredDevice, FileMeta, PendingOffer, PendingShareFile } from '../protocol/Types';
 
 export class AppState {
   static discovery = new DiscoveryManager();
@@ -40,7 +40,7 @@ export class AppState {
     AppState.offerListeners.forEach((l) => l(offer));
   }
 
-  static waitForDirectOfferDecision(transferId: string, fromDeviceName: string, file: PendingOffer['file']): Promise<boolean> {
+  static waitForDirectOfferDecision(transferId: string, fromDeviceName: string, file: FileMeta): Promise<boolean> {
     AppState.setPendingOffer({
       transferId: transferId,
       fromDeviceName: fromDeviceName,

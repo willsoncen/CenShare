@@ -8,6 +8,7 @@ import router from '@ohos.router';
 import picker from '@ohos.file.picker';
 import { AppState } from '../common/AppState';
 import { DiscoveredDevice, FileMeta, TransferTier, tierStatusLabel } from '../protocol/Types';
+import { SendResult } from '../protocol/TransferManager';
 
 @Entry
 @Component
@@ -80,9 +81,9 @@ struct SendPage {
 
       const relay = AppState.relay;
       const hasDirect = this.target.addresses.length > 0;
-      let result = hasDirect
+      let result: SendResult = hasDirect
         ? await AppState.transfer.sendFile(this.filePath, this.target, meta, '', '')
-        : { ok: false, tier: 'relay' as TransferTier, error: 'timeout' as const, message: '' };
+        : { ok: false, tier: 'relay', error: 'timeout', message: '' };
 
       if (!result.ok && result.error !== 'transfer_cancelled' && relay && relay.isConnected()) {
         this.status = '直连未通，尝试经中转请求…';
