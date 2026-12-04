@@ -417,7 +417,8 @@ export class TransferManager {
         }
         const offset = chunkIndex * CHUNK_SIZE;
         const len = Math.min(CHUNK_SIZE, meta.fileSize - offset);
-        const fullBytes = new Uint8Array(len);
+        const rawBuf = new ArrayBuffer(len);
+        const fullBytes = new Uint8Array(rawBuf);
         let filled = 0;
         while (filled < len) {
           const piece = new ArrayBuffer(len - filled);
@@ -428,7 +429,7 @@ export class TransferManager {
           fullBytes.set(new Uint8Array(piece, 0, n), filled);
           filled += n;
         }
-        const buf: ArrayBuffer = filled === len ? fullBytes.buffer : fullBytes.slice(0, filled).buffer;
+        const buf: ArrayBuffer = filled === len ? rawBuf : rawBuf.slice(0, filled);
 
         const url = `${baseUrl}?transferId=${meta.transferId}&token=${encodeURIComponent(token)}&chunkIndex=${chunkIndex}`;
         const ok = await this.postChunk(url, buf, meta, chunkIndex, Math.max(readTimeoutMs, 30000), retryOn503, tsTarget);
