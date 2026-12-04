@@ -268,7 +268,12 @@ class MainActivity : AppCompatActivity() {
      * 不再打开输入码的 PairingActivity——之前发起方也进输入页，
      * 两边都等对方先出码，配对就卡住了。 */
     private fun onDeviceClicked(device: Device) {
-        if (!Pairing.isPaired(app.registry, device) && app.relayClient.isConnected) {
+        val hasDirect = device.addresses.any {
+            it.kind == cn.cen.censhare.model.AddressKind.LAN ||
+                it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE
+        }
+        val needsRelayPair = device.source == cn.cen.censhare.model.DiscoverySource.RELAY || !hasDirect
+        if (needsRelayPair && !Pairing.isPaired(app.registry, device) && app.relayClient.isConnected) {
             AlertDialog.Builder(this)
                 .setTitle(device.deviceName)
                 .setMessage("这台设备还没配对。配对后才能直接发文件。")

@@ -767,7 +767,12 @@ class _ShellState extends State<_Shell> {
   void requestSend(Device device, File file,
       {VoidCallback? onFileConsumed}) {
     if (!mounted) return;
-    if (!widget.settings.isTrusted(device.deviceId) && !device.paired) {
+    final hasDirect = device.addresses.any(
+        (a) => a.kind == AddressKind.lan || a.kind == AddressKind.tailscale);
+    final needsRelayPair = device.source == DeviceSource.relay || !hasDirect;
+    if (needsRelayPair &&
+        !widget.settings.isTrusted(device.deviceId) &&
+        !device.paired) {
       // 未配对：记下这次待发送（设备 + 文件），直接发起配对；
       // 配对码弹框由 pair_code 到达时自动弹（_onPairCode），
       // 配对成功后 _onPairResult 自动把待发送的文件发出去。

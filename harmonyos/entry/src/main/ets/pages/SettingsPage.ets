@@ -159,10 +159,21 @@ struct SettingsPage {
                 this.relayToken = v;
                 setRelayToken(v);
               })
-            Text('口令只存在本机，改完重启应用生效。')
-              .fontSize(12)
-              .fontColor('#888888')
+            Button('连接中转服务器')
               .width('100%')
+              .onClick(() => {
+                const url = this.relayUrl.trim();
+                if (!url) {
+                  this.getUIContext().getPromptAction().showToast({ message: '请先填写 Relay 地址' });
+                  return;
+                }
+                AppState.initRelay(url, AppState.discovery.getLanIp(), this.relayToken.trim());
+                AppState.relay?.connect().then(() => {
+                  this.getUIContext().getPromptAction().showToast({ message: '正在连接中转服务器…' });
+                }).catch((e: Error) => {
+                  this.getUIContext().getPromptAction().showToast({ message: `连接失败：${e.message ?? ''}` });
+                });
+              })
           }
           .width('100%')
           .padding(14)

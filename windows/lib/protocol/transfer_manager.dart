@@ -97,19 +97,22 @@ class TransferManager {
       chunkCount: chunkCount,
     );
 
-    // 1) 未配对设备不能直接发（协议 §6）。UI 层已先拦截，这里再守一道。
+    // 1) 仅依赖 Relay 的未配对设备不能直接发（协议 §6）；有局域网/Tailscale 直连地址且非仅 Relay 发现时可直接走 POST /offer。
+    final fallbackDirectAddrs = _directAddressesOf(target);
+    final requireRelayPair =
+        target.source == DeviceSource.relay || fallbackDirectAddrs.isEmpty;
     if (relay.connected &&
+        requireRelayPair &&
         !settings.isTrusted(target.deviceId) &&
         !target.paired) {
       throw const TransferException('未配对，请先配对', 'not_paired');
     }
 
     // 2) 信令：经 Relay 请求对方接受（协议 §4.4）。
-    //    若 Relay 不在线或对方不在 Relay 上（但有局域网/Tailscale 直连地址），
-    //    退化为直连 HTTP POST /offer 邀请。
+    //    若目标非 Relay 发现且已有局域网/Tailscale 直连地址，直接走 HTTP POST /offer 邀请，不卡 60 秒等 Relay。
     TransferAccept? accept;
-    final fallbackDirectAddrs = _directAddressesOf(target);
-    if (relay.connected) {
+    if (relay.connected &&
+        (target.source == DeviceSource.relay || fallbackDirectAddrs.isEmpty)) {
       final completer = Completer<TransferAccept>();
       _pendingAccepts[transferId] = completer;
       relay.requestTransfer(

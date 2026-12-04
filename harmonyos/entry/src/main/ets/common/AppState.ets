@@ -11,7 +11,7 @@ import { TransferManager } from '../protocol/TransferManager';
 import { ReceiveServer } from '../protocol/ReceiveServer';
 import { PairingManager } from '../protocol/PairingManager';
 import { TsnetBridge } from '../protocol/TsnetBridge';
-import { DiscoveredDevice, FileMeta, PairOfferMessage, PendingOffer, PendingShareFile } from '../protocol/Types';
+import { DiscoveredDevice, FileMeta, PairOfferMessage, PendingOffer, PendingShareFile, SignalMessage } from '../protocol/Types';
 
 export class AppState {
   static discovery = new DiscoveryManager();
@@ -119,9 +119,19 @@ export class AppState {
     }
   }
 
+  private static relayMsgHandler: ((msg: SignalMessage) => void) | null = null;
+
+  static setRelayMessageHandler(handler: (msg: SignalMessage) => void): void {
+    AppState.relayMsgHandler = handler;
+    AppState.relay?.onMessage(handler);
+  }
+
   static initRelay(relayWsUrl: string, lanIp: string, relayToken: string = ''): void {
     if (!AppState.relay) {
       AppState.relay = new RelayClient(relayWsUrl, lanIp, relayToken);
+      if (AppState.relayMsgHandler) {
+        AppState.relay.onMessage(AppState.relayMsgHandler);
+      }
     }
   }
 

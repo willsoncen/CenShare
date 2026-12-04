@@ -47,45 +47,46 @@ export default class EntryAbility extends UIAbility {
     AppState.discovery.loadManualDevices();
     setInterval(() => AppState.discovery.sweepOffline(), 10000);
 
+    AppState.setRelayMessageHandler((msg) => {
+      if (msg.type === 'device_list') {
+        AppState.discovery.mergeRelayDevices(msg.devices);
+      } else if (msg.type === 'transfer_offer') {
+        AppState.setPendingOffer({
+          transferId: msg.transferId,
+          fromDeviceName: msg.fromDeviceName,
+          file: msg.file
+        });
+        this.promptIncomingOffer(msg.transferId, msg.fromDeviceName, msg.file.fileName, msg.file.fileSize);
+      } else if (msg.type === 'pair_code') {
+        AppState.setPendingPairCode(msg.code);
+        this.promptPairCode(msg.code);
+      } else if (msg.type === 'pair_offer') {
+        AppState.setPendingPairOffer(msg);
+        this.promptPairOffer(msg.fromDeviceId, msg.fromDeviceName, msg.code);
+      } else if (msg.type === 'pair_result') {
+        if (msg.ok && msg.pairedDeviceId) {
+          addPairedDevice(msg.pairedDeviceId);
+          AppState.discovery.refreshPairedFlags();
+        }
+        AppState.setPendingPairOffer(null);
+        AppState.setPendingPairCode('');
+        const pendingDev = AppState.pendingPairDevice;
+        AppState.pendingPairDevice = null;
+        AppState.uiContext?.getPromptAction().showToast({
+          message: msg.ok ? '配对成功，以后可以直接发送' : '配对失败，请重试'
+        });
+        if (msg.ok && pendingDev && (!msg.pairedDeviceId || msg.pairedDeviceId === pendingDev.deviceId)) {
+          AppState.selectedTarget = pendingDev;
+          router.pushUrl({ url: 'pages/SendPage' }).catch(() => {
+            // ignore
+          });
+        }
+      }
+    });
+
     const relayUrl = getRelayUrl();
     if (relayUrl) {
       AppState.initRelay(relayUrl, lanIp, getRelayToken());
-      AppState.relay?.onMessage((msg) => {
-        if (msg.type === 'device_list') {
-          AppState.discovery.mergeRelayDevices(msg.devices);
-        } else if (msg.type === 'transfer_offer') {
-          AppState.setPendingOffer({
-            transferId: msg.transferId,
-            fromDeviceName: msg.fromDeviceName,
-            file: msg.file
-          });
-          this.promptIncomingOffer(msg.transferId, msg.fromDeviceName, msg.file.fileName, msg.file.fileSize);
-        } else if (msg.type === 'pair_code') {
-          AppState.setPendingPairCode(msg.code);
-          this.promptPairCode(msg.code);
-        } else if (msg.type === 'pair_offer') {
-          AppState.setPendingPairOffer(msg);
-          this.promptPairOffer(msg.fromDeviceId, msg.fromDeviceName, msg.code);
-        } else if (msg.type === 'pair_result') {
-          if (msg.ok && msg.pairedDeviceId) {
-            addPairedDevice(msg.pairedDeviceId);
-            AppState.discovery.refreshPairedFlags();
-          }
-          AppState.setPendingPairOffer(null);
-          AppState.setPendingPairCode('');
-          const pendingDev = AppState.pendingPairDevice;
-          AppState.pendingPairDevice = null;
-          AppState.uiContext?.getPromptAction().showToast({
-            message: msg.ok ? '配对成功，以后可以直接发送' : '配对失败，请重试'
-          });
-          if (msg.ok && pendingDev && (!msg.pairedDeviceId || msg.pairedDeviceId === pendingDev.deviceId)) {
-            AppState.selectedTarget = pendingDev;
-            router.pushUrl({ url: 'pages/SendPage' }).catch(() => {
-              // ignore
-            });
-          }
-        }
-      });
       AppState.relay?.connect().catch(() => {
         // Relay 未配置/不可达时不阻塞启动，发现仍靠局域网组播 + 手动 Tailscale。
       });
