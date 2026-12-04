@@ -128,7 +128,7 @@ export class ReceiveServer {
   async start(): Promise<void> {
     this.ensureDownloadDir();
     this.server = socket.constructTCPSocketServerInstance();
-    await this.server.listen({ address: '0.0.0.0', port: TRANSFER_PORT });
+    await this.server.listen({ address: '0.0.0.0', port: TRANSFER_PORT, family: 1 });
     this.server.on('connect', (client: socket.TCPSocketConnection) => {
       const chunks: Uint8Array[] = [];
       let totalBytes = 0;

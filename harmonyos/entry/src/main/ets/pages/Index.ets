@@ -22,6 +22,7 @@ struct Index {
   @State historyCount: number = 0;
 
   aboutToAppear(): void {
+    AppState.uiContext = this.getUIContext();
     this.deviceName = getDeviceName();
     this.devices = AppState.discovery.getDevices();
     this.historyCount = getHistory().length;
@@ -43,6 +44,7 @@ struct Index {
   }
 
   onPageShow(): void {
+    AppState.uiContext = this.getUIContext();
     this.pendingOfferName = AppState.pendingOffer?.fromDeviceName ?? '';
     this.pendingOfferFile = AppState.pendingOffer?.file.fileName ?? '';
     this.refreshStatus();
@@ -173,7 +175,7 @@ struct Index {
                   .onClick(() => {
                     AppState.selectedTarget = d;
                     if (!d.paired && this.relayOnline) {
-                      AppState.uiContext?.getPromptAction().showDialog({
+                      this.getUIContext().getPromptAction().showDialog({
                         title: d.deviceName,
                         message: '这台设备还没配对。配对后才能直接发文件。',
                         buttons: [
@@ -182,7 +184,8 @@ struct Index {
                         ]
                       }).then((res) => {
                         if (res.index === 1) {
-                          AppState.startPairWith(d);
+                          AppState.pendingPairDevice = d;
+                          router.pushUrl({ url: 'pages/PairPage', params: { deviceId: d.deviceId, deviceName: d.deviceName } });
                         }
                       }).catch(() => {
                         // ignore
@@ -206,7 +209,8 @@ struct Index {
                         .padding({ left: 8, right: 8 })
                         .margin({ left: 6 })
                         .onClick(() => {
-                          AppState.startPairWith(d);
+                          AppState.pendingPairDevice = d;
+                          router.pushUrl({ url: 'pages/PairPage', params: { deviceId: d.deviceId, deviceName: d.deviceName } });
                         })
                     } else {
                       Text('未配对')

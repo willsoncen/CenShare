@@ -24,6 +24,7 @@
 import socket from '@ohos.net.socket';
 import http from '@ohos.net.http';
 import wifiManager from '@ohos.wifi';
+import connection from '@ohos.net.connection';
 import { DiscoveredDevice, DeviceInfo, LocalAddresses, PeerAddress, Platform, MULTICAST_ADDR, MULTICAST_PORT, TRANSFER_PORT } from './Types';
 import { getManualDevices, getPairedDeviceIds, getTailscaleIp, buildSelfDevice } from './DeviceStore';
 import { TsnetBridge } from './TsnetBridge';
@@ -83,6 +84,7 @@ export class DiscoveryManager {
 
   /** 取本机局域网 IP（WiFi 已连接时） */
   async refreshLocalAddresses(): Promise<LocalAddresses> {
+    this.lanIp = '';
     try {
       // @ohos.wifi 的 getLinkedInfo 是异步的；WifiLinkedInfo.ipAddress 是整型 IPv4，需转点分十进制。
       const info = await wifiManager.getLinkedInfo();
@@ -90,6 +92,21 @@ export class DiscoveryManager {
       this.lanIp = n ? `${n & 0xff}.${(n >> 8) & 0xff}.${(n >> 16) & 0xff}.${(n >> 24) & 0xff}` : '';
     } catch {
       this.lanIp = '';
+    }
+    if (!this.lanIp) {
+      try {
+        const netHandle = await connection.getDefaultNet();
+        const props = await connection.getConnectionProperties(netHandle);
+        for (const linkAddr of props.linkAddresses ?? []) {
+          const addr = linkAddr.address?.address ?? '';
+          if (addr && !addr.includes(':') && !addr.startsWith('127.')) {
+            this.lanIp = addr;
+            break;
+          }
+        }
+      } catch {
+        // ignore
+      }
     }
     this.tailscaleIp = TsnetBridge.instance?.currentIp() || getTailscaleIp();
     return { lanIp: this.lanIp, tailscaleIp: this.tailscaleIp };

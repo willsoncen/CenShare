@@ -246,10 +246,6 @@ func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string
 		return
 	}
 
-	if forwardPort > 0 {
-		go startInboundForwarder(ctx, srv, forwardPort)
-	}
-
 	go func() {
 		watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
 		if err != nil {
@@ -293,6 +289,9 @@ func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string
 	if _, err := srv.Up(ctx); err != nil && ctx.Err() == nil {
 		setSnap(statusSnapshot{State: "error", Error: err.Error()})
 		return
+	}
+	if forwardPort > 0 {
+		go startInboundForwarder(ctx, srv, forwardPort)
 	}
 	<-ctx.Done()
 }
