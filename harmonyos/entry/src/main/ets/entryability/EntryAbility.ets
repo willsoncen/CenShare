@@ -20,6 +20,8 @@ import { DiscoveryManager } from '../protocol/DiscoveryManager';
 import { PendingShareFile } from '../protocol/Types';
 
 export default class EntryAbility extends UIAbility {
+  private sweepTimer: number = -1;
+
   async onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): Promise<void> {
     AppState.context = this.context;
     AppState.initTsnet(this.context);
@@ -128,7 +130,7 @@ export default class EntryAbility extends UIAbility {
     await AppState.discovery.startLanDiscovery();
     AppState.discovery.startTailscaleProbe();
     AppState.discovery.loadManualDevices();
-    setInterval(() => AppState.discovery.sweepOffline(), 10000);
+    this.sweepTimer = setInterval(() => AppState.discovery.sweepOffline(), 15000);
 
     AppState.setRelayMessageHandler((msg) => {
       if (msg.type === 'device_list') {
@@ -335,7 +337,19 @@ export default class EntryAbility extends UIAbility {
     });
   }
 
+  onForeground(): void {
+    AppState.discovery.setForeground(true);
+  }
+
+  onBackground(): void {
+    AppState.discovery.setForeground(false);
+  }
+
   async onDestroy(): Promise<void> {
+    if (this.sweepTimer >= 0) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = -1;
+    }
     await AppState.discovery.stop();
     await AppState.relay?.disconnect();
     await AppState.receiveServer?.stop();

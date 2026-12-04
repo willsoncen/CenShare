@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
@@ -13,19 +14,8 @@ import '../services/settings_service.dart';
 import '../services/tailscale_service.dart';
 import '../services/update_service.dart';
 
-/// 完整窗口：设备列表 / 发送 / 接收 / 设置（中文 UI）。
-///
-/// - 设备列表：三路发现合并去重，每台设备旁显示层级标识
-///   （局域网 / Tailscale / 中转），传输中显示当前层级与进度。
-/// - 发送：应用内选文件，再选目标设备。
-/// - 设置：设备名、中转地址、中转口令、接收目录、信任设备自动接收、
-///   手动添加 Tailscale 设备（填对方 100.x IP + 端口 53317，跨网保底）、
-///   浮岛位置与开关。
-///
-/// 注意：配对、接收邀请、收到文件这些事件不在这里处理，
-/// 它们挂在 main.dart 的 _Shell 上——HomePage 一收起来（切到浮岛）
-/// 监听就没了，手机发文件过来没人接。shell 常驻，两种模式下
-/// 事件都能处理；需要弹框的事件先切回完整窗口再弹。
+/// 完整窗口：现代桌面双栏布局（左侧导航栏 + 右侧卡片工作区）。
+/// 修复了切浮岛/切窗口时的 StreamSubscription 泄漏，全面提升视觉质感。
 class HomePage extends StatefulWidget {
   final SettingsService settings;
   final RelayClient relay;
@@ -34,29 +24,15 @@ class HomePage extends StatefulWidget {
   final HistoryService history;
   final TailscaleService tailscale;
 
-  /// 历史刷新信号：shell 收到/发完文件就 +1，这里听到就重读历史。
   final ValueNotifier<int> historyTick;
 
-  /// 请求发送（完整窗口点“发送”时调）：shell 负责配对检查，
-  /// 未配对就发起配对、成功后自动发；已配对直接发。
-  /// onFileConsumed 在文件被真正接手（开始发送）时回调，
-  /// 这里用它清掉待选文件。
   final void Function(Device device, File file,
       {VoidCallback? onFileConsumed}) onRequestSend;
 
-  /// 显式发起配对（点“配对”按钮）。
   final void Function(Device device) onRequestPair;
-
-  /// 双向取消配对（清除本地信任并同步通知对方）。
   final Future<void> Function(Device device) onUnpairDevice;
-
-  /// 发送本机剪贴板给目标设备。
   final void Function(Device device) onSendClipboard;
-
-  /// 收起为浮岛。
   final VoidCallback onCollapseToIsland;
-
-  /// 浮岛位置变化（设置里选）：shell 保存并实时移动浮岛。
   final void Function(IslandPosition position) onIslandPositionChanged;
 
   const HomePage({
@@ -81,23 +57,17 @@ class HomePage extends StatefulWidget {
 }
 
 class _HomePageState extends State<HomePage> {
+  int _tabIndex = 0;
   List<Device> _devices = [];
   List<HistoryEntry> _history = [];
   bool _relayConnected = false;
 
-  /// 正在发送：transferId → 进度。
   final Map<String, TransferProgress> _sending = {};
-
-  /// 当前选中的待发送文件（选文件后、选设备前）。
   File? _pendingFile;
   int? _pendingFileSize;
 
-  /// 设置页的输入框控制器：必须作为 State 字段只建一次，
-  /// 不能在 _buildSettingsTab() 里每次重建都 new 一个。
-  /// 之前每次 setState 都会重建控制器并用 settings 里的旧值覆盖，
-  /// 用户在一个格子里输完、没按回车就去另一个格子按回车，
-  /// 回车触发的 setState 会把没保存的那个格子清空
-  ///（比如先填中转地址、再填口令按回车，地址就丢了）。
+  final List<StreamSubscription<dynamic>> _subs = [];
+
   late final TextEditingController _settingsNameController;
   late final TextEditingController _settingsRelayController;
   late final TextEditingController _settingsRelayTokenController;
@@ -117,21 +87,20 @@ class _HomePageState extends State<HomePage> {
         TextEditingController(text: widget.settings.tailscaleControlUrl);
     _settingsTsAuthKeyController =
         TextEditingController(text: widget.settings.tailscaleAuthKey);
-    widget.discovery.devicesStream.listen((devices) {
+
+    _subs.add(widget.discovery.devicesStream.listen((devices) {
       if (!mounted) return;
       setState(() => _devices = devices);
-    });
-    widget.relay.deviceListStream.listen((devices) {
+    }));
+    _subs.add(widget.relay.deviceListStream.listen((devices) {
       widget.discovery.updateRelayDevices(devices);
-    });
-    // Relay 在 runApp 之前就已经连上并发出过 true，监听会错过它，
-    // 所以先读一次当前值，再监听后续变化。
+    }));
     _relayConnected = widget.relay.connected;
-    widget.relay.connectionStream.listen((connected) {
+    _subs.add(widget.relay.connectionStream.listen((connected) {
       if (!mounted) return;
       setState(() => _relayConnected = connected);
-    });
-    widget.transfers.progressStream.listen((progress) {
+    }));
+    _subs.add(widget.transfers.progressStream.listen((progress) {
       if (!mounted) return;
       setState(() {
         if (progress.status == 'done' || progress.status == 'failed') {
@@ -140,9 +109,10 @@ class _HomePageState extends State<HomePage> {
           _sending[progress.transferId] = progress;
         }
       });
-    });
+    }));
     widget.historyTick.addListener(_onHistoryTick);
     _refreshHistory();
+    widget.discovery.refreshPairing();
   }
 
   void _onHistoryTick() {
@@ -154,8 +124,6 @@ class _HomePageState extends State<HomePage> {
     if (mounted) setState(() => _history = all);
   }
 
-  // ---------- 发送 ----------
-
   Future<void> _pickFile() async {
     final result = await FilePicker.platform.pickFiles();
     if (result == null || result.files.single.path == null) return;
@@ -166,13 +134,12 @@ class _HomePageState extends State<HomePage> {
     });
   }
 
-  /// 长按设备取消配对：清掉本机信任记录，列表里也改回未配对。
   Future<void> _unpairDevice(Device device) async {
     final confirm = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(device.deviceName),
-        content: const Text('取消与这台设备的配对？取消后下次发送需要重新配对。'),
+        content: const Text('取消与这台设备的配对？将同步通知对方取消，之后可随时重新配对。'),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),
@@ -189,8 +156,6 @@ class _HomePageState extends State<HomePage> {
     await widget.onUnpairDevice(device);
   }
 
-  /// 点“发送”：文件交给 shell，shell 负责配对检查 / 发起配对 /
-  /// 配对成功后自动发 / 直接发。文件被接手后清掉待选。
   void _sendTo(Device device) {
     final file = _pendingFile;
     if (file == null) {
@@ -217,84 +182,252 @@ class _HomePageState extends State<HomePage> {
 
   @override
   Widget build(BuildContext context) {
-    return DefaultTabController(
-      length: 3,
-      child: Scaffold(
-        appBar: AppBar(
-          title: const Text('CenShare'),
-          bottom: const TabBar(tabs: [
-            Tab(text: '设备'),
-            Tab(text: '历史'),
-            Tab(text: '设置'),
-          ]),
-          actions: [
-            Padding(
-              padding: const EdgeInsets.only(right: 12),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
+    return Scaffold(
+      body: Row(
+        children: [
+          _buildSidebar(),
+          Expanded(
+            child: Container(
+              color: const Color(0xFFF4F6FA),
+              child: IndexedStack(
+                index: _tabIndex,
                 children: [
-                  _StatusChip(
-                    color: widget.discovery.lanActive
-                        ? Colors.green
-                        : Colors.grey,
-                    label: widget.discovery.lanActive
-                        ? (widget.discovery.lanIp != null
-                            ? '局域网 ${widget.discovery.lanIp}'
-                            : '局域网 已开启')
-                        : '局域网 未就绪',
+                  _buildDevicesTab(),
+                  _buildHistoryTab(),
+                  _buildSettingsTab(),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildSidebar() {
+    return Container(
+      width: 212,
+      decoration: const BoxDecoration(
+        color: Colors.white,
+        border: Border(right: BorderSide(color: Color(0xFFE5EAF2))),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          // 品牌头部
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 22, 16, 18),
+            child: Row(
+              children: [
+                Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    gradient: const LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [Color(0xFF2563EB), Color(0xFF4F46E5)],
+                    ),
+                    borderRadius: BorderRadius.circular(10),
                   ),
-                  const SizedBox(width: 8),
+                  child: const Icon(Icons.bolt_rounded,
+                      color: Colors.white, size: 20),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      const Text(
+                        'CenShare',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
+                          color: Color(0xFF0F172A),
+                        ),
+                      ),
+                      Text(
+                        widget.settings.deviceName,
+                        style: const TextStyle(
+                          fontSize: 11.5,
+                          color: Color(0xFF64748B),
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // 导航项
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            child: Column(
+              children: [
+                _navItem(0, Icons.devices_rounded, '附近设备',
+                    badge: _devices.isNotEmpty ? '${_devices.length}' : null),
+                const SizedBox(height: 4),
+                _navItem(1, Icons.history_rounded, '传输记录'),
+                const SizedBox(height: 4),
+                _navItem(2, Icons.tune_rounded, '偏好设置'),
+              ],
+            ),
+          ),
+
+          const Spacer(),
+
+          // 三路连接状态卡片
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 10),
+            child: Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: const Color(0xFFF8FAFC),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: const Color(0xFFE5EAF2)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text(
+                    '传输通道',
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w600,
+                      color: Color(0xFF64748B),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  _StatusRow(
+                    color: widget.discovery.lanActive
+                        ? const Color(0xFF10B981)
+                        : const Color(0xFF94A3B8),
+                    label: '局域网',
+                    value: widget.discovery.lanActive
+                        ? (widget.discovery.lanIp ?? '已就绪')
+                        : '未就绪',
+                  ),
+                  const SizedBox(height: 6),
                   StreamBuilder<TailscaleStatus>(
                     stream: widget.tailscale.statusStream,
                     initialData: widget.tailscale.status,
                     builder: (context, snap) {
                       final st = snap.data ?? widget.tailscale.status;
                       final color = switch (st.state) {
-                        TailscaleState.connected => Colors.green,
+                        TailscaleState.connected => const Color(0xFF4F46E5),
                         TailscaleState.needsAuth ||
                         TailscaleState.starting =>
-                          Colors.orange,
-                        _ => Colors.grey,
+                          const Color(0xFFF59E0B),
+                        _ => const Color(0xFF94A3B8),
                       };
-                      final label = switch (st.state) {
-                        TailscaleState.connected => 'Tailscale ${st.ip ?? ''}',
-                        TailscaleState.needsAuth => 'Tailscale 点此授权',
-                        TailscaleState.starting => 'Tailscale 连接中…',
-                        TailscaleState.disabled => 'Tailscale 已关闭',
-                        TailscaleState.unavailable => 'Tailscale 未内置',
-                        TailscaleState.error => 'Tailscale 异常',
+                      final val = switch (st.state) {
+                        TailscaleState.connected => st.ip ?? '已连接',
+                        TailscaleState.needsAuth => '点此授权',
+                        TailscaleState.starting => '连接中…',
+                        TailscaleState.disabled => '已关闭',
+                        TailscaleState.unavailable => '未内置',
+                        TailscaleState.error => '异常',
                       };
-                      final chip = _StatusChip(color: color, label: label);
+                      final row =
+                          _StatusRow(color: color, label: 'Tailscale', value: val);
                       if (st.state == TailscaleState.needsAuth &&
                           st.authUrl != null &&
                           st.authUrl!.isNotEmpty) {
                         return InkWell(
-                          borderRadius: BorderRadius.circular(12),
+                          borderRadius: BorderRadius.circular(6),
                           onTap: () => Process.run(
                             'rundll32',
                             ['url.dll,FileProtocolHandler', st.authUrl!],
                           ),
-                          child: chip,
+                          child: row,
                         );
                       }
-                      return chip;
+                      return row;
                     },
                   ),
-                  const SizedBox(width: 8),
-                  _StatusChip(
-                    color: _relayConnected ? Colors.green : Colors.grey,
-                    label: _relayConnected ? '中转 已连接' : '中转 未连接',
+                  const SizedBox(height: 6),
+                  _StatusRow(
+                    color: _relayConnected
+                        ? const Color(0xFF10B981)
+                        : const Color(0xFF94A3B8),
+                    label: '中转',
+                    value: _relayConnected ? '已连接' : '未连接',
                   ),
                 ],
               ),
             ),
-          ],
+          ),
+
+          // 收起为灵动岛按钮
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
+            child: OutlinedButton.icon(
+              onPressed: widget.onCollapseToIsland,
+              icon: const Icon(Icons.picture_in_picture_alt_rounded, size: 17),
+              label: const Text('收起为灵动岛', style: TextStyle(fontSize: 13)),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _navItem(int index, IconData icon, String title, {String? badge}) {
+    final selected = _tabIndex == index;
+    return InkWell(
+      borderRadius: BorderRadius.circular(10),
+      onTap: () => setState(() => _tabIndex = index),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 140),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+        decoration: BoxDecoration(
+          color: selected ? const Color(0xFFEFF6FF) : Colors.transparent,
+          borderRadius: BorderRadius.circular(10),
         ),
-        body: TabBarView(
+        child: Row(
           children: [
-            _buildDevicesTab(),
-            _buildHistoryTab(),
-            _buildSettingsTab(),
+            Icon(
+              icon,
+              size: 19,
+              color: selected
+                  ? const Color(0xFF2563EB)
+                  : const Color(0xFF64748B),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                title,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: selected ? FontWeight.w600 : FontWeight.w500,
+                  color: selected
+                      ? const Color(0xFF1D4ED8)
+                      : const Color(0xFF334155),
+                ),
+              ),
+            ),
+            if (badge != null)
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                decoration: BoxDecoration(
+                  color: selected
+                      ? const Color(0xFF2563EB)
+                      : const Color(0xFFE2E8F0),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(
+                  badge,
+                  style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.w600,
+                    color: selected ? Colors.white : const Color(0xFF475569),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -302,346 +435,694 @@ class _HomePageState extends State<HomePage> {
   }
 
   Widget _buildDevicesTab() {
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 22, 24, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          // 标题 + 文件选择卡片
+          Row(
             children: [
-              Expanded(
-                child: Text(
-                  _pendingFile == null
-                      ? '选一个文件，再点一台设备发送'
-                      : '待发送：${_pendingFile!.path.split(Platform.pathSeparator).last}${_pendingFileSize == null ? '' : '（${_formatSize(_pendingFileSize!)}）'}',
-                  overflow: TextOverflow.ellipsis,
+              const Text(
+                '附近设备',
+                style: TextStyle(
+                  fontSize: 21,
+                  fontWeight: FontWeight.w700,
+                  color: Color(0xFF0F172A),
                 ),
               ),
-              const SizedBox(width: 8),
-              FilledButton.icon(
-                onPressed: _pickFile,
-                icon: const Icon(Icons.attach_file),
-                label: const Text('选择文件'),
-              ),
-              if (_pendingFile != null)
-                TextButton(
-                  onPressed: () => setState(() {
-                    _pendingFile = null;
-                    _pendingFileSize = null;
-                  }),
-                  child: const Text('取消'),
-                ),
-              const SizedBox(width: 4),
-              TextButton.icon(
-                onPressed: widget.onCollapseToIsland,
-                icon: const Icon(Icons.picture_in_picture_alt, size: 18),
-                label: const Text('收起为浮岛'),
+              const Spacer(),
+              Text(
+                '自动按 局域网 > Tailscale > 中转 择优发送',
+                style: TextStyle(fontSize: 12, color: Colors.grey.shade600),
               ),
             ],
           ),
-        ),
-        if (_sending.isNotEmpty)
-          ..._sending.values.map((p) => ListTile(
-                leading: const CircularProgressIndicator(),
-                title: Text(p.tier.inProgressLabel),
-                subtitle: LinearProgressIndicator(value: p.fraction),
-                trailing: Text('${p.sentChunks}/${p.totalChunks} 块'),
-              )),
-        const Divider(),
-        Expanded(
-          child: _devices.isEmpty
-              ? const Center(
-                  child: Text('附近没有发现设备\n'
-                      '同一局域网会自动发现；跨网请在设置里手动添加对方 Tailscale IP，\n'
-                      '或等 Relay 上线后通过中转发现。'))
-              : ListView.builder(
-                  itemCount: _devices.length,
-                  itemBuilder: (context, i) {
-                    final d = _devices[i];
-                    return ListTile(
-                      // 长按设备：取消配对。之前没有删除入口，信任状态一旦记下
-                      // 就清不掉，一边已配对、一边没记上时就再也进不了配对流程。
-                      onLongPress:
-                          (widget.settings.isTrusted(d.deviceId) || d.paired)
-                              ? () => _unpairDevice(d)
-                              : null,
-                      leading: Icon(
-                        d.platform == 'windows'
-                            ? Icons.computer
-                            : d.platform == 'android'
-                                ? Icons.smartphone
-                                : Icons.tablet,
-                      ),
-                      title: Text(d.deviceName),
-                      subtitle: Text(
-                          '${d.model} · ${d.online ? '在线' : '离线'} · 可用：${d.availablePaths(relayConnected: _relayConnected).join(' > ')}'),
-                      trailing: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Chip(label: Text(d.bestTier.label)),
-                          const SizedBox(width: 4),
-                          if (widget.settings.isTrusted(d.deviceId)) ...[
-                            ActionChip(
-                              label: const Text('已配对'),
-                              tooltip: '点击取消配对',
-                              onPressed: () => _unpairDevice(d),
-                            ),
-                            const SizedBox(width: 4),
-                            IconButton(
-                              tooltip: '发送剪贴板给 ${d.deviceName}',
-                              onPressed: d.online
-                                  ? () => widget.onSendClipboard(d)
-                                  : null,
-                              icon: const Icon(Icons.content_paste_go),
-                            ),
-                          ] else ...[
-                            OutlinedButton(
-                              onPressed: d.online
-                                  ? () => widget.onRequestPair(d)
-                                  : null,
-                              child: const Text('配对'),
-                            ),
-                          ],
-                          const SizedBox(width: 6),
-                          FilledButton(
-                            onPressed: d.online ? () => _sendTo(d) : null,
-                            child: const Text('发送'),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
+          const SizedBox(height: 14),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+            decoration: BoxDecoration(
+              color: Colors.white,
+              borderRadius: BorderRadius.circular(14),
+              border: Border.all(
+                color: _pendingFile != null
+                    ? const Color(0xFF93C5FD)
+                    : const Color(0xFFE5EAF2),
+              ),
+            ),
+            child: Row(
+              children: [
+                Container(
+                  width: 40,
+                  height: 40,
+                  decoration: BoxDecoration(
+                    color: _pendingFile != null
+                        ? const Color(0xFFEFF6FF)
+                        : const Color(0xFFF1F5F9),
+                    borderRadius: BorderRadius.circular(11),
+                  ),
+                  child: Icon(
+                    _pendingFile != null
+                        ? Icons.insert_drive_file_rounded
+                        : Icons.upload_file_rounded,
+                    color: _pendingFile != null
+                        ? const Color(0xFF2563EB)
+                        : const Color(0xFF64748B),
+                  ),
                 ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _pendingFile == null
+                            ? '选择要发送的文件'
+                            : _pendingFile!.path
+                                .split(Platform.pathSeparator)
+                                .last,
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                          color: Color(0xFF0F172A),
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        _pendingFile == null
+                            ? '选好后点击下方设备即可极速发送；也可直接点击设备右侧按钮发剪贴板'
+                            : (_pendingFileSize == null
+                                ? '已就绪'
+                                : '${_formatSize(_pendingFileSize!)} · 点击下方任意设备立即发送'),
+                        style: const TextStyle(
+                            fontSize: 12, color: Color(0xFF64748B)),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 12),
+                if (_pendingFile != null) ...[
+                  TextButton(
+                    onPressed: () => setState(() {
+                      _pendingFile = null;
+                      _pendingFileSize = null;
+                    }),
+                    child: const Text('清除'),
+                  ),
+                  const SizedBox(width: 4),
+                ],
+                FilledButton.icon(
+                  onPressed: _pickFile,
+                  icon: const Icon(Icons.attach_file_rounded, size: 17),
+                  label: Text(_pendingFile == null ? '选择文件' : '重新选择'),
+                ),
+              ],
+            ),
+          ),
+
+          if (_sending.isNotEmpty) ...[
+            const SizedBox(height: 12),
+            ..._sending.values.map((p) => Card(
+                  margin: const EdgeInsets.only(bottom: 8),
+                  child: Padding(
+                    padding: const EdgeInsets.all(14),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Row(
+                          children: [
+                            const SizedBox(
+                              width: 16,
+                              height: 16,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            const SizedBox(width: 10),
+                            Text(p.tier.inProgressLabel,
+                                style: const TextStyle(
+                                    fontWeight: FontWeight.w600, fontSize: 13)),
+                            const Spacer(),
+                            Text('${p.sentChunks}/${p.totalChunks} 块',
+                                style: const TextStyle(
+                                    fontSize: 12, color: Color(0xFF64748B))),
+                          ],
+                        ),
+                        const SizedBox(height: 8),
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(4),
+                          child: LinearProgressIndicator(
+                              value: p.fraction, minHeight: 5),
+                        ),
+                      ],
+                    ),
+                  ),
+                )),
+          ],
+
+          const SizedBox(height: 16),
+
+          // 设备卡片列表
+          Expanded(
+            child: _devices.isEmpty
+                ? Center(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 60,
+                          height: 60,
+                          decoration: BoxDecoration(
+                            color: Colors.white,
+                            shape: BoxShape.circle,
+                            border:
+                                Border.all(color: const Color(0xFFE5EAF2)),
+                          ),
+                          child: const Icon(Icons.radar_rounded,
+                              size: 28, color: Color(0xFF94A3B8)),
+                        ),
+                        const SizedBox(height: 12),
+                        const Text(
+                          '正在寻找附近设备…',
+                          style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600,
+                              color: Color(0xFF334155)),
+                        ),
+                        const SizedBox(height: 6),
+                        const Text(
+                          '同一 WiFi 下自动发现；跨网请确认 Tailscale 已连接，或在设置里添加对方 IP',
+                          style: TextStyle(
+                              fontSize: 12.5, color: Color(0xFF64748B)),
+                        ),
+                      ],
+                    ),
+                  )
+                : ListView.separated(
+                    itemCount: _devices.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 10),
+                    itemBuilder: (context, i) => _buildDeviceCard(_devices[i]),
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDeviceCard(Device d) {
+    final trusted = widget.settings.isTrusted(d.deviceId);
+    final Color platBg = d.platform == 'android'
+        ? const Color(0xFFECFDF5)
+        : d.platform == 'harmonyos'
+            ? const Color(0xFFEFF6FF)
+            : const Color(0xFFEEF2FF);
+    final Color platFg = d.platform == 'android'
+        ? const Color(0xFF059669)
+        : d.platform == 'harmonyos'
+            ? const Color(0xFF2563EB)
+            : const Color(0xFF4F46E5);
+    final IconData platIcon = d.platform == 'windows'
+        ? Icons.laptop_windows_rounded
+        : d.platform == 'android'
+            ? Icons.smartphone_rounded
+            : Icons.phone_android_rounded;
+
+    return InkWell(
+      borderRadius: BorderRadius.circular(14),
+      onLongPress: trusted ? () => _unpairDevice(d) : null,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+        decoration: BoxDecoration(
+          color: Colors.white,
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: const Color(0xFFE5EAF2)),
         ),
-      ],
+        child: Row(
+          children: [
+            Container(
+              width: 44,
+              height: 44,
+              decoration: BoxDecoration(
+                color: platBg,
+                borderRadius: BorderRadius.circular(12),
+              ),
+              child: Icon(platIcon, color: platFg, size: 22),
+            ),
+            const SizedBox(width: 14),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Flexible(
+                        child: Text(
+                          d.deviceName,
+                          style: const TextStyle(
+                            fontSize: 15,
+                            fontWeight: FontWeight.w600,
+                            color: Color(0xFF0F172A),
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      _pillTag(
+                        d.bestTier.label,
+                        bg: d.bestTier == TransferTier.lan
+                            ? const Color(0xFFECFDF5)
+                            : const Color(0xFFEEF2FF),
+                        fg: d.bestTier == TransferTier.lan
+                            ? const Color(0xFF047857)
+                            : const Color(0xFF4338CA),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${d.model.isNotEmpty ? d.model : d.platform} · ${d.online ? '在线' : '离线'} · 通道：${d.availablePaths(relayConnected: _relayConnected).join(' > ')}',
+                    style: const TextStyle(
+                        fontSize: 12, color: Color(0xFF64748B)),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: 12),
+            if (trusted) ...[
+              Tooltip(
+                message: '点击取消配对（同步到对方）',
+                child: InkWell(
+                  borderRadius: BorderRadius.circular(10),
+                  onTap: () => _unpairDevice(d),
+                  child: _pillTag(
+                    '已配对',
+                    bg: const Color(0xFFECFDF5),
+                    fg: const Color(0xFF059669),
+                    icon: Icons.verified_rounded,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              IconButton(
+                tooltip: '发送剪贴板给 ${d.deviceName}',
+                onPressed: d.online ? () => widget.onSendClipboard(d) : null,
+                icon: const Icon(Icons.content_paste_go_rounded, size: 20),
+                style: IconButton.styleFrom(
+                  backgroundColor: const Color(0xFFF1F5F9),
+                  foregroundColor: const Color(0xFF334155),
+                ),
+              ),
+            ] else ...[
+              OutlinedButton(
+                onPressed: d.online ? () => widget.onRequestPair(d) : null,
+                child: const Text('配对'),
+              ),
+            ],
+            const SizedBox(width: 8),
+            FilledButton(
+              onPressed: d.online ? () => _sendTo(d) : null,
+              child: const Text('发送'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _pillTag(String text,
+      {required Color bg, required Color fg, IconData? icon}) {
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      decoration: BoxDecoration(
+        color: bg,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (icon != null) ...[
+            Icon(icon, size: 13, color: fg),
+            const SizedBox(width: 4),
+          ],
+          Text(
+            text,
+            style: TextStyle(
+                fontSize: 11.5, fontWeight: FontWeight.w600, color: fg),
+          ),
+        ],
+      ),
     );
   }
 
   Widget _buildHistoryTab() {
-    if (_history.isEmpty) {
-      return const Center(child: Text('还没有传输记录'));
-    }
-    return ListView.builder(
-      itemCount: _history.length,
-      itemBuilder: (context, i) {
-        final e = _history[i];
-        return ListTile(
-          leading:
-              Icon(e.direction == 'send' ? Icons.upload : Icons.download),
-          title: Text(e.fileName),
-          subtitle: Text(
-              '${e.direction == 'send' ? '发给' : '来自'} ${e.peerName} · ${_formatSize(e.fileSize)}'),
-          trailing: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Chip(label: Text(e.tierLabel)),
-              const SizedBox(width: 8),
-              Icon(e.ok ? Icons.check_circle : Icons.error,
-                  color: e.ok ? Colors.green : Colors.red),
-            ],
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(24, 22, 24, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text(
+            '传输记录',
+            style: TextStyle(
+              fontSize: 21,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFF0F172A),
+            ),
           ),
-        );
-      },
+          const SizedBox(height: 14),
+          Expanded(
+            child: _history.isEmpty
+                ? const Center(
+                    child: Text('还没有传输记录',
+                        style: TextStyle(color: Color(0xFF64748B))))
+                : ListView.separated(
+                    itemCount: _history.length,
+                    separatorBuilder: (_, __) => const SizedBox(height: 8),
+                    itemBuilder: (context, i) {
+                      final e = _history[i];
+                      final isSend = e.direction == 'send';
+                      return Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: Colors.white,
+                          borderRadius: BorderRadius.circular(12),
+                          border: Border.all(color: const Color(0xFFE5EAF2)),
+                        ),
+                        child: Row(
+                          children: [
+                            Container(
+                              width: 36,
+                              height: 36,
+                              decoration: BoxDecoration(
+                                color: isSend
+                                    ? const Color(0xFFEFF6FF)
+                                    : const Color(0xFFECFDF5),
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Icon(
+                                isSend
+                                    ? Icons.north_east_rounded
+                                    : Icons.south_west_rounded,
+                                size: 18,
+                                color: isSend
+                                    ? const Color(0xFF2563EB)
+                                    : const Color(0xFF059669),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Text(
+                                    e.fileName,
+                                    style: const TextStyle(
+                                      fontSize: 14,
+                                      fontWeight: FontWeight.w600,
+                                      color: Color(0xFF0F172A),
+                                    ),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${isSend ? '发给' : '来自'} ${e.peerName} · ${_formatSize(e.fileSize)}',
+                                    style: const TextStyle(
+                                        fontSize: 12,
+                                        color: Color(0xFF64748B)),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            _pillTag(
+                              e.tierLabel,
+                              bg: const Color(0xFFF1F5F9),
+                              fg: const Color(0xFF475569),
+                            ),
+                            const SizedBox(width: 8),
+                            Icon(
+                              e.ok
+                                  ? Icons.check_circle_rounded
+                                  : Icons.error_rounded,
+                              size: 19,
+                              color: e.ok
+                                  ? const Color(0xFF10B981)
+                                  : const Color(0xFFEF4444),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _settingsCard(String title, List<Widget> children) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.all(18),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(14),
+        border: Border.all(color: const Color(0xFFE5EAF2)),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            title,
+            style: const TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w700,
+              color: Color(0xFF0F172A),
+            ),
+          ),
+          const SizedBox(height: 12),
+          ...children,
+        ],
+      ),
     );
   }
 
   Widget _buildSettingsTab() {
-    // 用 State 里的控制器（initState 建好，只建一次），不要在这里 new。
     final nameController = _settingsNameController;
     final relayController = _settingsRelayController;
     final relayTokenController = _settingsRelayTokenController;
     return ListView(
-      padding: const EdgeInsets.all(16),
+      padding: const EdgeInsets.fromLTRB(24, 22, 24, 24),
       children: [
-        TextField(
-          controller: nameController,
-          decoration: const InputDecoration(
-            labelText: '本机设备名',
-            border: OutlineInputBorder(),
+        const Text(
+          '偏好设置',
+          style: TextStyle(
+            fontSize: 21,
+            fontWeight: FontWeight.w700,
+            color: Color(0xFF0F172A),
           ),
-          onSubmitted: (v) async {
-            await widget.settings.setDeviceName(v);
-            setState(() {});
-          },
         ),
-        const SizedBox(height: 12),
-        TextField(
-          controller: relayController,
-          decoration: const InputDecoration(
-            labelText: '中转地址',
-            helperText: '留空表示不用中转；填你自己的中转根地址，直连失败时走它',
-            border: OutlineInputBorder(),
+        const SizedBox(height: 14),
+        _settingsCard('本机与中转', [
+          TextField(
+            controller: nameController,
+            decoration: const InputDecoration(labelText: '本机设备名'),
+            onSubmitted: (v) async {
+              await widget.settings.setDeviceName(v);
+              setState(() {});
+            },
           ),
-          onSubmitted: (v) async {
-            // 回车保存时把地址和口令一起存：用户可能先填地址、
-            // 再填口令按回车，只存口令会丢地址（之前就是这么丢的）。
-            await widget.settings.setRelayUrl(relayController.text.trim());
-            await widget.relay.connect();
-            setState(() {});
-          },
-        ),
-        const SizedBox(height: 12),
-        TextField(
-          controller: relayTokenController,
-          obscureText: true,
-          decoration: const InputDecoration(
-            labelText: '中转口令',
-            helperText: '留空表示无口令；填好后按回车保存并重连中转',
-            border: OutlineInputBorder(),
+          const SizedBox(height: 12),
+          TextField(
+            controller: relayController,
+            decoration: const InputDecoration(
+              labelText: '中转地址',
+              helperText: '留空表示不用中转；填你自己的中转根地址，直连失败时走它',
+            ),
+            onSubmitted: (v) async {
+              await widget.settings.setRelayUrl(relayController.text.trim());
+              await widget.relay.connect();
+              setState(() {});
+            },
           ),
-          onSubmitted: (v) async {
-            // 同上：一起存地址和口令，避免只存口令把地址丢了。
-            await widget.settings.setRelayUrl(relayController.text.trim());
-            await widget.settings.setRelayToken(v);
-            await widget.relay.connect();
-            setState(() {});
-          },
-        ),
-        const SizedBox(height: 12),
-        Text('接收目录：${widget.settings.receiveDir}'),
-        const SizedBox(height: 12),
-        SwitchListTile(
-          title: const Text('信任设备后自动接收'),
-          subtitle: const Text('默认开启：已配对设备发来的文件和剪贴板自动接收'),
-          value: widget.settings.autoAcceptTrusted,
-          onChanged: (v) async {
-            await widget.settings.setAutoAcceptTrusted(v);
-            setState(() {});
-          },
-        ),
-        const Divider(),
-        const Text('浮岛（屏幕边缘悬浮窗）',
-            style: TextStyle(fontWeight: FontWeight.bold)),
-        const Text('平时是一个小胶囊，拖文件到浮岛上就展开，'
-            '鼠标悬停在设备上 0.6 秒就发过去；点一下胶囊打开完整窗口。'),
-        const SizedBox(height: 8),
-        Wrap(
-          spacing: 8,
-          children: IslandPosition.values
-              .map((pos) => ChoiceChip(
-                    label: Text(pos.label),
-                    selected: widget.settings.islandPosition == pos,
-                    onSelected: (selected) {
-                      if (selected) widget.onIslandPositionChanged(pos);
+          const SizedBox(height: 12),
+          TextField(
+            controller: relayTokenController,
+            obscureText: true,
+            decoration: const InputDecoration(
+              labelText: '中转口令',
+              helperText: '留空表示无口令；填好后按回车保存并重连中转',
+            ),
+            onSubmitted: (v) async {
+              await widget.settings.setRelayUrl(relayController.text.trim());
+              await widget.settings.setRelayToken(v);
+              await widget.relay.connect();
+              setState(() {});
+            },
+          ),
+          const SizedBox(height: 12),
+          Text('接收目录：${widget.settings.receiveDir}',
+              style: const TextStyle(fontSize: 12.5, color: Color(0xFF64748B))),
+          const SizedBox(height: 4),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('信任设备后自动接收'),
+            subtitle: const Text('默认开启：已配对设备发来的文件和剪贴板自动接收'),
+            value: widget.settings.autoAcceptTrusted,
+            onChanged: (v) async {
+              await widget.settings.setAutoAcceptTrusted(v);
+              setState(() {});
+            },
+          ),
+        ]),
+        _settingsCard('灵动岛（屏幕边缘悬浮窗）', [
+          const Text(
+            '平时是屏幕边缘的深空胶囊，拖文件上去即展开，悬停 0.6 秒或松手即发；点一下胶囊展开完整窗口。',
+            style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 8,
+            children: IslandPosition.values
+                .map((pos) => ChoiceChip(
+                      label: Text(pos.label),
+                      selected: widget.settings.islandPosition == pos,
+                      onSelected: (selected) {
+                        if (selected) widget.onIslandPositionChanged(pos);
+                      },
+                    ))
+                .toList(),
+          ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('启用灵动岛'),
+            subtitle: const Text('关闭后下次启动直接进完整窗口'),
+            value: widget.settings.islandEnabled,
+            onChanged: (v) async {
+              await widget.settings.setIslandEnabled(v);
+              setState(() {});
+            },
+          ),
+        ]),
+        _settingsCard('内嵌 Tailscale（免装客户端）', [
+          const Text(
+            '内置 userspace 节点，不占系统 VPN；首次需浏览器授权一次或填 Auth Key。',
+            style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+          ),
+          StreamBuilder<TailscaleStatus>(
+            stream: widget.tailscale.statusStream,
+            initialData: widget.tailscale.status,
+            builder: (context, snap) {
+              final st = snap.data ?? widget.tailscale.status;
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('启用内嵌 Tailscale'),
+                    subtitle: Text('状态：${st.label}'),
+                    value: widget.settings.tailscaleEnabled,
+                    onChanged: (v) async {
+                      await widget.settings.setTailscaleEnabled(v);
+                      await widget.tailscale.start();
+                      setState(() {});
                     },
-                  ))
-              .toList(),
-        ),
-        SwitchListTile(
-          title: const Text('启用浮岛'),
-          subtitle: const Text('关闭后下次启动直接进完整窗口'),
-          value: widget.settings.islandEnabled,
-          onChanged: (v) async {
-            await widget.settings.setIslandEnabled(v);
-            setState(() {});
-          },
-        ),
-        const Divider(),
-        const Text('内嵌 Tailscale（免装客户端）',
-            style: TextStyle(fontWeight: FontWeight.bold)),
-        const Text('内置 userspace 节点，不占系统 VPN；首次需浏览器授权一次或填 Auth Key。'),
-        StreamBuilder<TailscaleStatus>(
-          stream: widget.tailscale.statusStream,
-          initialData: widget.tailscale.status,
-          builder: (context, snap) {
-            final st = snap.data ?? widget.tailscale.status;
-            return Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                SwitchListTile(
-                  title: const Text('启用内嵌 Tailscale'),
-                  subtitle: Text('状态：${st.label}'),
-                  value: widget.settings.tailscaleEnabled,
-                  onChanged: (v) async {
-                    await widget.settings.setTailscaleEnabled(v);
-                    await widget.tailscale.start();
-                    setState(() {});
-                  },
-                ),
-                if (st.state == TailscaleState.needsAuth &&
-                    st.authUrl != null &&
-                    st.authUrl!.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: FilledButton.icon(
-                      icon: const Icon(Icons.open_in_browser),
-                      label: const Text('打开浏览器授权登录 Tailscale'),
-                      onPressed: () => Process.run(
-                        'rundll32',
-                        ['url.dll,FileProtocolHandler', st.authUrl!],
+                  ),
+                  if (st.state == TailscaleState.needsAuth &&
+                      st.authUrl != null &&
+                      st.authUrl!.isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 10),
+                      child: FilledButton.icon(
+                        icon: const Icon(Icons.open_in_browser_rounded),
+                        label: const Text('打开浏览器授权登录 Tailscale'),
+                        onPressed: () => Process.run(
+                          'rundll32',
+                          ['url.dll,FileProtocolHandler', st.authUrl!],
+                        ),
                       ),
                     ),
+                  TextField(
+                    controller: _settingsTsControlUrlController,
+                    decoration: const InputDecoration(
+                      labelText: '控制服务器地址（Headscale，可选）',
+                      hintText: '留空走官方；填如 https://headscale.example.com',
+                    ),
                   ),
-                TextField(
-                  controller: _settingsTsControlUrlController,
-                  decoration: const InputDecoration(
-                    labelText: '控制服务器地址（Headscale，可选）',
-                    hintText: '留空走 Tailscale 官方；填如 https://headscale.example.com',
-                    border: OutlineInputBorder(),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: _settingsTsAuthKeyController,
+                    obscureText: true,
+                    decoration: const InputDecoration(
+                      labelText: 'Tailscale Auth Key（可选）',
+                      hintText: '留空则走浏览器登录',
+                    ),
                   ),
-                ),
-                const SizedBox(height: 8),
-                TextField(
-                  controller: _settingsTsAuthKeyController,
-                  obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Tailscale Auth Key（可选）',
-                    hintText: '留空则走浏览器登录；填 Headscale 或官方 key 均可',
-                    border: OutlineInputBorder(),
+                  const SizedBox(height: 10),
+                  FilledButton(
+                    onPressed: () async {
+                      await widget.settings.setTailscaleControlUrl(
+                          _settingsTsControlUrlController.text.trim());
+                      await widget.settings.setTailscaleAuthKey(
+                          _settingsTsAuthKeyController.text);
+                      await widget.tailscale.start();
+                      if (!context.mounted) return;
+                      setState(() {});
+                      ScaffoldMessenger.of(context).showSnackBar(
+                        const SnackBar(content: Text('已保存 Tailscale 设置并正在重连')),
+                      );
+                    },
+                    child: const Text('保存并重连 Tailscale'),
                   ),
-                ),
-                const SizedBox(height: 8),
-                FilledButton(
-                  onPressed: () async {
-                    await widget.settings.setTailscaleControlUrl(
-                        _settingsTsControlUrlController.text.trim());
-                    await widget.settings
-                        .setTailscaleAuthKey(_settingsTsAuthKeyController.text);
-                    await widget.tailscale.start();
-                    if (!context.mounted) return;
-                    setState(() {});
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(content: Text('已保存 Tailscale 设置并正在重连')),
-                    );
-                  },
-                  child: const Text('保存并重连 Tailscale'),
-                ),
-              ],
-            );
-          },
-        ),
-        const Divider(),
-        const Text('手动添加设备（Tailscale 跨网保底）',
-            style: TextStyle(fontWeight: FontWeight.bold)),
-        const Text('填对方 Tailscale IP（100.x）+ 端口 53317，保存后直接出现在设备列表。'),
-        const SizedBox(height: 8),
-        _ManualDeviceForm(
-          onAdd: (device) async {
-            await widget.settings.addManualDevice(device);
-            widget.discovery.refreshManualDevices();
-            setState(() {});
-          },
-        ),
-        const SizedBox(height: 8),
-        ...widget.settings.manualDevices.map((d) => ListTile(
-              title: Text(d.deviceName),
-              subtitle:
-                  Text(d.addresses.map((a) => a.toString()).join(', ')),
-              trailing: IconButton(
-                icon: const Icon(Icons.delete),
-                onPressed: () async {
-                  await widget.settings.removeManualDevice(d.deviceId);
-                  widget.discovery.refreshManualDevices();
-                  setState(() {});
-                },
-              ),
-            )),
-        const Divider(),
-        const _UpdateSection(),
-        const Divider(),
-        Text('本机 ID：${widget.settings.deviceId}',
-            style: Theme.of(context).textTheme.bodySmall),
-        Text('版本：1.0.0（CenShare Protocol v1）',
-            style: Theme.of(context).textTheme.bodySmall),
+                ],
+              );
+            },
+          ),
+        ]),
+        _settingsCard('手动添加设备（Tailscale 跨网保底）', [
+          const Text(
+            '填对方 Tailscale IP（100.x）+ 端口 53317，保存后直接出现在设备列表。',
+            style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
+          ),
+          const SizedBox(height: 10),
+          _ManualDeviceForm(
+            onAdd: (device) async {
+              await widget.settings.addManualDevice(device);
+              widget.discovery.refreshManualDevices();
+              setState(() {});
+            },
+          ),
+          if (widget.settings.manualDevices.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            ...widget.settings.manualDevices.map((d) => ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: Text(d.deviceName),
+                  subtitle:
+                      Text(d.addresses.map((a) => a.toString()).join(', ')),
+                  trailing: IconButton(
+                    icon: const Icon(Icons.delete_outline_rounded),
+                    onPressed: () async {
+                      await widget.settings.removeManualDevice(d.deviceId);
+                      widget.discovery.refreshManualDevices();
+                      setState(() {});
+                    },
+                  ),
+                )),
+          ],
+        ]),
+        _settingsCard('关于与更新', [
+          const _UpdateSection(),
+          const SizedBox(height: 12),
+          Text('本机 ID：${widget.settings.deviceId}',
+              style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8))),
+          const Text('版本：1.0.0（CenShare Protocol v1）',
+              style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8))),
+        ]),
       ],
     );
   }
@@ -659,6 +1140,10 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    for (final s in _subs) {
+      unawaited(s.cancel());
+    }
+    _subs.clear();
     widget.historyTick.removeListener(_onHistoryTick);
     _settingsNameController.dispose();
     _settingsRelayController.dispose();
@@ -669,7 +1154,43 @@ class _HomePageState extends State<HomePage> {
   }
 }
 
-/// 手动添加 Tailscale 设备表单。
+class _StatusRow extends StatelessWidget {
+  final Color color;
+  final String label;
+  final String value;
+
+  const _StatusRow(
+      {required this.color, required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        Container(
+          width: 7,
+          height: 7,
+          decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+        ),
+        const SizedBox(width: 7),
+        Text(label,
+            style: const TextStyle(fontSize: 12, color: Color(0xFF475569))),
+        const Spacer(),
+        Flexible(
+          child: Text(
+            value,
+            style: const TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+                color: Color(0xFF0F172A)),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+          ),
+        ),
+      ],
+    );
+  }
+}
+
 class _ManualDeviceForm extends StatefulWidget {
   final Future<void> Function(Device device) onAdd;
 
@@ -700,10 +1221,7 @@ class _ManualDeviceFormState extends State<_ManualDeviceForm> {
           flex: 2,
           child: TextField(
             controller: _nameController,
-            decoration: const InputDecoration(
-              labelText: '设备名（如 Pixel9Pro）',
-              border: OutlineInputBorder(),
-            ),
+            decoration: const InputDecoration(labelText: '设备名（如 Pixel9Pro）'),
           ),
         ),
         const SizedBox(width: 8),
@@ -711,10 +1229,8 @@ class _ManualDeviceFormState extends State<_ManualDeviceForm> {
           flex: 2,
           child: TextField(
             controller: _ipController,
-            decoration: const InputDecoration(
-              labelText: 'Tailscale IP（如 100.64.0.10）',
-              border: OutlineInputBorder(),
-            ),
+            decoration:
+                const InputDecoration(labelText: 'Tailscale IP（100.x）'),
           ),
         ),
         const SizedBox(width: 8),
@@ -722,10 +1238,7 @@ class _ManualDeviceFormState extends State<_ManualDeviceForm> {
           child: TextField(
             controller: _portController,
             keyboardType: TextInputType.number,
-            decoration: const InputDecoration(
-              labelText: '端口',
-              border: OutlineInputBorder(),
-            ),
+            decoration: const InputDecoration(labelText: '端口'),
           ),
         ),
         const SizedBox(width: 8),
@@ -827,63 +1340,31 @@ class _UpdateSectionState extends State<_UpdateSection> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        const Text('在线更新', style: TextStyle(fontWeight: FontWeight.bold)),
-        const SizedBox(height: 6),
-        Text(_status, style: Theme.of(context).textTheme.bodySmall),
+        Text(_status,
+            style: const TextStyle(fontSize: 12.5, color: Color(0xFF64748B))),
         if (_downloading) ...[
           const SizedBox(height: 8),
           LinearProgressIndicator(value: _progress > 0 ? _progress : null),
         ],
-        const SizedBox(height: 8),
+        const SizedBox(height: 10),
         Row(
           children: [
             OutlinedButton.icon(
               onPressed: (_checking || _downloading) ? null : _check,
-              icon: const Icon(Icons.refresh),
+              icon: const Icon(Icons.refresh_rounded, size: 17),
               label: const Text('检查更新'),
             ),
             if (_latest != null && _latest!.hasUpdate && !_downloading) ...[
               const SizedBox(width: 8),
               FilledButton.icon(
                 onPressed: _install,
-                icon: const Icon(Icons.system_update_alt),
+                icon: const Icon(Icons.system_update_alt_rounded, size: 17),
                 label: const Text('立即下载并更新'),
               ),
             ],
           ],
         ),
       ],
-    );
-  }
-}
-
-class _StatusChip extends StatelessWidget {
-  final Color color;
-  final String label;
-
-  const _StatusChip({required this.color, required this.label});
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.12),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: color.withValues(alpha: 0.4)),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(color: color, shape: BoxShape.circle),
-          ),
-          const SizedBox(width: 5),
-          Text(label, style: const TextStyle(fontSize: 12)),
-        ],
-      ),
     );
   }
 }

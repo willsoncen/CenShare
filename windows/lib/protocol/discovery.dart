@@ -53,6 +53,8 @@ class DiscoveryService {
       .map((a) => a.ip)
       .firstOrNull;
 
+  bool _probing = false;
+
   DiscoveryService(this.settings);
 
   Future<void> start() async {
@@ -60,11 +62,11 @@ class DiscoveryService {
     await _detectLocalAddresses();
     await _startMulticast();
     _announceTimer =
-        Timer.periodic(announceInterval, (_) => _announce());
+        Timer.periodic(const Duration(seconds: 8), (_) => _announce());
     _sweepTimer = Timer.periodic(
-        const Duration(seconds: 5), (_) => _sweepStale());
+        const Duration(seconds: 10), (_) => _sweepStale());
     _tsProbeTimer = Timer.periodic(
-        const Duration(seconds: 10), (_) => unawaited(_probeTailscalePeers()));
+        const Duration(seconds: 15), (_) => unawaited(_probeTailscalePeers()));
     _emit();
   }
 
@@ -239,8 +241,10 @@ class DiscoveryService {
   }
 
   Future<void> _probeTailscalePeers() async {
+    if (_probing) return;
     final port = _tsnetProxyPort;
     if (port == null || port <= 0) return;
+    _probing = true;
 
     final directClient = HttpClient()
       ..connectionTimeout = const Duration(seconds: 2);
@@ -293,6 +297,7 @@ class DiscoveryService {
       if (changed) _emit();
     } catch (_) {
     } finally {
+      _probing = false;
       directClient.close(force: true);
       proxyClient.close(force: true);
     }

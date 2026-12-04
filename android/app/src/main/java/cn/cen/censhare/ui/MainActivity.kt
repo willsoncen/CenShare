@@ -279,6 +279,7 @@ class MainActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         activityResumed = true
+        app.discovery.setForeground(true)
         // 从 ShareActivity 返回时发现可能已被停掉，这里补启动（已在跑时 start() 直接返回）
         // 顺带恢复配对回调：ShareActivity 会改写 pairCode/pairResult 监听，回来要指回本页
         app.discovery.pairCodeListener = { code ->
@@ -315,6 +316,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         activityResumed = false
+        app.discovery.setForeground(false)
         super.onPause()
     }
 

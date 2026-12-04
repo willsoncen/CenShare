@@ -81,7 +81,24 @@ export class DiscoveryManager {
   private handlers: DeviceListHandler[] = [];
   private lanIp = '';
   private tailscaleIp = '';
+  private announceTimer: number = -1;
   private tsProbeTimer: number = -1;
+  private inForeground: boolean = true;
+  private isProbing: boolean = false;
+
+  /** 前后台切换：退后台暂停主动轮询与组播广播以省电，回前台立即刷新 */
+  setForeground(fg: boolean): void {
+    if (this.inForeground === fg) {
+      return;
+    }
+    this.inForeground = fg;
+    if (fg) {
+      this.announce().catch(() => {
+        // ignore
+      });
+      this.triggerTailscaleProbe();
+    }
+  }
 
   onDeviceList(handler: DeviceListHandler): void {
     this.handlers.push(handler);
@@ -168,8 +185,17 @@ export class DiscoveryManager {
         // 非法公告忽略
       }
     });
-    // 周期性发本机公告
-    setInterval(() => this.announce(), 5000);
+    // 前台每 8 秒发本机公告，后台暂停广播省电
+    if (this.announceTimer >= 0) {
+      clearInterval(this.announceTimer);
+    }
+    this.announceTimer = setInterval(() => {
+      if (this.inForeground) {
+        this.announce().catch(() => {
+          // ignore
+        });
+      }
+    }, 8000);
     this.announce();
   }
 
@@ -334,87 +360,104 @@ export class DiscoveryManager {
       return;
     }
     this.tsProbeTimer = setInterval(() => {
-      this.triggerTailscaleProbe();
-    }, 10000);
+      if (this.inForeground) {
+        this.triggerTailscaleProbe();
+      }
+    }, 15000);
     this.triggerTailscaleProbe();
   }
 
   triggerTailscaleProbe(): void {
+    if (this.isProbing) {
+      return;
+    }
     this.probeTailscaleOnce().catch(() => {
       // ignore probe errors
     });
   }
 
   private async probeTailscaleOnce(): Promise<void> {
+    if (this.isProbing) {
+      return;
+    }
     const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
     if (proxyPort <= 0) {
       return;
     }
-    const myTsIp = TsnetBridge.instance?.currentIp() ?? '';
-    const peersReq = http.createHttp();
-    let peers: PeerItem[] = [];
+    this.isProbing = true;
     try {
-      const resp = await peersReq.request(`http://127.0.0.1:${proxyPort}/peers`, {
-        method: http.RequestMethod.GET,
-        connectTimeout: 2000,
-        readTimeout: 2000
-      });
-      if (resp.responseCode !== 200) {
-        return;
-      }
-      const parsed = JSON.parse(resp.result as string) as PeersResponse;
-      peers = parsed.peers ?? [];
-    } finally {
-      peersReq.destroy();
-    }
-
-    const tasks = peers.map(async (p: PeerItem) => {
-      const ip = p.ip ?? '';
-      if (!ip || ip === myTsIp) {
-        return;
-      }
-      const idReq = http.createHttp();
+      const myTsIp = TsnetBridge.instance?.currentIp() ?? '';
+      const peersReq = http.createHttp();
+      let peers: PeerItem[] = [];
       try {
-        const idResp = await idReq.request(`http://127.0.0.1:${proxyPort}/identify`, {
+        const resp = await peersReq.request(`http://127.0.0.1:${proxyPort}/peers`, {
           method: http.RequestMethod.GET,
-          header: {
-            'X-Tsnet-Target': `${ip}:${TRANSFER_PORT}`
-          },
-          connectTimeout: 3000,
-          readTimeout: 3000
+          connectTimeout: 2000,
+          readTimeout: 2000
         });
-        if (idResp.responseCode !== 200) {
+        if (resp.responseCode !== 200) {
           return;
         }
-        const info = JSON.parse(idResp.result as string) as IdentifyInfo;
-        const deviceId = info.deviceId ?? '';
-        if (!deviceId || deviceId === this.getSelfId()) {
-          return;
-        }
-        const plat: Platform =
-          info.platform === 'windows' || info.platform === 'android' || info.platform === 'harmonyos'
-            ? info.platform
-            : 'android';
-        const peerDevice: DeviceInfo = {
-          deviceId: deviceId,
-          deviceName: info.deviceName || ip,
-          platform: plat,
-          model: info.model ?? '',
-          osVersion: info.osVersion ?? '',
-          appVersion: info.appVersion ?? '1.0.0',
-          addresses: [{ kind: 'tailscale', ip: ip, port: TRANSFER_PORT }]
-        };
-        this.upsert(peerDevice, 'tailscale');
-      } catch {
-        // peer not running CenShare
+        const parsed = JSON.parse(resp.result as string) as PeersResponse;
+        peers = parsed.peers ?? [];
       } finally {
-        idReq.destroy();
+        peersReq.destroy();
       }
-    });
-    await Promise.all(tasks);
+
+      const tasks = peers.map(async (p: PeerItem) => {
+        const ip = p.ip ?? '';
+        if (!ip || ip === myTsIp) {
+          return;
+        }
+        const idReq = http.createHttp();
+        try {
+          const idResp = await idReq.request(`http://127.0.0.1:${proxyPort}/identify`, {
+            method: http.RequestMethod.GET,
+            header: {
+              'X-Tsnet-Target': `${ip}:${TRANSFER_PORT}`
+            },
+            connectTimeout: 3000,
+            readTimeout: 3000
+          });
+          if (idResp.responseCode !== 200) {
+            return;
+          }
+          const info = JSON.parse(idResp.result as string) as IdentifyInfo;
+          const deviceId = info.deviceId ?? '';
+          if (!deviceId || deviceId === this.getSelfId()) {
+            return;
+          }
+          const plat: Platform =
+            info.platform === 'windows' || info.platform === 'android' || info.platform === 'harmonyos'
+              ? info.platform
+              : 'android';
+          const peerDevice: DeviceInfo = {
+            deviceId: deviceId,
+            deviceName: info.deviceName || ip,
+            platform: plat,
+            model: info.model ?? '',
+            osVersion: info.osVersion ?? '',
+            appVersion: info.appVersion ?? '1.0.0',
+            addresses: [{ kind: 'tailscale', ip: ip, port: TRANSFER_PORT }]
+          };
+          this.upsert(peerDevice, 'tailscale');
+        } catch {
+          // peer not running CenShare
+        } finally {
+          idReq.destroy();
+        }
+      });
+      await Promise.all(tasks);
+    } finally {
+      this.isProbing = false;
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.announceTimer >= 0) {
+      clearInterval(this.announceTimer);
+      this.announceTimer = -1;
+    }
     if (this.tsProbeTimer >= 0) {
       clearInterval(this.tsProbeTimer);
       this.tsProbeTimer = -1;

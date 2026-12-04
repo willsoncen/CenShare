@@ -1,13 +1,11 @@
 /**
- * 首页：设备列表 + 剪贴板互传 + 发送入口 + 接收邀请入口。
- * 每台设备旁显示发现来源标识：局域网 / Tailscale / 中转，
- * 以及是否已配对（点“已配对”可取消配对）。点设备进入发送页；
- * 使用系统安全控件 PasteButton 一键把本机剪贴板发给已配对在线设备。
+ * 首页：HarmonyOS NEXT 风格现代卡片布局。
+ * 顶部本机身份与三路通道卡片 + 最近剪贴板卡片 + 附近设备卡片列表 + 底部浮动双操作栏。
  */
 import router from '@ohos.router';
 import pasteboard from '@ohos.pasteboard';
 import { AppState } from '../common/AppState';
-import { DiscoveredDevice, PendingOffer } from '../protocol/Types';
+import { DiscoveredDevice, PendingOffer, Platform } from '../protocol/Types';
 import { TsnetStatus } from '../protocol/TsnetBridge';
 import { getDeviceName, getHistory, removePairedDevice } from '../protocol/DeviceStore';
 
@@ -19,7 +17,8 @@ struct Index {
   @State relayOnline: boolean = false;
   @State tsnetLabel: string = 'Tailscale 未连接';
   @State tsnetConnected: boolean = false;
-  @State lanLabel: string = '局域网';
+  @State lanLabel: string = '局域网 未就绪';
+  @State lanReady: boolean = false;
   @State pendingOfferName: string = '';
   @State pendingOfferFile: string = '';
   @State lastClipFrom: string = '';
@@ -82,6 +81,7 @@ struct Index {
   refreshStatus(): void {
     this.deviceName = getDeviceName();
     const lanIp = AppState.discovery.getLanIp();
+    this.lanReady = lanIp.length > 0;
     this.lanLabel = lanIp ? `局域网 ${lanIp}` : '局域网 未就绪';
     this.relayOnline = AppState.relay?.isConnected() ?? false;
     this.refreshTsnet();
@@ -95,13 +95,43 @@ struct Index {
       : `Tailscale ${AppState.tsnet.statusLabel()}`;
   }
 
+  private platformLetter(p: Platform): string {
+    if (p === 'windows') {
+      return 'W';
+    }
+    if (p === 'harmonyos') {
+      return 'H';
+    }
+    return 'A';
+  }
+
+  private platformBg(p: Platform): string {
+    if (p === 'windows') {
+      return '#EEF2FF';
+    }
+    if (p === 'harmonyos') {
+      return '#EFF6FF';
+    }
+    return '#ECFDF5';
+  }
+
+  private platformFg(p: Platform): string {
+    if (p === 'windows') {
+      return '#4F46E5';
+    }
+    if (p === 'harmonyos') {
+      return '#2563EB';
+    }
+    return '#059669';
+  }
+
   private confirmUnpair(d: DiscoveredDevice): void {
     this.getUIContext().getPromptAction().showDialog({
       title: d.deviceName,
-      message: '取消与这台设备的配对？取消后下次发送需要重新配对。',
+      message: '取消与这台设备的配对？将同步通知对方取消，之后可随时重新配对。',
       buttons: [
-        { text: '保留', color: '#888888' },
-        { text: '取消配对', color: '#D93025' }
+        { text: '保留', color: '#64748B' },
+        { text: '取消配对', color: '#DC2626' }
       ]
     }).then((res) => {
       if (res.index === 1) {
@@ -174,78 +204,107 @@ struct Index {
   build(): void {
     Navigation() {
       Column() {
-        // 顶部：本机身份 + 三路状态指示（自适应手机窄屏换行）
-        Column({ space: 8 }) {
+        // 顶部本机身份 + 三路通道卡片
+        Column({ space: 10 }) {
           Row() {
-            Text(this.deviceName)
-              .fontSize(20)
-              .fontWeight(FontWeight.Bold)
-              .maxLines(1)
-              .textOverflow({ overflow: TextOverflow.Ellipsis })
-              .layoutWeight(1)
+            Column({ space: 2 }) {
+              Text('CenShare')
+                .fontSize(22)
+                .fontWeight(FontWeight.Bold)
+                .fontColor('#0F172A')
+              Text(this.deviceName)
+                .fontSize(13)
+                .fontColor('#64748B')
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+            }
+            .alignItems(HorizontalAlign.Start)
+            .layoutWeight(1)
+
             Button('设置')
               .fontSize(13)
-              .height(32)
-              .padding({ left: 12, right: 12 })
+              .fontColor('#334155')
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#D5DCE7', radius: 18 })
+              .height(34)
+              .padding({ left: 14, right: 14 })
               .onClick(() => router.pushUrl({ url: 'pages/SettingsPage' }))
           }
           .width('100%')
           .alignItems(VerticalAlign.Center)
 
-          Flex({ wrap: FlexWrap.Wrap }) {
-            Text(this.lanLabel)
-              .fontSize(11)
-              .fontColor(AppState.discovery.getLanIp() ? '#0A7D32' : '#888888')
-              .backgroundColor(AppState.discovery.getLanIp() ? '#E6F4EA' : '#F2F2F2')
-              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              .borderRadius(8)
-              .margin({ right: 6, bottom: 6 })
-            Text(this.tsnetLabel)
-              .fontSize(11)
-              .fontColor(this.tsnetConnected ? '#0B5FFF' : '#888888')
-              .backgroundColor(this.tsnetConnected ? '#E8F0FE' : '#F2F2F2')
-              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              .borderRadius(8)
-              .margin({ right: 6, bottom: 6 })
-            Text(this.relayOnline ? '中转 已连' : '中转 未连')
-              .fontSize(11)
-              .fontColor(this.relayOnline ? '#0A7D32' : '#888888')
-              .backgroundColor(this.relayOnline ? '#E6F4EA' : '#F2F2F2')
-              .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-              .borderRadius(8)
-              .margin({ right: 6, bottom: 6 })
+          // 三路状态药丸卡片
+          Column() {
+            Flex({ wrap: FlexWrap.Wrap }) {
+              Text(this.lanLabel)
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.lanReady ? '#047857' : '#64748B')
+                .backgroundColor(this.lanReady ? '#ECFDF5' : '#F1F5F9')
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .borderRadius(10)
+                .margin({ right: 6, bottom: 6 })
+              Text(this.tsnetLabel)
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.tsnetConnected ? '#4338CA' : '#64748B')
+                .backgroundColor(this.tsnetConnected ? '#EEF2FF' : '#F1F5F9')
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .borderRadius(10)
+                .margin({ right: 6, bottom: 6 })
+              Text(this.relayOnline ? '中转 已连接' : '中转 未连接')
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor(this.relayOnline ? '#047857' : '#64748B')
+                .backgroundColor(this.relayOnline ? '#ECFDF5' : '#F1F5F9')
+                .padding({ left: 10, right: 10, top: 4, bottom: 4 })
+                .borderRadius(10)
+                .margin({ right: 6, bottom: 6 })
+            }
+            .width('100%')
           }
           .width('100%')
+          .padding({ left: 12, right: 12, top: 10, bottom: 4 })
+          .backgroundColor('#FFFFFF')
+          .border({ width: 1, color: '#E5EAF2', radius: 16 })
         }
         .width('100%')
-        .padding({ left: 16, right: 16, top: 10, bottom: 4 })
+        .padding({ left: 16, right: 16, top: 10, bottom: 8 })
 
-        // 收到传输邀请
+        // 收到传输邀请横幅
         if (this.pendingOfferName) {
-          Row() {
-            Text(`📥 ${this.pendingOfferName} 想发来「${this.pendingOfferFile}」`)
-              .fontSize(14)
+          Row({ space: 8 }) {
+            Text(`${this.pendingOfferName} 想发来「${this.pendingOfferFile}」`)
+              .fontSize(13.5)
+              .fontColor('#92400E')
               .layoutWeight(1)
+              .maxLines(1)
+              .textOverflow({ overflow: TextOverflow.Ellipsis })
             Button('查看')
+              .fontSize(12)
+              .height(30)
+              .backgroundColor('#D97706')
+              .padding({ left: 12, right: 12 })
               .onClick(() => router.pushUrl({ url: 'pages/ReceivePage' }))
           }
           .width('100%')
           .padding(12)
-          .backgroundColor('#FFF7E6')
-          .borderRadius(8)
+          .backgroundColor('#FFFBEB')
+          .border({ width: 1, color: '#FDE68A', radius: 14 })
           .margin({ left: 16, right: 16, bottom: 8 })
         }
 
-        // 最近收到的剪贴板
+        // 最近收到的剪贴板卡片
         if (this.lastClipText) {
-          Row({ space: 8 }) {
-            Column({ space: 2 }) {
+          Row({ space: 10 }) {
+            Column({ space: 3 }) {
               Text(`剪贴板 · 来自 ${this.lastClipFrom}`)
-                .fontSize(12)
-                .fontColor('#0B5FFF')
+                .fontSize(11.5)
+                .fontWeight(FontWeight.Medium)
+                .fontColor('#2563EB')
               Text(this.lastClipText)
                 .fontSize(13)
-                .fontColor('#333333')
+                .fontColor('#1E293B')
                 .maxLines(2)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
             }
@@ -253,28 +312,33 @@ struct Index {
             .layoutWeight(1)
             Button('复制')
               .fontSize(12)
+              .fontColor('#2563EB')
+              .backgroundColor('#FFFFFF')
+              .border({ width: 1, color: '#BFDBFE', radius: 14 })
               .height(28)
-              .padding({ left: 10, right: 10 })
+              .padding({ left: 12, right: 12 })
               .onClick(() => {
                 this.copyLastClipboard();
               })
           }
           .width('100%')
           .padding(12)
-          .backgroundColor('#EEF4FF')
-          .borderRadius(10)
-          .margin({ left: 16, right: 16, bottom: 8 })
+          .backgroundColor('#EFF6FF')
+          .border({ width: 1, color: '#DBEAFE', radius: 14 })
+          .margin({ left: 16, right: 16, bottom: 10 })
         }
 
         // 设备列表标题 + 一键发送剪贴板安全控件
         Row({ space: 8 }) {
           Text(`附近设备（${this.devices.length}）`)
-            .fontSize(16)
-            .fontWeight(FontWeight.Medium)
+            .fontSize(14.5)
+            .fontWeight(FontWeight.Bold)
+            .fontColor('#334155')
             .layoutWeight(1)
           PasteButton({ text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
             .height(30)
             .fontSize(12)
+            .backgroundColor('#2563EB')
             .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
               if (result === PasteButtonOnClickResult.SUCCESS) {
                 const pairedOnline = this.devices.filter((dev: DiscoveredDevice) => dev.paired && dev.online);
@@ -285,37 +349,57 @@ struct Index {
             })
         }
         .width('100%')
-        .padding({ left: 16, right: 16, bottom: 6 })
+        .padding({ left: 16, right: 16, top: 4, bottom: 8 })
         .alignItems(VerticalAlign.Center)
 
         if (this.devices.length === 0) {
-          Column({ space: 8 }) {
-            Text('没有发现设备')
+          Column({ space: 10 }) {
+            Text('正在寻找附近设备…')
               .fontSize(15)
-              .fontColor('#888888')
+              .fontWeight(FontWeight.Medium)
+              .fontColor('#475569')
             Text('同一 WiFi 下自动发现；跨网时请确认 Tailscale 已连接，\n或在设置里手动添加对方的 Tailscale IP。')
-              .fontSize(13)
-              .fontColor('#AAAAAA')
+              .fontSize(12.5)
+              .fontColor('#94A3B8')
               .textAlign(TextAlign.Center)
             Button('手动添加设备')
+              .fontSize(13)
+              .backgroundColor('#2563EB')
+              .height(36)
+              .padding({ left: 18, right: 18 })
               .onClick(() => router.pushUrl({ url: 'pages/SettingsPage' }))
           }
           .width('100%')
-          .padding(24)
+          .padding(28)
+          .layoutWeight(1)
+          .justifyContent(FlexAlign.Center)
         } else {
-          List({ space: 8 }) {
+          List({ space: 10 }) {
             ForEach(this.devices, (d: DiscoveredDevice) => {
               ListItem() {
                 Row() {
-                  Column({ space: 4 }) {
+                  // 平台彩色徽章
+                  Text(this.platformLetter(d.platform))
+                    .width(42)
+                    .height(42)
+                    .textAlign(TextAlign.Center)
+                    .fontSize(16)
+                    .fontWeight(FontWeight.Bold)
+                    .fontColor(this.platformFg(d.platform))
+                    .backgroundColor(this.platformBg(d.platform))
+                    .borderRadius(12)
+                    .margin({ right: 12 })
+
+                  Column({ space: 3 }) {
                     Text(d.deviceName)
-                      .fontSize(16)
-                      .fontWeight(FontWeight.Medium)
+                      .fontSize(15.5)
+                      .fontWeight(FontWeight.Bold)
+                      .fontColor('#0F172A')
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    Text(`${d.model} · ${d.platform === 'harmonyos' ? '鸿蒙' : d.platform === 'android' ? '安卓' : 'Windows'}`)
+                    Text(`${d.model || (d.platform === 'harmonyos' ? '鸿蒙' : d.platform === 'android' ? '安卓' : 'Windows')} · ${d.online ? '在线' : '离线'}`)
                       .fontSize(12)
-                      .fontColor('#888888')
+                      .fontColor('#64748B')
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
                   }
@@ -329,8 +413,8 @@ struct Index {
                         title: d.deviceName,
                         message: '这台设备还没配对。配对后才能直接发文件和剪贴板。',
                         buttons: [
-                          { text: '取消', color: '#888888' },
-                          { text: '去配对', color: '#0B5FFF' }
+                          { text: '取消', color: '#64748B' },
+                          { text: '去配对', color: '#2563EB' }
                         ]
                       }).then((res) => {
                         if (res.index === 1) {
@@ -344,18 +428,22 @@ struct Index {
                       router.pushUrl({ url: 'pages/SendPage' });
                     }
                   })
-                  // 来源标识：局域网 / Tailscale / 中转
+
+                  // 来源标签
                   Text(d.source === 'lan' ? '局域网' : d.source === 'tailscale' ? 'Tailscale' : '中转')
                     .fontSize(11)
-                    .fontColor(d.source === 'lan' ? '#0A7D32' : d.source === 'tailscale' ? '#0B5FFF' : '#B26A00')
-                    .backgroundColor(d.source === 'lan' ? '#E6F4EA' : d.source === 'tailscale' ? '#E8F0FE' : '#FFF3E0')
-                    .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                    .borderRadius(10)
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(d.source === 'lan' ? '#047857' : d.source === 'tailscale' ? '#4338CA' : '#B45309')
+                    .backgroundColor(d.source === 'lan' ? '#ECFDF5' : d.source === 'tailscale' ? '#EEF2FF' : '#FFFBEB')
+                    .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                    .borderRadius(8)
+
                   if (!d.paired) {
                     Button('配对')
-                      .fontSize(11)
-                      .height(26)
-                      .padding({ left: 8, right: 8 })
+                      .fontSize(11.5)
+                      .height(28)
+                      .backgroundColor('#2563EB')
+                      .padding({ left: 10, right: 10 })
                       .margin({ left: 6 })
                       .onClick(() => {
                         AppState.pendingPairDevice = d;
@@ -364,22 +452,19 @@ struct Index {
                   } else {
                     Text('已配对')
                       .fontSize(11)
-                      .fontColor('#0A7D32')
-                      .backgroundColor('#E6F4EA')
-                      .padding({ left: 8, right: 8, top: 3, bottom: 3 })
-                      .borderRadius(10)
+                      .fontWeight(FontWeight.Medium)
+                      .fontColor('#059669')
+                      .backgroundColor('#ECFDF5')
+                      .padding({ left: 8, right: 8, top: 4, bottom: 4 })
+                      .borderRadius(8)
                       .margin({ left: 6 })
                       .onClick(() => this.confirmUnpair(d))
                   }
-                  Text(d.online ? '' : '离线')
-                    .fontSize(12)
-                    .fontColor('#999999')
-                    .margin({ left: 6 })
                 }
                 .width('100%')
                 .padding(14)
                 .backgroundColor('#FFFFFF')
-                .borderRadius(10)
+                .border({ width: 1, color: '#E5EAF2', radius: 16 })
               }
             }, (d: DiscoveredDevice) => d.deviceId)
           }
@@ -388,33 +473,33 @@ struct Index {
           .layoutWeight(1)
         }
 
-        // 底部操作
+        // 底部浮动双操作栏
         Row({ space: 12 }) {
-          Button('选择文件发送', { type: ButtonType.Capsule })
+          Button('发送文件', { type: ButtonType.Capsule })
             .layoutWeight(1)
-            .height(48)
+            .height(46)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .backgroundColor('#2563EB')
             .onClick(() => router.pushUrl({ url: 'pages/SendPage' }))
-          Button('接收', { type: ButtonType.Capsule })
+          Button(this.historyCount > 0 ? `接收记录 (${this.historyCount})` : '接收记录', { type: ButtonType.Capsule })
             .layoutWeight(1)
-            .height(48)
+            .height(46)
+            .fontSize(15)
+            .fontWeight(FontWeight.Medium)
+            .fontColor('#1E293B')
+            .backgroundColor('#FFFFFF')
+            .border({ width: 1, color: '#D5DCE7', radius: 23 })
             .onClick(() => router.pushUrl({ url: 'pages/ReceivePage' }))
         }
         .width('100%')
         .padding({ left: 16, right: 16, top: 12, bottom: 16 })
-
-        if (this.historyCount > 0) {
-          Text(`本地传输记录 ${this.historyCount} 条（仅保存在本机）`)
-            .fontSize(12)
-            .fontColor('#AAAAAA')
-            .padding({ bottom: 8 })
-        }
       }
       .width('100%')
       .height('100%')
-      .backgroundColor('#F5F5F5')
+      .backgroundColor('#F4F6FA')
     }
-    .title('CenShare')
-    .titleMode(NavigationTitleMode.Mini)
+    .hideTitleBar(true)
     .hideBackButton(true)
   }
 }
