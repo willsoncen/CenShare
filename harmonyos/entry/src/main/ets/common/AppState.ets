@@ -4,13 +4,14 @@
  * 的实例，避免每个页面各建一套连接。
  */
 import common from '@ohos.app.ability.common';
+import { UIContext } from '@ohos.arkui.UIContext';
 import { DiscoveryManager } from '../protocol/DiscoveryManager';
 import { RelayClient } from '../protocol/RelayClient';
 import { TransferManager } from '../protocol/TransferManager';
 import { ReceiveServer } from '../protocol/ReceiveServer';
 import { PairingManager } from '../protocol/PairingManager';
 import { TsnetBridge } from '../protocol/TsnetBridge';
-import { DiscoveredDevice, FileMeta, PendingOffer, PendingShareFile } from '../protocol/Types';
+import { DiscoveredDevice, FileMeta, PairOfferMessage, PendingOffer, PendingShareFile } from '../protocol/Types';
 
 export class AppState {
   static discovery = new DiscoveryManager();
@@ -26,10 +27,14 @@ export class AppState {
   static selectedTarget: DiscoveredDevice | null = null;
   /** 当前待确认的传输邀请 */
   static pendingOffer: PendingOffer | null = null;
+  /** 当前待确认的配对邀请 */
+  static pendingPairOffer: PairOfferMessage | null = null;
   private static offerListeners: Array<(offer: PendingOffer | null) => void> = [];
+  private static pairOfferListeners: Array<(offer: PairOfferMessage | null) => void> = [];
   private static directResolvers: Map<string, (accepted: boolean) => void> = new Map();
 
   static context: common.Context | null = null;
+  static uiContext: UIContext | null = null;
 
   static onPendingOffer(listener: (offer: PendingOffer | null) => void): void {
     AppState.offerListeners.push(listener);
@@ -38,6 +43,15 @@ export class AppState {
   static setPendingOffer(offer: PendingOffer | null): void {
     AppState.pendingOffer = offer;
     AppState.offerListeners.forEach((l) => l(offer));
+  }
+
+  static onPairOffer(listener: (offer: PairOfferMessage | null) => void): void {
+    AppState.pairOfferListeners.push(listener);
+  }
+
+  static setPendingPairOffer(offer: PairOfferMessage | null): void {
+    AppState.pendingPairOffer = offer;
+    AppState.pairOfferListeners.forEach((l) => l(offer));
   }
 
   static waitForDirectOfferDecision(transferId: string, fromDeviceName: string, file: FileMeta): Promise<boolean> {
@@ -69,6 +83,13 @@ export class AppState {
     if (resolver) {
       resolver(accepted);
     } else {
+      if (accepted && AppState.pendingOffer?.transferId === transferId) {
+        AppState.receiveServer?.registerTransfer(
+          AppState.pendingOffer.file,
+          '',
+          AppState.pendingOffer.fromDeviceName
+        );
+      }
       AppState.relay?.acceptTransfer(transferId, accepted);
     }
     if (!accepted && AppState.pendingOffer?.transferId === transferId) {

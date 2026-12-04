@@ -11,9 +11,10 @@ import UIAbility from '@ohos.app.ability.UIAbility';
 import AbilityConstant from '@ohos.app.ability.AbilityConstant';
 import Want from '@ohos.app.ability.Want';
 import window from '@ohos.window';
+import router from '@ohos.router';
 import { BusinessError } from '@ohos.base';
 import { AppState } from '../common/AppState';
-import { initStore, getRelayUrl, getRelayToken, getDeviceId } from '../protocol/DeviceStore';
+import { initStore, getRelayUrl, getRelayToken, getDeviceId, addPairedDevice } from '../protocol/DeviceStore';
 import { DiscoveryManager } from '../protocol/DiscoveryManager';
 import { PendingShareFile } from '../protocol/Types';
 
@@ -36,7 +37,9 @@ export default class EntryAbility extends UIAbility {
     const lanIp = addrs.lanIp;
     AppState.initReceiveServer(`${this.context.filesDir}/Download/CenShare`);
     AppState.receiveServer?.setDirectOfferHandler(async (meta, _fromDeviceId, fromDeviceName) => {
-      return await AppState.waitForDirectOfferDecision(meta.transferId, fromDeviceName, meta);
+      const decisionPromise = AppState.waitForDirectOfferDecision(meta.transferId, fromDeviceName, meta);
+      this.promptIncomingOffer(meta.transferId, fromDeviceName, meta.fileName, meta.fileSize);
+      return await decisionPromise;
     });
     await AppState.receiveServer?.start();
     await AppState.discovery.startLanDiscovery();
@@ -56,6 +59,19 @@ export default class EntryAbility extends UIAbility {
             fromDeviceName: msg.fromDeviceName,
             file: msg.file
           });
+          this.promptIncomingOffer(msg.transferId, msg.fromDeviceName, msg.file.fileName, msg.file.fileSize);
+        } else if (msg.type === 'pair_offer') {
+          AppState.setPendingPairOffer(msg);
+          this.promptPairOffer(msg.fromDeviceId, msg.fromDeviceName, msg.code);
+        } else if (msg.type === 'pair_result') {
+          if (msg.ok && msg.pairedDeviceId) {
+            addPairedDevice(msg.pairedDeviceId);
+            AppState.discovery.refreshPairedFlags();
+          }
+          AppState.setPendingPairOffer(null);
+          AppState.uiContext?.getPromptAction().showToast({
+            message: msg.ok ? '配对成功，以后可以直接发送' : '配对失败，请重试'
+          });
         }
       });
       AppState.relay?.connect().catch(() => {
@@ -63,9 +79,15 @@ export default class EntryAbility extends UIAbility {
       });
     }
 
-    // 从分享入口冷启动：want 里可能带有分享文件参数
-    if (want.parameters && want.parameters['censhare_share_files']) {
-      AppState.pendingShareFiles = want.parameters['censhare_share_files'] as PendingShareFile[];
+    this.extractShareFiles(want);
+  }
+
+  onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
+    const hasFiles = this.extractShareFiles(want);
+    if (hasFiles && AppState.uiContext) {
+      router.pushUrl({ url: 'pages/SendPage' }).catch(() => {
+        // ignore
+      });
     }
   }
 
@@ -73,7 +95,123 @@ export default class EntryAbility extends UIAbility {
     windowStage.loadContent('pages/Index', (err: BusinessError) => {
       if (err.code) {
         console.error(`加载首页失败: ${JSON.stringify(err)}`);
+        return;
       }
+      try {
+        AppState.uiContext = windowStage.getMainWindowSync().getUIContext();
+        if (AppState.pendingShareFiles.length > 0) {
+          router.pushUrl({ url: 'pages/SendPage' }).catch(() => {
+            // ignore
+          });
+        }
+      } catch {
+        // ignore
+      }
+    });
+  }
+
+  private extractShareFiles(want: Want): boolean {
+    const files: PendingShareFile[] = [];
+    const params = want.parameters ?? {};
+    if (Array.isArray(params['censhare_share_files'])) {
+      const passed = params['censhare_share_files'] as PendingShareFile[];
+      if (passed.length > 0) {
+        AppState.pendingShareFiles = passed;
+        return true;
+      }
+    }
+    const rawUris: string[] = [];
+    if (typeof want.uri === 'string' && want.uri.length > 0) {
+      rawUris.push(want.uri);
+    }
+    if (typeof params['uri'] === 'string' && (params['uri'] as string).length > 0) {
+      rawUris.push(params['uri'] as string);
+    }
+    if (Array.isArray(params['uris'])) {
+      (params['uris'] as string[]).forEach((u: string) => {
+        if (typeof u === 'string' && u.length > 0) {
+          rawUris.push(u);
+        }
+      });
+    }
+    if (Array.isArray(params['ability.params.stream'])) {
+      (params['ability.params.stream'] as string[]).forEach((u: string) => {
+        if (typeof u === 'string' && u.length > 0) {
+          rawUris.push(u);
+        }
+      });
+    }
+    const seen = new Set<string>();
+    const mime = (typeof want.type === 'string' && want.type) ? want.type : ((params['type'] as string) ?? 'application/octet-stream');
+    rawUris.forEach((uri: string) => {
+      if (seen.has(uri)) {
+        return;
+      }
+      seen.add(uri);
+      const rawName = uri.split('/').pop() ?? '未命名文件';
+      let decoded = rawName;
+      try {
+        decoded = decodeURIComponent(rawName);
+      } catch {
+        decoded = rawName;
+      }
+      files.push({ uri: uri, fileName: decoded, mimeType: mime });
+    });
+    if (files.length > 0) {
+      AppState.pendingShareFiles = files;
+      return true;
+    }
+    return false;
+  }
+
+  private promptIncomingOffer(transferId: string, fromDeviceName: string, fileName: string, fileSize: number): void {
+    const ui = AppState.uiContext;
+    if (!ui) {
+      return;
+    }
+    const sizeText = fileSize < 1024
+      ? `${fileSize} B`
+      : fileSize < 1024 * 1024
+        ? `${(fileSize / 1024).toFixed(1)} KB`
+        : `${(fileSize / 1024 / 1024).toFixed(1)} MB`;
+    ui.getPromptAction().showDialog({
+      title: '收到文件邀请',
+      message: `${fromDeviceName} 想发送「${fileName}」（${sizeText}），是否接收？`,
+      buttons: [
+        { text: '拒绝', color: '#888888' },
+        { text: '接收', color: '#0B5FFF' }
+      ]
+    }).then((res) => {
+      const accepted = res.index === 1;
+      AppState.resolveOffer(transferId, accepted);
+      if (accepted) {
+        router.pushUrl({ url: 'pages/ReceivePage' }).catch(() => {
+          // ignore
+        });
+      }
+    }).catch(() => {
+      // ignore if user dismisses or navigates manually
+    });
+  }
+
+  private promptPairOffer(fromDeviceId: string, fromDeviceName: string, code: string): void {
+    const ui = AppState.uiContext;
+    if (!ui) {
+      return;
+    }
+    ui.getPromptAction().showDialog({
+      title: `${fromDeviceName} 请求配对`,
+      message: `请核对对方屏幕上的 6 位配对码是否一致：\n\n${code}`,
+      buttons: [
+        { text: '取消', color: '#888888' },
+        { text: '确认配对', color: '#0B5FFF' }
+      ]
+    }).then((res) => {
+      if (res.index === 1) {
+        AppState.relay?.pairConfirm(fromDeviceId, code);
+      }
+    }).catch(() => {
+      // ignore
     });
   }
 

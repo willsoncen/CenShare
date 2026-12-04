@@ -370,7 +370,10 @@ export class ReceiveServer {
     // 追加写临时文件（按 chunkIndex 定位写，避免乱序）
     const file = fs.openSync(t.tmpPath, fs.OpenMode.CREATE | fs.OpenMode.READ_WRITE);
     try {
-      fs.writeSync(file.fd, body.buffer as ArrayBuffer, { offset: chunkIndex * CHUNK_SIZE, length: body.byteLength });
+      const writeBuf = body.byteOffset === 0 && body.byteLength === body.buffer.byteLength
+        ? (body.buffer as ArrayBuffer)
+        : body.slice().buffer;
+      fs.writeSync(file.fd, writeBuf, { offset: chunkIndex * CHUNK_SIZE, length: body.byteLength });
     } finally {
       fs.closeSync(file);
     }

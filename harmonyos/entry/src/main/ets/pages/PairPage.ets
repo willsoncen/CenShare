@@ -28,29 +28,41 @@ struct PairPage {
     if (params?.['mode'] === 'input') {
       this.mode = 'input';
     } else {
-      // 发送方：生成配对码，Relay 转给对方
-      const state = AppState.pairing.startPairing(this.deviceName);
-      this.myCode = state.code;
+      this.status = '已发送配对请求，等待配对码…';
       AppState.relay?.pairRequest(this.deviceName);
     }
+    if (AppState.pendingPairOffer) {
+      this.myCode = AppState.pendingPairOffer.code;
+      this.inputCode = AppState.pendingPairOffer.code;
+      this.deviceId = AppState.pendingPairOffer.fromDeviceId || this.deviceId;
+      this.status = '核对对方屏幕上的 6 位码一致后点确认';
+    }
+    AppState.onPairOffer((offer) => {
+      if (offer) {
+        this.myCode = offer.code;
+        this.inputCode = offer.code;
+        this.deviceId = offer.fromDeviceId || this.deviceId;
+        this.status = '核对对方屏幕上的 6 位码一致后点确认';
+      }
+    });
     AppState.relay?.onMessage((msg) => {
       if (msg.type === 'pair_result') {
-        AppState.pairing.onPairResult(msg.ok, msg.pairedDeviceId);
         this.status = msg.ok ? '配对成功，以后可以直接发送' : '配对失败，请重试';
         if (msg.ok) {
-          setTimeout(() => router.back(), 1500);
+          setTimeout(() => router.back(), 1200);
         }
       }
     });
   }
 
   confirmInput(): void {
-    if (!/^\d{6}$/.test(this.inputCode)) {
-      this.status = '请输入 6 位数字配对码';
+    const code = this.inputCode || this.myCode;
+    if (!/^\d{6}$/.test(code)) {
+      this.status = '请等待配对码或输入 6 位数字';
       return;
     }
-    AppState.relay?.pairConfirm(this.deviceId, this.inputCode);
-    this.status = '已提交，等待确认…';
+    AppState.relay?.pairConfirm(this.deviceId, code);
+    this.status = '已提交确认，等待完成…';
   }
 
   build(): void {
@@ -63,12 +75,12 @@ struct PairPage {
           .textAlign(TextAlign.Center)
 
         if (this.mode === 'show') {
-          Text('请让对方在他的设备上输入下面的 6 位配对码')
+          Text('请核对对方屏幕上的 6 位配对码')
             .fontSize(14)
             .fontColor('#888888')
             .width('100%')
             .textAlign(TextAlign.Center)
-          Text(this.myCode)
+          Text(this.myCode || '------')
             .fontSize(48)
             .fontWeight(FontWeight.Bold)
             .letterSpacing(12)
@@ -79,7 +91,13 @@ struct PairPage {
             .fontColor('#AAAAAA')
             .width('100%')
             .textAlign(TextAlign.Center)
-          Button('我是接收方，要输入对方的码')
+          if (this.myCode) {
+            Button('确认配对', { type: ButtonType.Capsule })
+              .width('60%')
+              .height(48)
+              .onClick(() => this.confirmInput())
+          }
+          Button('手动输入对方的码')
             .onClick(() => { this.mode = 'input'; })
         } else {
           Text('请输入对方设备上显示的 6 位配对码')

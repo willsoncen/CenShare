@@ -237,6 +237,14 @@ export class DiscoveryManager {
     }
   }
 
+  refreshPairedFlags(): void {
+    const paired = getPairedDeviceIds();
+    this.devices.forEach((d: DiscoveredDevice) => {
+      d.paired = paired.includes(d.deviceId);
+    });
+    this.emit();
+  }
+
   private emit(): void {
     const list = this.getDevices();
     this.handlers.forEach((h: DeviceListHandler) => h(list));

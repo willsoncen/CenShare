@@ -159,10 +159,21 @@ struct Index {
                     .padding({ left: 8, right: 8, top: 3, bottom: 3 })
                     .borderRadius(10)
                   if (!d.paired) {
-                    Text('未配对')
-                      .fontSize(12)
-                      .fontColor('#B26A00')
-                      .margin({ left: 6 })
+                    if (AppState.relay?.isConnected()) {
+                      Button('配对')
+                        .fontSize(11)
+                        .height(26)
+                        .padding({ left: 8, right: 8 })
+                        .margin({ left: 6 })
+                        .onClick(() => {
+                          router.pushUrl({ url: 'pages/PairPage', params: { deviceId: d.deviceId, deviceName: d.deviceName } });
+                        })
+                    } else {
+                      Text('未配对')
+                        .fontSize(12)
+                        .fontColor('#B26A00')
+                        .margin({ left: 6 })
+                    }
                   }
                   Text(d.online ? '' : '离线')
                     .fontSize(12)
@@ -176,11 +187,7 @@ struct Index {
               }
               .onClick(() => {
                 AppState.selectedTarget = d;
-                if (!d.paired && AppState.relay?.isConnected()) {
-                  router.pushUrl({ url: 'pages/PairPage', params: { deviceId: d.deviceId, deviceName: d.deviceName } });
-                } else {
-                  router.pushUrl({ url: 'pages/SendPage' });
-                }
+                router.pushUrl({ url: 'pages/SendPage' });
               })
             }, (d: DiscoveredDevice) => d.deviceId)
           }
