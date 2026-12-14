@@ -153,7 +153,7 @@ export class RelayClient {
         this.emitStatus(false);
         this.scheduleReconnect();
       }
-      throw e;
+      throw (e instanceof Error ? e : new Error(String(e)));
     }
   }
 
