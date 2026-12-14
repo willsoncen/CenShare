@@ -126,7 +126,7 @@ data class FileMeta(
     val chunkSize: Int = Protocol.CHUNK_SIZE,
 ) {
     val chunkCount: Int
-        get() = if (fileSize == 0L) 0 else ((fileSize + chunkSize - 1) / chunkSize).toInt()
+        get() = if (fileSize <= 0L) 1 else ((fileSize + chunkSize - 1) / chunkSize).toInt()
 
     fun toJson(): JSONObject = JSONObject().apply {
         put("fileName", fileName)

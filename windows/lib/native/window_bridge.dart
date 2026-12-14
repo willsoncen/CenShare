@@ -140,6 +140,18 @@ class WindowBridge {
         'height': height,
         'cornerRadius': cornerRadius,
       });
+
+  /// 从托盘隐藏或最小化状态恢复窗口到前台（完整模式下弹框前必须调用）。
+  Future<bool> showWindow() => _invoke('showWindow', const {});
+
+  /// 通知原生层清理托盘图标并正常退出进程（在线更新重启前调用）。
+  Future<bool> exitApp() => _invoke('exitApp', const {});
+
+  void dispose() {
+    _channel.setMethodCallHandler(null);
+    unawaited(_dropController.close());
+    unawaited(_trayController.close());
+  }
 }
 
 /// 文件大小格式化（浮岛文件条、接收弹框共用）。

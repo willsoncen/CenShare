@@ -31,25 +31,29 @@ class ReceiverService : Service() {
         } catch (e: Exception) {
             Log.e(TAG, "接收服务启动失败（端口可能被占用）: ${e.message}", e)
         }
+        runCatching { app.discovery.start() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == NotificationHelper.ACTION_STOP_RECEIVER) {
-            // 通知上的“停止”：撤掉前台通知并停掉服务（onDestroy 里会停接收监听）
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
-        // startForegroundService 要求 5 秒内调 startForeground
         startForeground(NOTIFICATION_ID, buildNotification())
         return START_STICKY
+    }
+
+    /** Android 14+ 前台服务达到系统时限时主动停止，防止系统强杀崩溃 */
+    override fun onTimeout(startId: Int) {
+        Log.w(TAG, "前台服务达到系统时限，主动释放以防异常退出")
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
     }
 
     override fun onDestroy() {
         val app = application as CenShareApp
         try { app.receiverServer.stop() } catch (_: Exception) { }
-        // 服务停了才断中转：用户点通知上的“停止”时，Discovery 在这里停。
-        // 不要让 Activity.onDestroy 停它，否则划掉应用就收不到跨网文件了。
         try { app.discovery.stop() } catch (_: Exception) { }
         super.onDestroy()
     }

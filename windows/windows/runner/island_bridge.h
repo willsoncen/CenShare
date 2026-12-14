@@ -16,12 +16,18 @@
 
 class IslandBridge;
 
+// Custom window messages shared between main.cpp, IslandBridge, and FlutterWindow.
+constexpr UINT kAppMsgExit = WM_APP + 2;
+constexpr UINT kAppMsgRestore = WM_APP + 3;
+
 // Minimal IDropTarget: forwards file drag-over / drop events to Dart.
 // Only CF_HDROP (files dragged from Explorer etc.) is accepted, so a
 // text or image drag from another app is ignored.
 class IslandDropTarget : public IDropTarget {
  public:
   explicit IslandDropTarget(IslandBridge* bridge) : bridge_(bridge) {}
+
+  void Detach() { bridge_ = nullptr; }
 
   // IUnknown
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid,
@@ -40,7 +46,7 @@ class IslandDropTarget : public IDropTarget {
                                  POINTL pt, DWORD* effect) override;
 
  private:
-  IslandBridge* bridge_;  // Not owned.
+  IslandBridge* bridge_;  // Not owned; cleared by Detach().
   ULONG ref_count_ = 1;
   bool can_drop_ = false;
 

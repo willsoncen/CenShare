@@ -59,6 +59,7 @@ class TransferManager {
 
   /// 等待对方接受的传输：transferId → completer。
   final Map<String, Completer<TransferAccept>> _pendingAccepts = {};
+  StreamSubscription<TransferAccept>? _acceptSub;
 
   TransferManager({
     required this.relay,
@@ -66,7 +67,7 @@ class TransferManager {
     required this.history,
     this.tailscale,
   }) {
-    relay.acceptStream.listen((accept) {
+    _acceptSub = relay.acceptStream.listen((accept) {
       _pendingAccepts.remove(accept.transferId)?.complete(accept);
     });
   }
@@ -97,7 +98,6 @@ class TransferManager {
       chunkCount: chunkCount,
     );
 
-    // 1) 仅依赖 Relay 的未配对设备不能直接发（协议 §6）；有局域网/Tailscale 直连地址且非仅 Relay 发现时可直接走 POST /offer。
     final fallbackDirectAddrs = _directAddressesOf(target);
     final requireRelayPair =
         target.source == DeviceSource.relay || fallbackDirectAddrs.isEmpty;
@@ -108,8 +108,6 @@ class TransferManager {
       throw const TransferException('未配对，请先配对', 'not_paired');
     }
 
-    // 2) 信令：经 Relay 请求对方接受（协议 §4.4）。
-    //    若目标非 Relay 发现且已有局域网/Tailscale 直连地址，直接走 HTTP POST /offer 邀请，不卡 60 秒等 Relay。
     TransferAccept? accept;
     if (relay.connected &&
         (target.source == DeviceSource.relay || fallbackDirectAddrs.isEmpty)) {
@@ -132,7 +130,6 @@ class TransferManager {
       }
     }
 
-    // 3) 按三层顺序传文件（合并 Relay 回包与本地发现的直连地址，绝不丢掉 Tailscale IP）。
     final token = accept?.oneTimeToken ?? '';
     final directAddresses = _mergeAddresses(
       accept?.directAddresses ?? const [],
@@ -150,7 +147,14 @@ class TransferManager {
         transferId: transferId,
       );
     } on TransferException {
+      if (token.isNotEmpty) {
+        relay.transferCancel(transferId: transferId, reason: 'send_failed');
+      }
       rethrow;
+    }
+
+    if (token.isNotEmpty) {
+      relay.transferDone(transferId: transferId, sha256: sha256Hex, ok: true);
     }
 
     await history.add(HistoryEntry(
@@ -177,21 +181,18 @@ class TransferManager {
     return out;
   }
 
+  /// 收集目标设备全部直连地址（所有 LAN 在前、所有 Tailscale 在后），避免多网卡漏试真实 IP。
   List<DeviceAddress> _directAddressesOf(Device target) {
-    final addrs = <DeviceAddress>[];
-    final lan = target.lanAddress;
-    if (lan != null) addrs.add(lan);
-    final ts = target.tailscaleAddress;
-    if (ts != null) addrs.add(ts);
-    return addrs;
+    final lan = target.addresses.where((a) => a.kind == AddressKind.lan);
+    final ts = target.addresses.where((a) => a.kind == AddressKind.tailscale);
+    if (target.source == DeviceSource.tailscale ||
+        target.source == DeviceSource.manual) {
+      return [...ts, ...lan];
+    }
+    return [...lan, ...ts];
   }
 
   String _relayHttpUrl() {
-    // relayUrl 是 wss://host[:port]/ws，或设置里填的 https://host 根地址，
-    // 文件走 https://host[:port]。地址为空（用户还没填）时返回空串，
-    // 调用方走“未配置中转地址”的失败分支，不崩溃。
-    // 公网中转无显式端口时走默认 443，绝不能补 :3000——3000 只绑了
-    // 127.0.0.1 与 Tailscale 内网，不对外暴露，补了反而连不上。
     final ws = settings.relayUrl;
     final uri = Uri.tryParse(ws);
     if (uri == null || uri.host.isEmpty) return '';
@@ -208,9 +209,9 @@ class TransferManager {
     required String relayUrl,
     required String transferId,
   }) async {
-    // 第 1 层：局域网直连。
-    final lan = _firstOfKind(directAddresses, AddressKind.lan);
-    if (lan != null) {
+    // 第 1 层：尝试全部局域网直连地址。
+    final lanAddrs = directAddresses.where((a) => a.kind == AddressKind.lan);
+    for (final lan in lanAddrs) {
       _emit(meta.transferId, 0, TransferTier.lan, 'sending', totalChunks: meta.chunkCount);
       if (await _tryDirect(
           file: file,
@@ -223,10 +224,9 @@ class TransferManager {
       }
     }
 
-    // 第 2 层：Tailscale 直连。
-    final ts =
-        _firstOfKind(directAddresses, AddressKind.tailscale);
-    if (ts != null) {
+    // 第 2 层：尝试全部 Tailscale 直连地址。
+    final tsAddrs = directAddresses.where((a) => a.kind == AddressKind.tailscale);
+    for (final ts in tsAddrs) {
       _emit(meta.transferId, 0, TransferTier.tailscale, 'sending', totalChunks: meta.chunkCount);
       if (await _tryDirect(
           file: file,
@@ -264,11 +264,10 @@ class TransferManager {
 
   static const int _maxConcurrentChunks = 4;
 
-  static const directChunkTimeout = Duration(seconds: 15);
+  static const directChunkTimeout = Duration(seconds: 60);
   static const directOfferTimeout = Duration(seconds: 65);
 
   /// 直连一层：若无 Relay Token 先 POST /offer 登记接收会话，再 4 路并发分块 POST。
-  /// 任一块失败（超时 / 非 200 / 校验失败）即整层失败，由上层降级到下一层。
   Future<bool> _tryDirect({
     required File file,
     required TransferFileMeta meta,
@@ -302,12 +301,10 @@ class TransferManager {
           uploadOne: (index, chunk) async {
             final uri = Uri.parse(
                 'http://${address.ip}:${address.port}/transfer'
-                '?transferId=${meta.transferId}&token=$token&chunkIndex=$index');
+                '?transferId=${meta.transferId}&token=${Uri.encodeQueryComponent(token)}&chunkIndex=$index');
             final request = await client
                 .postUrl(uri)
                 .timeout(directTimeout);
-            // 必须显式写 Content-Length：不写时 Dart 默认用 chunked 编码，
-            // 对方 NanoHTTPD 读不到 Content-Length 会认为 body 是空的。
             request.contentLength = chunk.length;
             request.headers.set('Content-Type', 'application/octet-stream');
             request.headers.set('X-CenShare-Chunk-Index', '$index');
@@ -330,7 +327,7 @@ class TransferManager {
       rethrow;
     } catch (e) {
       debugPrint('[CenShare TX] direct ${tier.name} error: $e');
-      return false; // 超时 / 连接失败 → 降级。
+      return false;
     } finally {
       client.close(force: true);
     }
@@ -382,16 +379,12 @@ class TransferManager {
     return null;
   }
 
-  /// 直连发送剪贴板文本：按当前发现通道优先排序（LAN/Tailscale），失败自动重试一次。
-  /// 返回实际走的层，拒绝抛 TransferException，不可达返回 null。
+  /// 直连发送剪贴板文本：读超时 65 秒匹配对端确认框，仅在连接失败时重试，防止重复弹窗。
   Future<TransferTier?> sendClipboard({
     required Device target,
     required String text,
   }) async {
-    final rawAddrs = _directAddressesOf(target);
-    final addrs = target.source == DeviceSource.tailscale
-        ? rawAddrs.reversed.toList()
-        : rawAddrs;
+    final addrs = _directAddressesOf(target);
     final payload = utf8.encode(jsonEncode({
       'id': newUuidV4(),
       'fromDeviceId': settings.deviceId,
@@ -421,7 +414,7 @@ class TransferManager {
           req.headers.set('Content-Type', 'application/json; charset=utf-8');
           req.add(payload);
           final resp =
-              await req.close().timeout(const Duration(seconds: 15));
+              await req.close().timeout(const Duration(seconds: 65));
           final body = await resp.transform(utf8.decoder).join();
           if (resp.statusCode != 200) break;
           final json = jsonDecode(body) as Map<String, dynamic>;
@@ -434,6 +427,9 @@ class TransferManager {
           break;
         } on TransferException {
           rethrow;
+        } on TimeoutException {
+          debugPrint('[CenShare TX] direct /clipboard timeout');
+          break;
         } catch (e) {
           debugPrint('[CenShare TX] direct /clipboard error (attempt=$attempt): $e');
           if (attempt == 0) {
@@ -512,14 +508,17 @@ class TransferManager {
     }
   }
 
-  /// 中转：4 路并发分块 POST 到 Relay，单块 30 秒超时（协议 §2）。
-  /// 遇到 503 receiver_not_ready（接收方尚未连上流）时短暂退避重试，避免大/多块并发误判失败。
+  /// 中转：4 路并发分块 POST 到 Relay；兼容已含 /relay/<id> 的 relayUrl，不再重复拼接。
   Future<bool> _tryRelay({
     required File file,
     required TransferFileMeta meta,
     required String token,
     required String relayUrl,
   }) async {
+    final normalized = relayUrl.trim().replaceFirst(RegExp(r'/+$'), '');
+    final endpoint = normalized.contains('/relay/')
+        ? normalized
+        : '$normalized/relay/${meta.transferId}';
     final client = HttpClient();
     client.connectionTimeout = relayChunkTimeout;
     client.maxConnectionsPerHost = _maxConcurrentChunks;
@@ -532,8 +531,7 @@ class TransferManager {
           tier: TransferTier.relay,
           uploadOne: (index, chunk) async {
             final uri = Uri.parse(
-                '$relayUrl/relay/${meta.transferId}'
-                '?token=$token&chunkIndex=$index');
+                '$endpoint?token=${Uri.encodeQueryComponent(token)}&chunkIndex=$index');
             for (var attempt = 0; attempt < 20; attempt++) {
               final request = await client
                   .postUrl(uri)
@@ -656,14 +654,6 @@ class TransferManager {
     };
   }
 
-  DeviceAddress? _firstOfKind(
-      List<DeviceAddress> addresses, AddressKind kind) {
-    for (final a in addresses) {
-      if (a.kind == kind) return a;
-    }
-    return null;
-  }
-
   void _emit(String transferId, int sent, TransferTier tier, String status,
       {int totalChunks = 0}) {
     _progressController.add(TransferProgress(
@@ -676,6 +666,7 @@ class TransferManager {
   }
 
   Future<void> dispose() async {
+    await _acceptSub?.cancel();
     await _progressController.close();
   }
 }

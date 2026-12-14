@@ -1,7 +1,15 @@
-import 'dart:convert';
 import 'dart:math';
 
 import 'package:crypto/crypto.dart';
+
+/// 判断是否为 Tailscale CGNAT 网段 100.64.0.0/10（排除公网 100.x）。
+bool isTailscaleIp(String ip) {
+  final parts = ip.split('.');
+  if (parts.length != 4) return false;
+  final a = int.tryParse(parts[0]);
+  final b = int.tryParse(parts[1]);
+  return a == 100 && b != null && b >= 64 && b <= 127;
+}
 
 /// 传输层级：必须按此顺序尝试，任何一步成功即停，不跳级。
 /// 见 ../protocol/PROTOCOL.md §5 与 ../DESIGN.md §3.0
@@ -166,8 +174,7 @@ class Device {
       {DeviceSource source = DeviceSource.relay}) {
     final addrs = (json['addresses'] as List? ?? const [])
         .whereType<Map>()
-        .map((m) => DeviceAddress.fromJson(
-            Map<String, dynamic>.from(m as Map<dynamic, dynamic>)))
+        .map((m) => DeviceAddress.fromJson(Map<String, dynamic>.from(m)))
         .toList();
     return Device(
       deviceId: json['deviceId'] as String? ?? '',
@@ -197,6 +204,9 @@ class Device {
       };
 
   Device copyWith({
+    String? deviceName,
+    String? platform,
+    String? model,
     bool? online,
     DateTime? lastSeen,
     DeviceSource? source,
@@ -205,9 +215,9 @@ class Device {
   }) =>
       Device(
         deviceId: deviceId,
-        deviceName: deviceName,
-        platform: platform,
-        model: model,
+        deviceName: deviceName ?? this.deviceName,
+        platform: platform ?? this.platform,
+        model: model ?? this.model,
         addresses: addresses ?? this.addresses,
         online: online ?? this.online,
         lastSeen: lastSeen ?? this.lastSeen,

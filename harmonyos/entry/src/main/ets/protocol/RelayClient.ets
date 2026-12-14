@@ -10,6 +10,7 @@
  * 口令只存在本机 Preferences（DeviceStore.getRelayToken），代码里不写死。
  */
 import webSocket from '@ohos.net.webSocket';
+import util from '@ohos.util';
 import { BusinessError } from '@ohos.base';
 import { DeviceInfo, FileMeta, SignalMessage, TransferAcceptMessage, AcceptResult, HEARTBEAT_INTERVAL_MS } from './Types';
 import { buildSelfDevice } from './DeviceStore';
@@ -21,11 +22,16 @@ export class RelayClient {
   private relayUrl = '';
   private relayToken = '';
   private heartbeatTimer: number = -1;
+  private reconnectTimer: number = -1;
+  private reconnectDelayMs: number = 5000;
+  private connectionGen: number = 0;
+  private closedManually: boolean = false;
   private connected = false;
   private handlers: SignalHandler[] = [];
   private statusHandlers: Array<(connected: boolean) => void> = [];
   private acceptWaiters: Map<string, (msg: TransferAcceptMessage) => void> = new Map();
   private lanIp = '';
+  private readonly textDecoder: util.TextDecoder = util.TextDecoder.create('utf-8');
 
   constructor(relayWsUrl: string, lanIp: string, relayToken: string = '') {
     this.relayUrl = relayWsUrl; // 形如 wss://relay.example.com/ws
@@ -57,22 +63,59 @@ export class RelayClient {
     return this.connected;
   }
 
+  updateLanIp(lanIp: string): void {
+    if (this.lanIp !== lanIp) {
+      this.lanIp = lanIp;
+      if (this.connected) {
+        this.register();
+      }
+    }
+  }
+
+  refreshRegistration(): void {
+    if (this.connected) {
+      this.register();
+    }
+  }
+
   async connect(): Promise<void> {
     if (!this.relayUrl) {
-      throw new Error('未配置 Relay 地址，请在设置里填写（部署细节待用户最终确认）');
+      throw new Error('未配置 Relay 地址，请在设置里填写');
     }
-    this.ws = webSocket.createWebSocket();
+    this.closedManually = false;
+    this.clearReconnect();
+    const gen = ++this.connectionGen;
+    this.stopHeartbeat();
+    if (this.ws) {
+      const oldWs = this.ws;
+      this.ws = null;
+      oldWs.close().catch(() => {
+        // ignore old socket close error
+      });
+    }
+    const ws = webSocket.createWebSocket();
+    this.ws = ws;
     // WebSocket 回调签名是 AsyncCallback：(err: BusinessError, value) => void；
     // open → Object，message → string | ArrayBuffer，close → CloseResult，error → 仅 err。
-    this.ws.on('open', (_err: BusinessError, _value: Object) => {
+    ws.on('open', (_err: BusinessError, _value: Object) => {
+      if (gen !== this.connectionGen) {
+        return;
+      }
       this.connected = true;
+      this.reconnectDelayMs = 5000;
       this.register();
       this.startHeartbeat();
       this.emitStatus(true);
     });
-    this.ws.on('message', (_err: BusinessError, value: string | ArrayBuffer) => {
+    ws.on('message', (_err: BusinessError, value: string | ArrayBuffer) => {
+      if (gen !== this.connectionGen) {
+        return;
+      }
       try {
-        const msg = JSON.parse(value as string) as SignalMessage;
+        const text = typeof value === 'string'
+          ? value
+          : this.textDecoder.decodeToString(new Uint8Array(value));
+        const msg = JSON.parse(text) as SignalMessage;
         if (msg.type === 'transfer_accept') {
           const waiter = this.acceptWaiters.get(msg.transferId);
           if (waiter) {
@@ -84,25 +127,76 @@ export class RelayClient {
         // 非 JSON 帧忽略
       }
     });
-    this.ws.on('close', (_err: BusinessError, _value: webSocket.CloseResult) => {
+    ws.on('close', (_err: BusinessError, _value: webSocket.CloseResult) => {
+      if (gen !== this.connectionGen) {
+        return;
+      }
       this.connected = false;
       this.stopHeartbeat();
       this.emitStatus(false);
+      this.scheduleReconnect();
     });
-    this.ws.on('error', (_err: BusinessError) => {
+    ws.on('error', (_err: BusinessError) => {
+      if (gen !== this.connectionGen) {
+        return;
+      }
       this.connected = false;
+      this.stopHeartbeat();
       this.emitStatus(false);
+      this.scheduleReconnect();
     });
-    await this.ws.connect(this.authUrl());
+    try {
+      await ws.connect(this.authUrl());
+    } catch (e) {
+      if (gen === this.connectionGen) {
+        this.connected = false;
+        this.emitStatus(false);
+        this.scheduleReconnect();
+      }
+      throw e;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closedManually || !this.relayUrl || this.reconnectTimer >= 0) {
+      return;
+    }
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(this.reconnectDelayMs * 2, 30000);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = -1;
+      if (!this.closedManually && !this.connected) {
+        this.connect().catch(() => {
+          // reconnect timer will be scheduled by connect() catch
+        });
+      }
+    }, delay);
+  }
+
+  private clearReconnect(): void {
+    if (this.reconnectTimer >= 0) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = -1;
+    }
   }
 
   async disconnect(): Promise<void> {
+    this.closedManually = true;
+    this.connectionGen++;
+    this.clearReconnect();
     this.stopHeartbeat();
+    this.acceptWaiters.clear();
     if (this.ws) {
-      await this.ws.close();
+      const oldWs = this.ws;
       this.ws = null;
+      try {
+        await oldWs.close();
+      } catch {
+        // ignore
+      }
     }
     this.connected = false;
+    this.emitStatus(false);
   }
 
   /** 连接用的 WS 地址：自动将 https/http 转为 wss/ws 并补 /ws；口令非空时以 ?token= 带上。 */
@@ -125,7 +219,9 @@ export class RelayClient {
 
   private send(msg: SignalMessage): void {
     if (this.ws && this.connected) {
-      this.ws.send(JSON.stringify(msg));
+      this.ws.send(JSON.stringify(msg)).catch(() => {
+        // ignore send error
+      });
     }
   }
 
@@ -200,11 +296,12 @@ export class RelayClient {
   }
 
   /** 发起配对：发送方出码前先发 pair_request */
-  pairRequest(toDeviceName: string): void {
+  pairRequest(toDeviceName: string, toDeviceId?: string): void {
     this.send({
       type: 'pair_request',
       fromDeviceId: buildSelfDevice(this.lanIp).deviceId,
-      toDeviceName: toDeviceName
+      toDeviceName: toDeviceName,
+      toDeviceId: toDeviceId
     });
   }
 

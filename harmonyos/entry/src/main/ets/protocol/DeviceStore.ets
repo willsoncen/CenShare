@@ -53,6 +53,22 @@ function scheduleFlush(): void {
   }, 200);
 }
 
+/** 立即刷盘（在 Ability 销毁或进入后台前调用，避免防抖窗口内丢失最新设置/配对状态） */
+export async function flushStoreNow(): Promise<void> {
+  if (flushTimer >= 0) {
+    clearTimeout(flushTimer);
+    flushTimer = -1;
+  }
+  if (!store) {
+    return;
+  }
+  try {
+    await store.flush();
+  } catch {
+    // ignore flush error
+  }
+}
+
 function defaultDeviceName(): string {
   if (deviceInfo.deviceType === 'tablet') {
     return deviceInfo.marketName || 'MatePad';

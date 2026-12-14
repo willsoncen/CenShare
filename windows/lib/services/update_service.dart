@@ -67,11 +67,13 @@ class UpdateService {
         if (downloadUrl.isEmpty) continue;
         final updatedAt =
             DateTime.tryParse(buildTimeStr) ?? DateTime.now().toUtc();
+        final builtAt = currentBuildTime;
         final bool hasUpdate;
         if (_commitSha.isNotEmpty && remoteSha.isNotEmpty) {
-          hasUpdate = remoteSha != _commitSha;
+          // 防降级：只有远端 SHA 不同且远端构建时间不早于本机构建时间才提示更新。
+          hasUpdate = remoteSha != _commitSha &&
+              (builtAt == null || updatedAt.isAfter(builtAt));
         } else {
-          final builtAt = currentBuildTime;
           hasUpdate = builtAt == null
               ? true
               : updatedAt.isAfter(builtAt.add(const Duration(minutes: 2)));
@@ -147,10 +149,13 @@ class UpdateService {
     }
   }
 
+  static String _psQuote(String value) => "'${value.replaceAll("'", "''")}'";
+
   /// 下载 CenShare-Windows.zip，解压并用 PowerShell 脚本在退出后覆盖并重启。
   static Future<void> downloadAndInstall(
     String downloadUrl, {
     void Function(double fraction)? onProgress,
+    Future<void> Function()? onBeforeExit,
   }) async {
     final tempDir = Directory.systemTemp.path;
     final zipFile = File('$tempDir\\censhare-update.zip');
@@ -168,7 +173,7 @@ class UpdateService {
         final req = await client.getUrl(Uri.parse(url));
         req.followRedirects = true;
         req.headers.set('User-Agent', 'CenShare-Windows');
-        final resp = await req.close().timeout(const Duration(minutes: 5));
+        final resp = await req.close().timeout(const Duration(seconds: 30));
         if (resp.statusCode != 200) {
           lastErr = 'HTTP ${resp.statusCode}';
           continue;
@@ -176,17 +181,21 @@ class UpdateService {
         final total = resp.contentLength;
         var received = 0;
         final sink = zipFile.openWrite();
-        await for (final chunk in resp) {
-          sink.add(chunk);
-          received += chunk.length;
-          if (total > 0) {
-            onProgress?.call((received / total).clamp(0.0, 1.0));
+        try {
+          await for (final chunk
+              in resp.timeout(const Duration(seconds: 30))) {
+            sink.add(chunk);
+            received += chunk.length;
+            if (total > 0) {
+              onProgress?.call((received / total).clamp(0.0, 1.0));
+            }
           }
+        } finally {
+          await sink.close();
         }
-        await sink.close();
-        if (received < 1024 * 100) {
-          lastErr = '下载文件不完整';
-          await zipFile.delete();
+        if (received < 1024 * 100 || (total > 0 && received != total)) {
+          lastErr = '下载文件不完整 ($received/$total)';
+          if (await zipFile.exists()) await zipFile.delete();
           continue;
         }
         final head = await zipFile.openRead(0, 2).first;
@@ -213,7 +222,7 @@ class UpdateService {
       '-ExecutionPolicy',
       'Bypass',
       '-Command',
-      'Expand-Archive -Force -LiteralPath "${zipFile.path}" -DestinationPath "${extractDir.path}"',
+      'Expand-Archive -Force -LiteralPath ${_psQuote(zipFile.path)} -DestinationPath ${_psQuote(extractDir.path)}',
     ]);
     if (unzipRes.exitCode != 0) {
       throw Exception('解压更新包失败：${unzipRes.stderr}');
@@ -232,7 +241,7 @@ class UpdateService {
     // 用 UTF-8 BOM 写 PowerShell 脚本并用 robocopy 覆盖整个目录（避免 Copy-Item 嵌套 data\data 或静默失败）。
     final scriptFile = File('$tempDir\\censhare-apply-update.ps1');
     const scriptBody = '''
-param([int]\$AppPid, [string]\$SrcDir, [string]\$DstDir, [string]\$LogFile)
+param([int]\$AppPid, [string]\$SrcDir, [string]\$DstDir, [string]\$LogFile, [string]\$ZipPath, [string]\$ExtractRoot)
 Start-Transcript -Path \$LogFile -Force | Out-Null
 \$deadline = (Get-Date).AddSeconds(20)
 while ((Get-Process -Id \$AppPid -ErrorAction SilentlyContinue) -and ((Get-Date) -lt \$deadline)) {
@@ -244,6 +253,8 @@ Start-Sleep -Milliseconds 600
 & robocopy \$SrcDir \$DstDir /E /IS /IT /R:10 /W:1 /NP
 \$rc = \$LASTEXITCODE
 Write-Output "robocopy exit code: \$rc"
+Remove-Item -LiteralPath \$ZipPath -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath \$ExtractRoot -Recurse -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 300
 \$exe = Join-Path \$DstDir 'censhare.exe'
 Start-Process -FilePath \$exe -WorkingDirectory \$DstDir
@@ -269,10 +280,19 @@ Stop-Transcript | Out-Null
         dstDir,
         '-LogFile',
         logFile,
+        '-ZipPath',
+        zipFile.path,
+        '-ExtractRoot',
+        extractDir.path,
       ],
       mode: ProcessStartMode.detached,
     );
-    await Future.delayed(const Duration(milliseconds: 300));
+    if (onBeforeExit != null) {
+      try {
+        await onBeforeExit();
+      } catch (_) {}
+    }
+    await Future.delayed(const Duration(milliseconds: 400));
     exit(0);
   }
 }

@@ -149,6 +149,18 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     return 0;
   }
 
+  if (message == kAppMsgRestore) {
+    RestoreFromTray();
+    return 0;
+  }
+
+  if (message == kAppMsgExit) {
+    force_quit_ = true;
+    RemoveTrayIcon();
+    DestroyWindow(hwnd);
+    return 0;
+  }
+
   if (message == kTrayCallbackMsg) {
     const UINT evt = LOWORD(lparam);
     if (evt == WM_LBUTTONUP || evt == WM_LBUTTONDBLCLK) {
@@ -176,7 +188,6 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       return 0;
     }
     if (cmd == kTrayCmdToggleIsland) {
-      RestoreFromTray();
       if (island_) {
         island_->NotifyTrayAction("onTrayToggleIsland");
       }

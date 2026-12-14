@@ -59,50 +59,99 @@ class RelayClient(
 
     private var socket: WebSocket? = null
     private val connected = AtomicBoolean(false)
+    private val shouldReconnect = AtomicBoolean(false)
+    private val connGen = java.util.concurrent.atomic.AtomicInteger(0)
     private var heartbeatThread: Thread? = null
+    private var reconnectThread: Thread? = null
+    @Volatile private var reconnectDelayMs = 5_000L
 
     val isConnected: Boolean get() = connected.get()
     val isConfigured: Boolean get() = registry.relayWsUrl.isNotBlank()
 
-    /** 建立 WSS 连接并注册本机；未配地址时直接返回 false。
-     * 中转地址与口令都从本地设置（SharedPreferences）读，缺省都为空；
-     * 口令非空时才拼 ?token=，为空时原样连接，不记日志。 */
     fun connect(): Boolean {
+        shouldReconnect.set(true)
+        reconnectThread?.interrupt()
+        reconnectThread = null
+        heartbeatThread?.interrupt()
+        heartbeatThread = null
+        socket?.close(1000, "reconnect")
+        socket = null
+        connected.set(false)
+
         if (registry.relayWsUrl.isBlank()) {
             Log.i(TAG, "未配置 Relay 地址，跳过中转发现")
+            shouldReconnect.set(false)
             return false
         }
         val url = withAuthToken(registry.relayWsUrl, registry.relayToken)
         if (url.isBlank()) {
-            Log.i(TAG, "未配置 Relay 地址，跳过中转发现")
+            shouldReconnect.set(false)
             return false
         }
+        val myGen = connGen.incrementAndGet()
         val request = Request.Builder().url(url).build()
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (connGen.get() != myGen) {
+                    webSocket.close(1000, "stale")
+                    return
+                }
+                reconnectDelayMs = 5_000L
                 connected.set(true)
                 listener?.onConnectionChanged(true)
                 sendRegister()
                 startHeartbeat()
             }
 
-            override fun onMessage(webSocket: WebSocket, text: String) = handleMessage(text)
+            override fun onMessage(webSocket: WebSocket, text: String) {
+                if (connGen.get() == myGen) handleMessage(text)
+            }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                if (connGen.get() != myGen) return
+                heartbeatThread?.interrupt()
+                heartbeatThread = null
                 connected.set(false)
                 listener?.onConnectionChanged(false)
+                scheduleReconnect()
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                if (connGen.get() != myGen) return
                 Log.w(TAG, "Relay 连接失败: ${t.message}")
+                heartbeatThread?.interrupt()
+                heartbeatThread = null
                 connected.set(false)
                 listener?.onConnectionChanged(false)
+                scheduleReconnect()
             }
         })
         return true
     }
 
+    private fun scheduleReconnect() {
+        if (!shouldReconnect.get() || registry.relayWsUrl.isBlank()) return
+        val delayMs = reconnectDelayMs
+        reconnectDelayMs = (reconnectDelayMs * 2).coerceAtMost(30_000L)
+        reconnectThread?.interrupt()
+        reconnectThread = Thread {
+            try {
+                Thread.sleep(delayMs)
+                if (shouldReconnect.get()) connect()
+            } catch (_: InterruptedException) {
+            }
+        }.apply {
+            name = "censhare-relay-reconnect"
+            isDaemon = true
+            start()
+        }
+    }
+
     fun disconnect() {
+        shouldReconnect.set(false)
+        connGen.incrementAndGet()
+        reconnectThread?.interrupt()
+        reconnectThread = null
         heartbeatThread?.interrupt()
         heartbeatThread = null
         socket?.close(1000, "app closed")

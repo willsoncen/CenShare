@@ -20,7 +20,7 @@ import {
   setTrustedAutoReceive, getManualDevices, saveManualDevices,
   getHistory, getDeviceId
 } from '../protocol/DeviceStore';
-import { DiscoveredDevice } from '../protocol/Types';
+import { DiscoveredDevice, isTailscaleIp } from '../protocol/Types';
 
 @Entry
 @Component
@@ -40,6 +40,7 @@ struct SettingsPage {
   @State manualName: string = '';
   @State manualIp: string = '';
   @State manualMsg: string = '';
+  private nameDirty: boolean = false;
 
   private tsnetHandler = (): void => {
     this.refreshTsnetStatus();
@@ -62,6 +63,10 @@ struct SettingsPage {
 
   aboutToDisappear(): void {
     AppState.tsnet?.removeListener(this.tsnetHandler);
+    if (this.nameDirty) {
+      this.nameDirty = false;
+      AppState.relay?.refreshRegistration();
+    }
   }
 
   refreshTsnetStatus(): void {
@@ -79,8 +84,8 @@ struct SettingsPage {
   addManualDevice(): void {
     const ip = this.manualIp.trim();
     const name = this.manualName.trim() || ip;
-    if (!/^100\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(ip)) {
-      this.manualMsg = '请输入正确的 Tailscale IP（100.x.x.x）';
+    if (!isTailscaleIp(ip)) {
+      this.manualMsg = '请输入有效的 Tailscale IP（100.64.0.0/10）';
       return;
     }
     const device: DiscoveredDevice = {
@@ -113,6 +118,7 @@ struct SettingsPage {
     const list = getManualDevices().filter((d: DiscoveredDevice) => d.deviceId !== deviceId);
     saveManualDevices(list);
     this.manualDevices = list;
+    AppState.discovery.removeManualDevice(deviceId);
     AppState.discovery.loadManualDevices();
   }
 
@@ -138,6 +144,7 @@ struct SettingsPage {
               .onChange((v: string) => {
                 if (v !== this.deviceName) {
                   this.deviceName = v;
+                  this.nameDirty = true;
                   setDeviceName(v);
                 }
               })
@@ -239,10 +246,14 @@ struct SettingsPage {
                 .height(40)
                 .backgroundColor('#2563EB')
                 .onClick(() => {
+                  const trimmed = this.tsnetAuthUrl.trim();
+                  if (!trimmed.startsWith('https://') && !trimmed.startsWith('http://')) {
+                    return;
+                  }
                   const ctx = getContext(this) as common.UIAbilityContext;
                   const want: Want = {
                     action: 'ohos.want.action.viewData',
-                    uri: this.tsnetAuthUrl
+                    uri: trimmed
                   };
                   ctx.startAbility(want).catch(() => {});
                 })

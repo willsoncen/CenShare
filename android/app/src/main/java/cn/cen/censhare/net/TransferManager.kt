@@ -59,19 +59,35 @@ class TransferManager(
         fun onDone(transferId: String, tier: TransferTier, ok: Boolean, error: String?)
     }
 
-    var listener: Listener? = null
+    private val listeners = java.util.concurrent.CopyOnWriteArraySet<Listener>()
+
+    fun addListener(l: Listener) {
+        listeners.add(l)
+    }
+
+    fun removeListener(l: Listener) {
+        listeners.remove(l)
+    }
+
+    private fun notifyProgress(transferId: String, sentBytes: Long, totalBytes: Long, tier: TransferTier) {
+        listeners.forEach { it.onProgress(transferId, sentBytes, totalBytes, tier) }
+    }
+
+    private fun notifyDone(transferId: String, tier: TransferTier, ok: Boolean, error: String?) {
+        listeners.forEach { it.onDone(transferId, tier, ok, error) }
+    }
 
     private val scope = CoroutineScope(Dispatchers.IO + Job())
 
-    /** 直连用：信任自签证书（仅限已配对设备直连） */
+    /** 直连用：信任自签证书（仅限已配对设备直连），单块读超时放宽至 60s 防止最后一块对端校验超时 */
     private val directClient: OkHttpClient by lazy {
         val trustAll = TrustAllCerts.create()
         OkHttpClient.Builder()
             .sslSocketFactory(trustAll.socketFactory, trustAll.trustManager)
             .hostnameVerifier { _, _ -> true }
             .connectTimeout(Protocol.DIRECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            .readTimeout(15_000L, TimeUnit.MILLISECONDS)
-            .writeTimeout(15_000L, TimeUnit.MILLISECONDS)
+            .readTimeout(60_000L, TimeUnit.MILLISECONDS)
+            .writeTimeout(30_000L, TimeUnit.MILLISECONDS)
             .build()
     }
 
@@ -84,18 +100,36 @@ class TransferManager(
             .build()
     }
 
+    /** 异步准备文件元数据（在 IO 线程算 SHA-256，不阻塞主线程） */
+    suspend fun prepareFileAsync(uri: Uri): FileMeta? = withContext(Dispatchers.IO) {
+        prepareFile(uri)
+    }
+
     /**
-     * 发送一个文件给目标设备。
-     * 流程：算 SHA-256 → 向 Relay 发 request_transfer → 等对方接受（拿一次性 Token）
-     * → 按三层顺序逐块发。对方接受的回调由调用方在拿到 token 后调 [sendWithToken]。
+     * 准备待发文件元数据：计算真实大小与 SHA-256。
      */
     fun prepareFile(uri: Uri): FileMeta? {
         val resolver = context.contentResolver
         val name = queryDisplayName(resolver, uri) ?: "未命名文件"
         val mime = resolver.getType(uri) ?: "application/octet-stream"
-        val size = querySize(resolver, uri)
-        if (size < 0 || size > Protocol.MAX_FILE_SIZE) return null
-        val sha256 = resolver.openInputStream(uri)?.use { HashUtil.sha256Hex(it) } ?: return null
+        var size = querySize(resolver, uri)
+        if (size > Protocol.MAX_FILE_SIZE) return null
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+        var counted = 0L
+        val ok = resolver.openInputStream(uri)?.use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+                counted += n
+                if (counted > Protocol.MAX_FILE_SIZE) return@use false
+            }
+            true
+        } ?: false
+        if (!ok) return null
+        if (size < 0) size = counted
+        val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
         return FileMeta(
             transferId = UUID.randomUUID().toString(),
             fileName = name,
@@ -116,7 +150,7 @@ class TransferManager(
         scope.launch {
             val result = runTransfer(uri, target, file, token, relayUrl)
             withContext(Dispatchers.Main) {
-                listener?.onDone(file.transferId, result.tier, result.ok, result.error)
+                notifyDone(file.transferId, result.tier, result.ok, result.error)
             }
         }
     }
@@ -130,12 +164,42 @@ class TransferManager(
         scope.launch {
             val result = runTransfer(uri, target, file, "", null)
             withContext(Dispatchers.Main) {
-                listener?.onDone(file.transferId, result.tier, result.ok, result.error)
+                notifyDone(file.transferId, result.tier, result.ok, result.error)
             }
         }
     }
 
     private data class TransferResult(val tier: TransferTier, val ok: Boolean, val error: String?)
+
+    private fun buildTsClient(): OkHttpClient {
+        val proxyPort = TsnetBridge.instance?.currentProxyPort() ?: 0
+        return if (proxyPort > 0) {
+            directClient.newBuilder()
+                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
+                .build()
+        } else {
+            directClient
+        }
+    }
+
+    private fun orderedDirectCandidates(
+        target: Device,
+        tsClient: OkHttpClient,
+    ): List<Triple<cn.cen.censhare.model.DeviceAddress, OkHttpClient, TransferTier>> {
+        val lanAddrs = target.addresses.filter { it.kind == cn.cen.censhare.model.AddressKind.LAN }
+        val tsAddrs = target.addresses.filter { it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE }
+        val list = mutableListOf<Triple<cn.cen.censhare.model.DeviceAddress, OkHttpClient, TransferTier>>()
+        if (target.source == cn.cen.censhare.model.DiscoverySource.TAILSCALE ||
+            target.source == cn.cen.censhare.model.DiscoverySource.MANUAL
+        ) {
+            tsAddrs.forEach { list.add(Triple(it, tsClient, TransferTier.TAILSCALE)) }
+            lanAddrs.forEach { list.add(Triple(it, directClient, TransferTier.LAN)) }
+        } else {
+            lanAddrs.forEach { list.add(Triple(it, directClient, TransferTier.LAN)) }
+            tsAddrs.forEach { list.add(Triple(it, tsClient, TransferTier.TAILSCALE)) }
+        }
+        return list
+    }
 
     private suspend fun runTransfer(
         uri: Uri,
@@ -144,41 +208,21 @@ class TransferManager(
         token: String,
         relayUrl: String?,
     ): TransferResult {
-        // 每层尝试都重新打开输入流：上一层可能已读走部分字节，流无法回退
-        // 1. 局域网直连
-        target.lanAddress()?.let { addr ->
-            val offerOk = if (token.isBlank()) sendDirectOffer(directClient, addr.baseUrl(), file) else true
+        val tsClient = buildTsClient()
+        // 1 & 2. 按优先级遍历全部局域网与 Tailscale 直连地址（适配多网卡 PC）
+        for ((addr, client, tier) in orderedDirectCandidates(target, tsClient)) {
+            val base = addr.baseUrl().trimEnd('/')
+            val offerOk = if (token.isBlank()) sendDirectOffer(client, base, file) else true
             if (offerOk == false) {
-                return TransferResult(TransferTier.LAN, false, "对方拒绝接收")
+                return TransferResult(tier, false, "对方拒绝接收")
             }
             if (offerOk == true) {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val r = sendChunks(stream, file, token, addr.baseUrl(), TransferTier.LAN, directClient)
-                    if (r.ok) return r
-                    Log.i(TAG, "局域网直连失败，降级: ${r.error}")
-                } ?: return TransferResult(TransferTier.LAN, false, "无法打开文件")
-            }
-        }
-        // 2. Tailscale 直连（优先走内嵌 tsnet 本地代理，与谷歌 VPN 共存）
-        target.tailscaleAddress()?.let { addr ->
-            val proxyPort = TsnetBridge.instance?.currentProxyPort() ?: 0
-            val tsClient = if (proxyPort > 0) {
-                directClient.newBuilder()
-                    .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
-                    .build()
-            } else {
-                directClient
-            }
-            val offerOk = if (token.isBlank()) sendDirectOffer(tsClient, addr.baseUrl(), file) else true
-            if (offerOk == false) {
-                return TransferResult(TransferTier.TAILSCALE, false, "对方拒绝接收")
-            }
-            if (offerOk == true) {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    val r = sendChunks(stream, file, token, addr.baseUrl(), TransferTier.TAILSCALE, tsClient)
-                    if (r.ok) return r
-                    Log.i(TAG, "Tailscale 直连失败，降级: ${r.error}")
-                } ?: return TransferResult(TransferTier.TAILSCALE, false, "无法打开文件")
+                val transferUrl = "$base/transfer"
+                val r = context.contentResolver.openInputStream(uri)?.use { stream ->
+                    sendChunks(stream, file, token, transferUrl, tier, client)
+                } ?: return TransferResult(tier, false, "无法打开文件")
+                if (r.ok) return r
+                Log.i(TAG, "${tier.label} 直连失败 ($base)，尝试下一地址: ${r.error}")
             }
         }
         // 3. Relay 中转（兜底）：地址来自 transfer_accept 回包的 relayUrl
@@ -186,14 +230,13 @@ class TransferManager(
         if (relayBase.isNullOrBlank()) {
             return TransferResult(TransferTier.UNKNOWN, false, "直连失败且未收到中转地址")
         }
-        context.contentResolver.openInputStream(uri)?.use { stream ->
-            return sendChunks(
+        return context.contentResolver.openInputStream(uri)?.use { stream ->
+            sendChunks(
                 stream, file, token,
                 "$relayBase/relay/${file.transferId}",
                 TransferTier.RELAY, relayHttpClient,
             )
-        }
-        return TransferResult(TransferTier.UNKNOWN, false, "无法打开文件")
+        } ?: TransferResult(TransferTier.UNKNOWN, false, "无法打开文件")
     }
 
     /** 直连握手：向目标 :53317/offer 发元信息，返回 true=接受，false=拒绝，null=不可达 */
@@ -203,7 +246,7 @@ class TransferManager(
         file: FileMeta,
     ): Boolean? {
         val reg = cn.cen.censhare.model.DeviceRegistry(context)
-        val offerUrl = baseUrl.replace("/transfer", "/offer")
+        val offerUrl = "${baseUrl.trimEnd('/')}/offer"
         val payload = JSONObject().apply {
             put("transferId", file.transferId)
             put("fromDeviceId", reg.deviceId)
@@ -245,22 +288,8 @@ class TransferManager(
             put("fromDeviceName", reg.deviceName)
             put("code", code)
         }.toString()
-        val proxyPort = TsnetBridge.instance?.currentProxyPort() ?: 0
-        val tsClient = if (proxyPort > 0) {
-            directClient.newBuilder()
-                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
-                .build()
-        } else {
-            directClient
-        }
-        val candidates = mutableListOf<Pair<cn.cen.censhare.model.DeviceAddress, OkHttpClient>>()
-        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.LAN }?.let {
-            candidates.add(it to directClient)
-        }
-        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE }?.let {
-            candidates.add(it to tsClient)
-        }
-        for ((addr, client) in candidates) {
+        val tsClient = buildTsClient()
+        for ((addr, client, _) in orderedDirectCandidates(target, tsClient)) {
             val pairUrl = "http://${addr.ip}:${addr.port}/pair"
             val pairClient = client.newBuilder()
                 .readTimeout(65_000L, TimeUnit.MILLISECONDS)
@@ -309,29 +338,12 @@ class TransferManager(
             put("text", text)
             put("timestampMs", System.currentTimeMillis())
         }.toString()
-        val proxyPort = TsnetBridge.instance?.currentProxyPort() ?: 0
-        val tsClient = if (proxyPort > 0) {
-            directClient.newBuilder()
-                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
-                .build()
-        } else {
-            directClient
-        }
-        val candidates = mutableListOf<Triple<cn.cen.censhare.model.DeviceAddress, OkHttpClient, TransferTier>>()
-        val lan = target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.LAN }
-        val ts = target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE }
-        if (target.source == cn.cen.censhare.model.DiscoverySource.TAILSCALE) {
-            ts?.let { candidates.add(Triple(it, tsClient, TransferTier.TAILSCALE)) }
-            lan?.let { candidates.add(Triple(it, directClient, TransferTier.LAN)) }
-        } else {
-            lan?.let { candidates.add(Triple(it, directClient, TransferTier.LAN)) }
-            ts?.let { candidates.add(Triple(it, tsClient, TransferTier.TAILSCALE)) }
-        }
-        for ((addr, client, tier) in candidates) {
+        val tsClient = buildTsClient()
+        for ((addr, client, tier) in orderedDirectCandidates(target, tsClient)) {
             val cbUrl = "http://${addr.ip}:${addr.port}/clipboard"
             val cbClient = client.newBuilder()
                 .connectTimeout(2_000L, TimeUnit.MILLISECONDS)
-                .readTimeout(15_000L, TimeUnit.MILLISECONDS)
+                .readTimeout(65_000L, TimeUnit.MILLISECONDS)
                 .build()
             for (attempt in 0 until 2) {
                 val req = Request.Builder()
@@ -356,6 +368,10 @@ class TransferManager(
                         }
                     }
                     if (res != null) return@withContext res
+                    break
+                } catch (e: java.net.SocketTimeoutException) {
+                    Log.w(TAG, "直连 /clipboard 超时 ($cbUrl): ${e.message}")
+                    break
                 } catch (e: Exception) {
                     Log.w(TAG, "直连 /clipboard 失败 ($cbUrl, attempt=$attempt): ${e.message}")
                     if (attempt == 0) delay(150)
@@ -372,22 +388,8 @@ class TransferManager(
             put("fromDeviceId", reg.deviceId)
             put("fromDeviceName", reg.deviceName)
         }.toString()
-        val proxyPort = TsnetBridge.instance?.currentProxyPort() ?: 0
-        val tsClient = if (proxyPort > 0) {
-            directClient.newBuilder()
-                .proxy(Proxy(Proxy.Type.HTTP, InetSocketAddress("127.0.0.1", proxyPort)))
-                .build()
-        } else {
-            directClient
-        }
-        val candidates = mutableListOf<Pair<cn.cen.censhare.model.DeviceAddress, OkHttpClient>>()
-        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.LAN }?.let {
-            candidates.add(it to directClient)
-        }
-        target.addresses.firstOrNull { it.kind == cn.cen.censhare.model.AddressKind.TAILSCALE }?.let {
-            candidates.add(it to tsClient)
-        }
-        for ((addr, client) in candidates) {
+        val tsClient = buildTsClient()
+        for ((addr, client, _) in orderedDirectCandidates(target, tsClient)) {
             val unpairUrl = "http://${addr.ip}:${addr.port}/unpair"
             val req = Request.Builder()
                 .url(unpairUrl)
@@ -417,9 +419,14 @@ class TransferManager(
         val failed = AtomicBoolean(false)
         val sentBytes = AtomicLong(0L)
         val failError = AtomicReference<String?>(null)
+        val lastProgressMs = AtomicLong(0L)
 
         val producer = launch(Dispatchers.IO) {
             try {
+                if (file.fileSize == 0L) {
+                    channel.send(0 to ByteArray(0))
+                    return@launch
+                }
                 val buf = ByteArray(Protocol.CHUNK_SIZE)
                 var offset = 0L
                 var index = 0
@@ -456,8 +463,12 @@ class TransferManager(
                         break
                     }
                     val sentNow = sentBytes.addAndGet(chunk.size.toLong())
-                    withContext(Dispatchers.Main) {
-                        listener?.onProgress(file.transferId, sentNow, file.fileSize, tier)
+                    val now = System.currentTimeMillis()
+                    if (sentNow >= file.fileSize || now - lastProgressMs.get() >= 100L) {
+                        lastProgressMs.set(now)
+                        withContext(Dispatchers.Main) {
+                            notifyProgress(file.transferId, sentNow, file.fileSize, tier)
+                        }
                     }
                 }
             }
@@ -468,8 +479,10 @@ class TransferManager(
         if (failed.get()) {
             return@coroutineScope TransferResult(tier, false, failError.get() ?: "发送失败")
         }
-        // 全部块发完，通知 Relay 完成
-        relayClient.notifyTransferDone(file.transferId, file.sha256, true)
+        // 仅当存在 Relay 会话（带 token）时通知 Relay 完成
+        if (token.isNotBlank()) {
+            relayClient.notifyTransferDone(file.transferId, file.sha256, true)
+        }
         TransferResult(tier, true, null)
     }
 
@@ -484,7 +497,8 @@ class TransferManager(
         retryOn503: Boolean,
     ): Boolean {
         val sep = if (baseUrl.contains("?")) "&" else "?"
-        val url = "$baseUrl${sep}transferId=${file.transferId}&token=$token&chunkIndex=$chunkIndex"
+        val encodedToken = java.net.URLEncoder.encode(token, "UTF-8")
+        val url = "$baseUrl${sep}transferId=${file.transferId}&token=$encodedToken&chunkIndex=$chunkIndex"
         val maxAttempts = if (retryOn503) 20 else 1
         for (attempt in 0 until maxAttempts) {
             val body = chunk.toRequestBody("application/octet-stream".toMediaType())
@@ -519,16 +533,16 @@ class TransferManager(
 
     private fun queryDisplayName(resolver: ContentResolver, uri: Uri): String? {
         resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
-            if (c.moveToFirst()) return c.getString(0)
+            if (c.moveToFirst() && !c.isNull(0)) return c.getString(0)
         }
         return uri.lastPathSegment?.substringAfterLast('/')
     }
 
     private fun querySize(resolver: ContentResolver, uri: Uri): Long {
         resolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { c ->
-            if (c.moveToFirst()) return c.getLong(0)
+            if (c.moveToFirst() && !c.isNull(0)) return c.getLong(0)
         }
-        return -1
+        return -1L
     }
 
     companion object {

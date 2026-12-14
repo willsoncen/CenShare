@@ -28,6 +28,8 @@ class DiscoveryService {
   Timer? _announceTimer;
   Timer? _sweepTimer;
   Timer? _tsProbeTimer;
+  Timer? _addrRefreshTimer;
+  DateTime _lastReplyAnnounce = DateTime.fromMillisecondsSinceEpoch(0);
 
   final Map<String, Device> _lanDevices = {};
   final Map<String, Device> _tailscaleDevices = {};
@@ -67,13 +69,15 @@ class DiscoveryService {
         const Duration(seconds: 10), (_) => _sweepStale());
     _tsProbeTimer = Timer.periodic(
         const Duration(seconds: 15), (_) => unawaited(_probeTailscalePeers()));
+    _addrRefreshTimer = Timer.periodic(
+        const Duration(seconds: 30), (_) => unawaited(_detectLocalAddresses()));
     _emit();
   }
 
   /// 内嵌 Tailscale 节点拿到 100.x IP 和本地代理端口后注入：
   /// 更新本机地址触发 Relay 重注册，并立刻探测同 tailnet 下的 CenShare 设备。
   Future<void> setEmbeddedTailscale(String? ip, int? proxyPort) async {
-    final nextIp = (ip != null && ip.startsWith('100.')) ? ip : null;
+    final nextIp = (ip != null && isTailscaleIp(ip)) ? ip : null;
     final changed = nextIp != _embeddedTailscaleIp;
     _embeddedTailscaleIp = nextIp;
     _tsnetProxyPort = proxyPort;
@@ -88,10 +92,29 @@ class DiscoveryService {
     }
   }
 
-  /// 枚举本机网卡地址：非回环 IPv4。
-  /// 100.x 段识别为 Tailscale 地址，其余私网段识别为局域网地址。
+  bool _isVirtualAdapter(String name) {
+    final lower = name.toLowerCase();
+    return lower.contains('vethernet') ||
+        lower.contains('wsl') ||
+        lower.contains('hyper-v') ||
+        lower.contains('docker') ||
+        lower.contains('vmware') ||
+        lower.contains('virtualbox') ||
+        lower.contains('vbox') ||
+        lower.contains('tailscale') ||
+        lower.contains('zerotier') ||
+        lower.contains('loopback') ||
+        lower.contains('clash') ||
+        lower.contains('wintun') ||
+        lower.contains('utun');
+  }
+
+  /// 枚举本机网卡地址：物理 Wi-Fi/以太网优先，虚拟网卡（WSL/Hyper-V/Docker）降权后置；
+  /// 100.64.0.0/10 识别为 Tailscale 地址。
   Future<void> _detectLocalAddresses() async {
-    final addrs = <DeviceAddress>[];
+    final physicalLan = <DeviceAddress>[];
+    final virtualLan = <DeviceAddress>[];
+    final tsAddrs = <DeviceAddress>[];
     final seenIps = <String>{};
     try {
       final interfaces = await NetworkInterface.list(
@@ -99,26 +122,33 @@ class DiscoveryService {
         type: InternetAddressType.IPv4,
       );
       for (final iface in interfaces) {
+        final isVirtual = _isVirtualAdapter(iface.name);
         for (final addr in iface.addresses) {
           final ip = addr.address;
-          if (ip.startsWith('100.')) {
+          if (isTailscaleIp(ip)) {
             if (seenIps.add(ip)) {
-              addrs.add(DeviceAddress(kind: AddressKind.tailscale, ip: ip));
+              tsAddrs.add(DeviceAddress(kind: AddressKind.tailscale, ip: ip));
             }
           } else if (_isPrivateLan(ip)) {
             if (seenIps.add(ip)) {
-              addrs.add(DeviceAddress(kind: AddressKind.lan, ip: ip));
+              final da = DeviceAddress(kind: AddressKind.lan, ip: ip);
+              if (isVirtual) {
+                virtualLan.add(da);
+              } else {
+                physicalLan.add(da);
+              }
             }
           }
         }
       }
     } catch (_) {
-      // 网卡枚举失败不致命：组播与 Relay 仍可工作，只是直连地址缺失。
+      // 网卡枚举失败不致命
     }
     if (_embeddedTailscaleIp != null && seenIps.add(_embeddedTailscaleIp!)) {
-      addrs.add(DeviceAddress(
+      tsAddrs.insert(0, DeviceAddress(
           kind: AddressKind.tailscale, ip: _embeddedTailscaleIp!));
     }
+    final addrs = <DeviceAddress>[...physicalLan, ...virtualLan, ...tsAddrs];
     localAddresses = addrs;
     _localAddressesController.add(List.unmodifiable(addrs));
   }
@@ -131,23 +161,50 @@ class DiscoveryService {
 
   Future<void> _startMulticast() async {
     try {
+      // Windows Winsock 不支持 SO_REUSEPORT，传 reusePort: true 会直接抛 SocketException！
       _socket = await RawDatagramSocket.bind(
         InternetAddress.anyIPv4,
         multicastPort,
         reuseAddress: true,
-        reusePort: true,
+        reusePort: !Platform.isWindows,
       );
-      _socket!.joinMulticast(InternetAddress(multicastAddress));
+      _socket!.multicastHops = 1;
+      _socket!.multicastLoopback = false;
+      final group = InternetAddress(multicastAddress);
+      var joinedAny = false;
+      try {
+        final interfaces = await NetworkInterface.list(
+          includeLoopback: false,
+          type: InternetAddressType.IPv4,
+        );
+        for (final iface in interfaces) {
+          if (_isVirtualAdapter(iface.name)) continue;
+          if (iface.addresses.any((a) => _isPrivateLan(a.address))) {
+            try {
+              _socket!.joinMulticast(group, iface);
+              joinedAny = true;
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+      if (!joinedAny) {
+        _socket!.joinMulticast(group);
+      }
       _socket!.readEventsEnabled = true;
       _socket!.listen((event) {
         if (event == RawSocketEvent.read) {
-          final datagram = _socket!.receive();
-          if (datagram != null) _onDatagram(datagram.data);
+          while (true) {
+            final datagram = _socket?.receive();
+            if (datagram == null) break;
+            _onDatagram(datagram.data);
+          }
         }
       });
       _announce();
-    } catch (_) {
-      // 组播被防火墙 / AP 隔离挡住时静默降级：B、C 两路继续工作。
+    } catch (e) {
+      // 组播被防火墙 / AP 隔离挡住时降级，记录日志便于排查
+      stdout.writeln('[CenShare] multicast bind failed: $e');
+      _socket?.close();
       _socket = null;
     }
   }
@@ -190,7 +247,7 @@ class DiscoveryService {
     final rawDevice = msg['device'];
     final Map<String, dynamic> deviceMap;
     if (rawDevice is Map) {
-      deviceMap = Map<String, dynamic>.from(rawDevice as Map<dynamic, dynamic>);
+      deviceMap = Map<String, dynamic>.from(rawDevice);
     } else if (msg['deviceId'] is String) {
       deviceMap = msg;
     } else {
@@ -206,6 +263,12 @@ class DiscoveryService {
     _lanDevices[device.deviceId] =
         device.copyWith(lastSeen: DateTime.now());
     _emit();
+    // 限频回发一次公告（3 秒内至多一次），让刚上线的局域网设备秒级发现本机。
+    final now = DateTime.now();
+    if (now.difference(_lastReplyAnnounce) >= const Duration(seconds: 3)) {
+      _lastReplyAnnounce = now;
+      _announce();
+    }
   }
 
   /// Relay 推来的在线列表（来源：中转）。
@@ -309,7 +372,7 @@ class DiscoveryService {
   }
 
   /// 三路合并去重：同一 deviceId 只留一条，来源优先级
-  /// 局域网 > Tailscale/手动 > 中转；地址取并集。
+  /// 局域网 > Tailscale/手动 > 中转；地址取并集；更新更鲜活的名称/平台/在线状态。
   void _emit() {
     final merged = <String, Device>{};
 
@@ -321,7 +384,7 @@ class DiscoveryService {
         return;
       }
       final addresses = <String, DeviceAddress>{};
-      for (final a in [...existing.addresses, ...d.addresses]) {
+      for (final a in [...d.addresses, ...existing.addresses]) {
         addresses['${a.kind.name}:${a.ip}:${a.port}'] = a;
       }
       final betterSource =
@@ -329,6 +392,12 @@ class DiscoveryService {
               ? d.source
               : existing.source;
       merged[d.deviceId] = existing.copyWith(
+        deviceName: d.deviceName.isNotEmpty && d.deviceName != '未知设备'
+            ? d.deviceName
+            : existing.deviceName,
+        platform: d.platform.isNotEmpty ? d.platform : existing.platform,
+        model: d.model.isNotEmpty ? d.model : existing.model,
+        online: existing.online || d.online,
         addresses: addresses.values.toList(),
         source: betterSource,
         lastSeen: d.lastSeen.isAfter(existing.lastSeen)
@@ -353,7 +422,6 @@ class DiscoveryService {
 
     final list = merged.values.toList()
       ..sort((a, b) {
-        // 在线优先，其次按最近出现时间。
         if (a.online != b.online) return a.online ? -1 : 1;
         return b.lastSeen.compareTo(a.lastSeen);
       });
@@ -376,6 +444,7 @@ class DiscoveryService {
     _announceTimer?.cancel();
     _sweepTimer?.cancel();
     _tsProbeTimer?.cancel();
+    _addrRefreshTimer?.cancel();
     _socket?.close();
     await _devicesController.close();
     await _localAddressesController.close();

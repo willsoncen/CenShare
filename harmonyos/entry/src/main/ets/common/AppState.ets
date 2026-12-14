@@ -36,6 +36,10 @@ export class AppState {
   static lastClipboardFrom: string = '';
   static lastClipboardText: string = '';
   static pendingClipboardApply: boolean = false;
+  /** PairPage 是否处于栈顶（避免 EntryAbility 与 PairPage 同时跳转冲突） */
+  static pairPageActive: boolean = false;
+  static storeReady: boolean = false;
+  private static storeReadyListeners: Array<() => void> = [];
   private static offerListeners: Array<(offer: PendingOffer | null) => void> = [];
   private static pairOfferListeners: Array<(offer: PairOfferMessage | null) => void> = [];
   private static pairCodeListeners: Array<(code: string) => void> = [];
@@ -45,6 +49,25 @@ export class AppState {
 
   static context: common.Context | null = null;
   static uiContext: UIContext | null = null;
+
+  static onStoreReady(listener: () => void): void {
+    if (AppState.storeReady) {
+      listener();
+      return;
+    }
+    AppState.storeReadyListeners.push(listener);
+  }
+
+  static offStoreReady(listener: () => void): void {
+    AppState.storeReadyListeners = AppState.storeReadyListeners.filter((l) => l !== listener);
+  }
+
+  static markStoreReady(): void {
+    AppState.storeReady = true;
+    const list = AppState.storeReadyListeners.slice();
+    AppState.storeReadyListeners = [];
+    list.forEach((l) => l());
+  }
 
   static onPendingOffer(listener: (offer: PendingOffer | null) => void): void {
     AppState.offerListeners.push(listener);
@@ -110,7 +133,7 @@ export class AppState {
   static startPairWith(device: DiscoveredDevice): void {
     AppState.pendingPairDevice = device;
     AppState.setPendingPairCode('');
-    AppState.relay?.pairRequest(device.deviceName);
+    AppState.relay?.pairRequest(device.deviceName, device.deviceId);
     AppState.uiContext?.getPromptAction().showToast({
       message: '已发送配对请求，稍等一下会弹出 6 位配对码'
     });
@@ -149,12 +172,13 @@ export class AppState {
         AppState.receiveServer?.registerTransfer(
           AppState.pendingOffer.file,
           '',
-          AppState.pendingOffer.fromDeviceName
+          AppState.pendingOffer.fromDeviceName,
+          'relay'
         );
       }
       AppState.relay?.acceptTransfer(transferId, accepted);
     }
-    if (!accepted && AppState.pendingOffer?.transferId === transferId) {
+    if (AppState.pendingOffer?.transferId === transferId) {
       AppState.setPendingOffer(null);
     }
   }

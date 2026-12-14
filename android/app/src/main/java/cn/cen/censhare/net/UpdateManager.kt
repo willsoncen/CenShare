@@ -63,19 +63,33 @@ object UpdateManager {
                     val json = JSONObject(resp.body?.string() ?: return@use)
                     val tag = json.optString("tagName")
                     val remoteSha = json.optString("commitSha")
+                    val remoteVersionCode = json.optInt("versionCode", 0)
                     val buildTimeStr = json.optString("buildTime")
                     val downloadUrl = json.optString("downloadUrl")
                     if (downloadUrl.isBlank()) return@use
-                    val hasUpdate = if (BuildConfig.COMMIT_SHA.isNotBlank() && remoteSha.isNotBlank()) {
-                        remoteSha != BuildConfig.COMMIT_SHA
-                    } else {
-                        val builtAt = runCatching {
-                            if (BuildConfig.BUILD_TIME.isBlank()) null
-                            else Instant.parse(BuildConfig.BUILD_TIME)
-                        }.getOrNull()
-                        val remoteAt = runCatching { Instant.parse(buildTimeStr) }.getOrNull()
-                        if (builtAt == null || remoteAt == null) true
-                        else remoteAt.isAfter(builtAt.plusSeconds(120))
+                    val hasUpdate = when {
+                        remoteVersionCode > 0 -> remoteVersionCode > BuildConfig.VERSION_CODE
+                        BuildConfig.COMMIT_SHA.isNotBlank() && remoteSha.isNotBlank() -> {
+                            val builtAt = runCatching {
+                                if (BuildConfig.BUILD_TIME.isBlank()) null
+                                else Instant.parse(BuildConfig.BUILD_TIME)
+                            }.getOrNull()
+                            val remoteAt = runCatching { Instant.parse(buildTimeStr) }.getOrNull()
+                            if (builtAt != null && remoteAt != null) {
+                                remoteSha != BuildConfig.COMMIT_SHA && remoteAt.isAfter(builtAt)
+                            } else {
+                                remoteSha != BuildConfig.COMMIT_SHA
+                            }
+                        }
+                        else -> {
+                            val builtAt = runCatching {
+                                if (BuildConfig.BUILD_TIME.isBlank()) null
+                                else Instant.parse(BuildConfig.BUILD_TIME)
+                            }.getOrNull()
+                            val remoteAt = runCatching { Instant.parse(buildTimeStr) }.getOrNull()
+                            if (builtAt == null || remoteAt == null) true
+                            else remoteAt.isAfter(builtAt.plusSeconds(120))
+                        }
                     }
                     val displayTag = if (remoteSha.isNotBlank()) "$tag ($remoteSha)" else tag
                     return UpdateInfo(displayTag, downloadUrl, hasUpdate)
@@ -168,6 +182,7 @@ object UpdateManager {
                     val body = resp.body ?: throw IllegalStateException("empty body")
                     val total = body.contentLength()
                     var readTotal = 0L
+                    var lastPct = -1
                     val buf = ByteArray(16 * 1024)
                     body.byteStream().use { input ->
                         apkFile.outputStream().use { output ->
@@ -177,13 +192,17 @@ object UpdateManager {
                                 output.write(buf, 0, n)
                                 readTotal += n
                                 if (total > 0) {
-                                    onProgress(((readTotal * 100) / total).toInt().coerceIn(0, 100))
+                                    val pct = ((readTotal * 100) / total).toInt().coerceIn(0, 100)
+                                    if (pct != lastPct) {
+                                        lastPct = pct
+                                        onProgress(pct)
+                                    }
                                 }
                             }
                         }
                     }
-                    if (readTotal < 1024 * 100) {
-                        throw IllegalStateException("下载的 APK 不完整")
+                    if (readTotal < 1024 * 100 || (total > 0 && readTotal != total)) {
+                        throw IllegalStateException("下载的 APK 不完整（$readTotal / $total）")
                     }
                 }
                 val head = ByteArray(2)

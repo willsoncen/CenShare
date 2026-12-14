@@ -97,6 +97,7 @@ jobs:
           cat > android/censhare-android-version.json <<EOF
           {
             "tagName": "$TAG",
+            "versionCode": $CENSHARE_VERSION_CODE,
             "commitSha": "$CENSHARE_COMMIT_SHA",
             "buildTime": "$CENSHARE_BUILD_TIME",
             "assetName": "app-debug.apk",

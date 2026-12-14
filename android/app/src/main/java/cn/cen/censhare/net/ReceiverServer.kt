@@ -1,26 +1,30 @@
 package cn.cen.censhare.net
 
+import android.content.ContentValues
 import android.content.Context
 import android.media.MediaScannerConnection
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import android.util.Log
 import cn.cen.censhare.model.Protocol
+import cn.cen.censhare.model.TransferTier
 import cn.cen.censhare.util.HashUtil
+import cn.cen.censhare.util.NetUtil
 import fi.iki.elonen.NanoHTTPD
 import org.json.JSONObject
+import java.io.EOFException
 import java.io.File
-import java.security.MessageDigest
+import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * 本机接收服务：53317 端口 HTTP 接收（直连第 1、2 层共用同一接口，协议 §5.1）。
  *  - POST /transfer?transferId=…&token=…&chunkIndex=…
- *    Headers: X-CenShare-Chunk-Index / X-CenShare-Chunk-Count / X-CenShare-File-Sha256
- *    Body: 原始字节（1 MiB，不压缩）
- *  - 逐块追加写临时文件，全部到齐后校验整文件 SHA-256，通过后移到 下载/；
- *    文件名冲突自动加 (1)、(2) 后缀，不覆盖。
- *  - Token 校验：MVP 只校验“token 非空且与待接收传输的 transferId 对得上”；
- *    完整的一次性 Token 校验（15 分钟、一次有效）由 Relay 下发时登记，
- *    见 [registerPendingTransfer]。未登记的 transferId 直接拒绝。
+ *  - Android 10+ 使用 MediaStore.Downloads 写入系统“下载”目录，无需存储权限且完全兼容 Scoped Storage；
+ *  - 全部块到齐后在后台线程校验 SHA-256 并落盘，避免长校验阻塞最后一块 HTTP 200 导致发送方超时。
  */
 class ReceiverServer(
     context: Context,
@@ -29,22 +33,40 @@ class ReceiverServer(
 
     private val appContext = context.applicationContext
 
-    /** 待接收的传输：transferId -> 待校验信息（由 Relay 的 transfer_accept 登记） */
     private data class PendingTransfer(
         val fileName: String,
         val fileSize: Long,
+        val mimeType: String,
         val sha256: String,
         val chunkCount: Int,
         val token: String,
         val fromDeviceName: String,
+        @Volatile var tier: TransferTier = TransferTier.UNKNOWN,
+        val finalizing: AtomicBoolean = AtomicBoolean(false),
     )
 
-    private val pending = mutableMapOf<String, PendingTransfer>()
-    private val receivedChunks = mutableMapOf<String, MutableSet<Int>>()
-    private val tempFiles = mutableMapOf<String, File>()
+    private val pending = ConcurrentHashMap<String, PendingTransfer>()
+    private val receivedChunks = ConcurrentHashMap<String, MutableSet<Int>>()
+    private val tempFiles = ConcurrentHashMap<String, File>()
+    private val finalizeExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "censhare-finalize").apply { isDaemon = true }
+    }
+    private val recentClipboardIds: MutableSet<String> =
+        Collections.synchronizedSet(object : LinkedHashSet<String>() {
+            override fun add(element: String): Boolean {
+                if (size >= 64) {
+                    val it = iterator()
+                    if (it.hasNext()) {
+                        it.next()
+                        it.remove()
+                    }
+                }
+                return super.add(element)
+            }
+        })
 
     /** 接收完成回调：写盘成功后通知 UI */
-    var onFileReceived: ((fileName: String, fileSize: Long, fromDeviceName: String) -> Unit)? = null
+    var onFileReceived: ((fileName: String, fileSize: Long, fromDeviceName: String, tier: TransferTier) -> Unit)? = null
     var onReceiveFailed: ((transferId: String, reason: String) -> Unit)? = null
     var onDirectOffer: ((
         transferId: String,
@@ -70,7 +92,6 @@ class ReceiverServer(
         fromDeviceName: String,
     ) -> Unit)? = null
 
-    /** 对方接受我的发送请求后，Relay 回包里带 token；接收方在点“接收”时登记 */
     fun registerPendingTransfer(
         transferId: String,
         fileName: String,
@@ -79,8 +100,19 @@ class ReceiverServer(
         chunkCount: Int,
         token: String,
         fromDeviceName: String,
+        mimeType: String = "application/octet-stream",
+        tier: TransferTier = TransferTier.UNKNOWN,
     ) {
-        pending[transferId] = PendingTransfer(fileName, fileSize, sha256, chunkCount, token, fromDeviceName)
+        pending[transferId] = PendingTransfer(
+            fileName = sanitizeFileName(fileName),
+            fileSize = fileSize,
+            mimeType = mimeType.ifBlank { "application/octet-stream" },
+            sha256 = sha256,
+            chunkCount = maxOf(1, chunkCount),
+            token = token,
+            fromDeviceName = fromDeviceName,
+            tier = tier,
+        )
     }
 
     fun cancelPendingTransfer(transferId: String) {
@@ -115,21 +147,45 @@ class ReceiverServer(
             return handleOffer(session)
         }
         if (session.method != Method.POST || session.uri != "/transfer") {
-            return newFixedLengthResponse(Response.Status.NOT_FOUND, "application/json",
-                JSONObject().apply { put("ok", false); put("error", "not_found") }.toString())
+            return newFixedLengthResponse(
+                Response.Status.NOT_FOUND, "application/json",
+                JSONObject().apply { put("ok", false); put("error", "not_found") }.toString(),
+            )
         }
         return handleChunk(session)
     }
 
-    private fun handleUnpair(session: IHTTPSession): Response {
-        val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
-        if (contentLength <= 0 || contentLength > 64 * 1024) {
-            return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
+    private fun detectTier(session: IHTTPSession): TransferTier {
+        val ip = session.remoteIpAddress.orEmpty()
+        return when {
+            ip == "127.0.0.1" || ip == "::1" || NetUtil.isTailscaleIp(ip) -> TransferTier.TAILSCALE
+            ip.isNotBlank() -> TransferTier.LAN
+            else -> TransferTier.UNKNOWN
         }
-        val json = runCatching {
-            val body = readFully(session.inputStream, contentLength)
-            JSONObject(String(body, Charsets.UTF_8))
-        }.getOrNull() ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
+    }
+
+    /** 兼容 Content-Length 与 chunked/无长度 JSON POST 请求体 */
+    private fun readRequestBody(session: IHTTPSession, maxBytes: Long): ByteArray? {
+        val clHeader = session.headers["content-length"]
+        if (clHeader != null) {
+            val len = clHeader.toLongOrNull() ?: return null
+            if (len < 0 || len > maxBytes) return null
+            return runCatching { readFully(session.inputStream, len) }.getOrNull()
+        }
+        return runCatching {
+            val files = mutableMapOf<String, String>()
+            session.parseBody(files)
+            val postData = files["postData"] ?: ""
+            val bytes = postData.toByteArray(Charsets.UTF_8)
+            if (bytes.size.toLong() > maxBytes) null else bytes
+        }.getOrNull()
+    }
+
+    private fun handleUnpair(session: IHTTPSession): Response {
+        val body = readRequestBody(session, 64 * 1024)
+            ?: return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
+        val json = runCatching { JSONObject(String(body, Charsets.UTF_8)) }.getOrNull()
+            ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
 
         val fromDeviceId = json.optString("fromDeviceId")
         val fromDeviceName = json.optString("fromDeviceName").ifBlank { "对方设备" }
@@ -147,26 +203,30 @@ class ReceiverServer(
     }
 
     private fun handleClipboard(session: IHTTPSession): Response {
-        val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
-        if (contentLength <= 0 || contentLength > 1024 * 1024) {
-            return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
-        }
-        val json = runCatching {
-            val body = readFully(session.inputStream, contentLength)
-            JSONObject(String(body, Charsets.UTF_8))
-        }.getOrNull() ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
+        val body = readRequestBody(session, 1024 * 1024)
+            ?: return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
+        val json = runCatching { JSONObject(String(body, Charsets.UTF_8)) }.getOrNull()
+            ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
 
+        val msgId = json.optString("id")
         val fromDeviceId = json.optString("fromDeviceId")
         val fromDeviceName = json.optString("fromDeviceName").ifBlank { "未知设备" }
         val text = json.optString("text")
         if (text.isEmpty()) {
             return jsonError(Response.Status.BAD_REQUEST, "empty_clipboard")
         }
+        if (msgId.isNotBlank() && !recentClipboardIds.add(msgId)) {
+            return newFixedLengthResponse(
+                Response.Status.OK,
+                "application/json",
+                JSONObject().apply { put("ok", true); put("accepted", true) }.toString(),
+            )
+        }
         var accepted = false
         val cb = onClipboardReceived
         if (cb != null) {
             val latch = java.util.concurrent.CountDownLatch(1)
-            val decision = java.util.concurrent.atomic.AtomicBoolean(false)
+            val decision = AtomicBoolean(false)
             cb.invoke(fromDeviceId, fromDeviceName, text) { ok ->
                 decision.set(ok)
                 latch.countDown()
@@ -185,14 +245,10 @@ class ReceiverServer(
     }
 
     private fun handlePair(session: IHTTPSession): Response {
-        val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
-        if (contentLength <= 0 || contentLength > 64 * 1024) {
-            return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
-        }
-        val json = runCatching {
-            val body = readFully(session.inputStream, contentLength)
-            JSONObject(String(body, Charsets.UTF_8))
-        }.getOrNull() ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
+        val body = readRequestBody(session, 64 * 1024)
+            ?: return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
+        val json = runCatching { JSONObject(String(body, Charsets.UTF_8)) }.getOrNull()
+            ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
 
         val fromDeviceId = json.optString("fromDeviceId")
         val fromDeviceName = json.optString("fromDeviceName").ifBlank { "未知设备" }
@@ -204,7 +260,7 @@ class ReceiverServer(
         val cb = onDirectPair
         if (cb != null) {
             val latch = java.util.concurrent.CountDownLatch(1)
-            val decision = java.util.concurrent.atomic.AtomicBoolean(false)
+            val decision = AtomicBoolean(false)
             cb.invoke(fromDeviceId, fromDeviceName, code) { ok ->
                 decision.set(ok)
                 latch.countDown()
@@ -225,19 +281,15 @@ class ReceiverServer(
     }
 
     private fun handleOffer(session: IHTTPSession): Response {
-        val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
-        if (contentLength <= 0 || contentLength > 64 * 1024) {
-            return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
-        }
-        val json = runCatching {
-            val body = readFully(session.inputStream, contentLength)
-            JSONObject(String(body, Charsets.UTF_8))
-        }.getOrNull() ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
+        val body = readRequestBody(session, 64 * 1024)
+            ?: return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
+        val json = runCatching { JSONObject(String(body, Charsets.UTF_8)) }.getOrNull()
+            ?: return jsonError(Response.Status.BAD_REQUEST, "bad_json")
 
         val transferId = json.optString("transferId")
         val fromDeviceId = json.optString("fromDeviceId")
         val fromDeviceName = json.optString("fromDeviceName").ifBlank { "未知设备" }
-        val fileName = File(json.optString("fileName")).name.ifBlank { "censhare-file" }
+        val fileName = sanitizeFileName(json.optString("fileName"))
         val fileSize = json.optLong("fileSize", 0L)
         val mimeType = json.optString("mimeType", "application/octet-stream")
         val sha256 = json.optString("sha256")
@@ -252,7 +304,7 @@ class ReceiverServer(
             val cb = onDirectOffer
             if (cb != null) {
                 val latch = java.util.concurrent.CountDownLatch(1)
-                val decision = java.util.concurrent.atomic.AtomicBoolean(false)
+                val decision = AtomicBoolean(false)
                 val meta = cn.cen.censhare.model.FileMeta(
                     transferId = transferId,
                     fileName = fileName,
@@ -277,6 +329,8 @@ class ReceiverServer(
                 chunkCount = chunkCount,
                 token = "",
                 fromDeviceName = fromDeviceName,
+                mimeType = mimeType,
+                tier = detectTier(session),
             )
         }
         return newFixedLengthResponse(
@@ -296,27 +350,21 @@ class ReceiverServer(
         val headerIndex = session.headers["x-censhare-chunk-index"]?.toIntOrNull() ?: chunkIndex
 
         val pendingTransfer = pending[transferId]
-        // Token 校验：协议里 Token 由 Relay 在 transfer_accept 回包中只发给发送方，
-        // 接收方拿不到 Token。MVP 做法：接收方点“接收”登记 transferId 后，
-        // 若登记时 token 为空，则只校验 transferId（transferId 本身是随机 UUID，
-        // 且接收方已显式接受本次传输）；若登记了非空 token，则必须匹配。
-        // 加固方向：Relay 在接受后也给接收方推一份 token，届时改为严格校验。
         if (pendingTransfer == null || headerIndex < 0 ||
             (pendingTransfer.token.isNotBlank() && pendingTransfer.token != token)
         ) {
             Log.w(TAG, "拒绝未登记或 Token 不符的块: $transferId")
             return jsonError(Response.Status.FORBIDDEN, "token_expired")
         }
+        if (pendingTransfer.tier == TransferTier.UNKNOWN) {
+            pendingTransfer.tier = detectTier(session)
+        }
 
-        // 发送方必须显式写 Content-Length：不写时（chunked 编码）NanoHTTPD
-        // 读不到长度，body 会是空的，文件收下来是 0 字节，SHA 校验报
-        // checksum_mismatch。宁可直接 400，也不要悄悄收个坏文件。
         if (!session.headers.containsKey("content-length")) {
             Log.w(TAG, "拒绝缺少 Content-Length 的块: $transferId")
             return jsonError(Response.Status.BAD_REQUEST, "missing_content_length")
         }
         return try {
-            // 读请求体（原始字节）。不用 readNBytes（需 API 33+），手动按长度读满。
             val contentLength = session.headers["content-length"]?.toLongOrNull() ?: -1L
             if (contentLength < 0 || contentLength > 2L * 1024 * 1024) {
                 return jsonError(Response.Status.BAD_REQUEST, "invalid_content_length")
@@ -324,81 +372,91 @@ class ReceiverServer(
             val body = readFully(session.inputStream, contentLength)
             ingestChunk(transferId, headerIndex, body)
 
-            newFixedLengthResponse(Response.Status.OK, "application/json",
+            newFixedLengthResponse(
+                Response.Status.OK, "application/json",
                 JSONObject().apply {
                     put("ok", true)
                     put("chunkIndex", headerIndex)
                     put("receivedBytes", body.size)
-                }.toString())
+                }.toString(),
+            )
         } catch (e: Exception) {
             Log.e(TAG, "接收块失败: ${e.message}", e)
             jsonError(Response.Status.INTERNAL_ERROR, "transfer_failed")
         }
     }
 
-    /** 把一块字节写到临时文件的正确偏移（按块号，不按到达顺序追加），
-     * 记已收块号，收齐后整文件校验并落盘。直连 POST 与中转流共用。
-     * 直连与中转流可能并发调用，加锁保护临时文件与计数。 */
-    @Synchronized
     fun ingestChunk(transferId: String, chunkIndex: Int, body: ByteArray) {
         val pendingTransfer = pending[transferId] ?: return
         if (chunkIndex < 0 || chunkIndex >= pendingTransfer.chunkCount) return
-        val received = receivedChunks.getOrPut(transferId) { mutableSetOf() }
-        if (chunkIndex in received) return // 重发的块：幂等，不重复写
-        val tmp = tempFiles.getOrPut(transferId) {
-            File(appContext.cacheDir, "censhare-$transferId.tmp")
+        val shouldFinalize: Boolean
+        synchronized(pendingTransfer) {
+            val received = receivedChunks.getOrPut(transferId) { mutableSetOf() }
+            if (chunkIndex in received) return
+            val tmp = tempFiles.getOrPut(transferId) {
+                File(appContext.cacheDir, "censhare-$transferId.tmp")
+            }
+            java.io.RandomAccessFile(tmp, "rw").use { raf ->
+                raf.seek(chunkIndex.toLong() * Protocol.CHUNK_SIZE)
+                raf.write(body)
+            }
+            received += chunkIndex
+            shouldFinalize = received.size >= pendingTransfer.chunkCount &&
+                pendingTransfer.finalizing.compareAndSet(false, true)
         }
-        // 按块号 seek 到正确偏移写；之前是追加写，块乱序到达会拼错文件。
-        java.io.RandomAccessFile(tmp, "rw").use { raf ->
-            raf.seek(chunkIndex.toLong() * Protocol.CHUNK_SIZE)
-            raf.write(body)
-        }
-        received += chunkIndex
-        // 全部块到齐：校验整文件 SHA-256，通过后移到 下载/
-        if (received.size == pendingTransfer.chunkCount) {
-            finishTransfer(transferId, pendingTransfer)
+        if (shouldFinalize) {
+            finalizeExecutor.execute {
+                finishTransfer(transferId, pendingTransfer)
+            }
         }
     }
 
-    /** 中转接收：打开 GET /relay/:id/stream，解析帧并喂给 ingestChunk。
-     * 帧格式：[u32BE index][u32BE len][bytes]；EOF 帧 index=0xFFFFFFFF len=0。
-     * 在后台线程跑；流由 Relay 在发送方报告完成（或取消）时先发 EOF 再关掉。 */
     fun startRelayStream(relayUrl: String, transferId: String, token: String) {
-        if (pending[transferId] == null || token.isBlank() || relayUrl.isBlank()) return
+        val pt = pending[transferId] ?: return
+        if (token.isBlank() || relayUrl.isBlank()) return
+        pt.tier = TransferTier.RELAY
         Thread {
+            var conn: java.net.HttpURLConnection? = null
             try {
                 val url = java.net.URL(
-                    "$relayUrl/stream?token=${java.net.URLEncoder.encode(token, "UTF-8")}")
-                val conn = url.openConnection() as java.net.HttpURLConnection
-                conn.connectTimeout = 15000
-                conn.readTimeout = 60000
-                conn.requestMethod = "GET"
+                    "$relayUrl/stream?token=${java.net.URLEncoder.encode(token, "UTF-8")}",
+                )
+                conn = (url.openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 60000
+                    requestMethod = "GET"
+                }
                 if (conn.responseCode != 200) {
                     Log.w(TAG, "中转流打开失败: HTTP ${conn.responseCode}")
-                    conn.disconnect()
                     return@Thread
                 }
                 val input = java.io.DataInputStream(
-                    java.io.BufferedInputStream(conn.inputStream))
+                    java.io.BufferedInputStream(conn.inputStream),
+                )
                 input.use {
                     while (true) {
                         val index = try {
                             it.readInt()
-                        } catch (e: java.io.EOFException) {
+                        } catch (_: EOFException) {
                             break
                         }
                         val len = it.readInt()
                         if (index == -1 && len == 0) break // EOF 帧 0xFFFFFFFF
-                        if (index < 0 || len < 0) break
+                        if (index < 0 || len < 0 || len > 2 * 1024 * 1024) break
                         val payload = ByteArray(len)
                         it.readFully(payload)
                         ingestChunk(transferId, index, payload)
-                        if (pending[transferId] == null) break // 已完成收尾
+                        if (pending[transferId] == null) break
                     }
                 }
-                conn.disconnect()
             } catch (e: Exception) {
                 Log.w(TAG, "中转流中断: ${e.message}")
+                if (pending[transferId]?.finalizing?.get() == false) {
+                    cancelPendingTransfer(transferId)
+                    onReceiveFailed?.invoke(transferId, "relay_stream_error")
+                }
+            } finally {
+                conn?.disconnect()
             }
         }.apply {
             name = "censhare-relay-stream-$transferId"
@@ -407,42 +465,83 @@ class ReceiverServer(
     }
 
     private fun finishTransfer(transferId: String, pendingTransfer: PendingTransfer) {
-        val tmp = tempFiles[transferId] ?: return
-        val actualSha = tmp.inputStream().use { HashUtil.sha256Hex(it) }
-        if (actualSha != pendingTransfer.sha256) {
-            Log.e(TAG, "SHA-256 校验失败: $transferId")
-            tmp.delete()
+        val tmp = tempFiles[transferId]
+        try {
+            if (tmp == null || !tmp.exists()) {
+                onReceiveFailed?.invoke(transferId, "missing_temp_file")
+                return
+            }
+            if (pendingTransfer.sha256.isNotBlank()) {
+                val actualSha = tmp.inputStream().use { HashUtil.sha256Hex(it) }
+                if (!actualSha.equals(pendingTransfer.sha256, ignoreCase = true)) {
+                    Log.e(TAG, "SHA-256 校验失败: $transferId")
+                    onReceiveFailed?.invoke(transferId, "checksum_mismatch")
+                    return
+                }
+            }
+            val savedName = saveToDownloads(tmp, pendingTransfer.fileName, pendingTransfer.mimeType)
+            onFileReceived?.invoke(
+                savedName,
+                pendingTransfer.fileSize,
+                pendingTransfer.fromDeviceName,
+                pendingTransfer.tier,
+            )
+        } catch (e: Exception) {
+            Log.e(TAG, "保存接收文件失败: ${e.message}", e)
+            onReceiveFailed?.invoke(transferId, e.message ?: "save_failed")
+        } finally {
+            tmp?.delete()
             pending.remove(transferId)
             receivedChunks.remove(transferId)
             tempFiles.remove(transferId)
-            onReceiveFailed?.invoke(transferId, "checksum_mismatch")
-            return
         }
-        // 直接放系统“下载”根目录，不再建 CenShare 子目录：
-        // 手机上找子目录麻烦，按系统习惯放根目录就好。
+    }
+
+    /** Android 10+ 走 MediaStore.Downloads（免存储权限，彻底解决 Scoped Storage EACCES），旧系统回退公共目录 */
+    private fun saveToDownloads(tmp: File, fileName: String, mimeType: String): String {
+        val safeName = sanitizeFileName(fileName)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = appContext.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Downloads.DISPLAY_NAME, safeName)
+                put(MediaStore.Downloads.MIME_TYPE, mimeType.ifBlank { "application/octet-stream" })
+                put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.Downloads.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("无法写入系统下载目录")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    tmp.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
+                } ?: throw IllegalStateException("无法打开下载输出流")
+                val ready = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
+                resolver.update(uri, ready, null, null)
+            } catch (e: Exception) {
+                runCatching { resolver.delete(uri, null, null) }
+                throw e
+            }
+            return safeName
+        }
+        @Suppress("DEPRECATION")
         val destDir = Environment.getExternalStoragePublicDirectory(
             Environment.DIRECTORY_DOWNLOADS,
         ).apply { mkdirs() }
-        val dest = uniqueFile(destDir, pendingTransfer.fileName)
+        val dest = uniqueFile(destDir, safeName)
         if (!tmp.renameTo(dest)) {
-            // renameTo 跨文件系统会失败，退回复制再删临时文件
             tmp.copyTo(dest, overwrite = true)
-            tmp.delete()
         }
-
-        pending.remove(transferId)
-        receivedChunks.remove(transferId)
-        tempFiles.remove(transferId)
-        // 通知系统媒体库扫描新文件，这样图片马上就能在相册里看到，
-        // 不用等系统自己发现。
-        MediaScannerConnection.scanFile(
-            appContext, arrayOf(dest.absolutePath), null, null)
-        onFileReceived?.invoke(dest.name, pendingTransfer.fileSize, pendingTransfer.fromDeviceName)
+        MediaScannerConnection.scanFile(appContext, arrayOf(dest.absolutePath), null, null)
+        return dest.name
     }
 
-    /** 文件名冲突自动加 (1)、(2) 后缀 */
+    private fun sanitizeFileName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        if (base.isEmpty() || base == "." || base == "..") return "censhare-file"
+        return base
+    }
+
     private fun uniqueFile(dir: File, name: String): File {
-        val safeName = File(name).name.ifBlank { "censhare-file" }
+        val safeName = sanitizeFileName(name)
         var file = File(dir, safeName)
         if (!file.exists()) return file
         val dot = safeName.lastIndexOf('.')
@@ -456,14 +555,13 @@ class ReceiverServer(
         return file
     }
 
-    /** 按指定长度读满输入流（块最大 1 MiB） */
     private fun readFully(input: java.io.InputStream, length: Long): ByteArray {
-        val out = java.io.ByteArrayOutputStream()
+        val out = java.io.ByteArrayOutputStream(length.toInt().coerceIn(0, 2 * 1024 * 1024))
         val buf = ByteArray(64 * 1024)
         var remaining = length
         while (remaining > 0) {
             val n = input.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
-            if (n < 0) break
+            if (n < 0) throw EOFException("unexpected EOF with $remaining bytes remaining")
             out.write(buf, 0, n)
             remaining -= n
         }
@@ -471,8 +569,10 @@ class ReceiverServer(
     }
 
     private fun jsonError(status: Response.Status, error: String): Response =
-        newFixedLengthResponse(status, "application/json",
-            JSONObject().apply { put("ok", false); put("error", error) }.toString())
+        newFixedLengthResponse(
+            status, "application/json",
+            JSONObject().apply { put("ok", false); put("error", error) }.toString(),
+        )
 
     companion object {
         private const val TAG = "ReceiverServer"

@@ -47,12 +47,13 @@ struct SendPage {
       AppState.selectedTarget = preferred;
     }
     AppState.discovery.onDeviceList(this.deviceListHandler);
-    // 从分享入口进来时，AppState.pendingShareFiles 已有文件
+    // 从分享入口进来时，AppState.pendingShareFiles 已有文件（读取后即清空，避免下次打开复用旧文件）
     const shared = AppState.pendingShareFiles[0];
     if (shared) {
       this.fileName = shared.fileName;
       this.filePath = shared.uri;
       this.mimeType = shared.mimeType;
+      AppState.pendingShareFiles = [];
     }
   }
 
@@ -62,13 +63,23 @@ struct SendPage {
     AppState.transfer.setTierChangeHandler(null);
   }
 
+  private extractCleanName(uri: string, fallback: string): string {
+    const clean = (uri.split('?')[0] ?? uri).split('/').pop() ?? fallback;
+    try {
+      return decodeURIComponent(clean) || fallback;
+    } catch {
+      return clean || fallback;
+    }
+  }
+
   async pickFile(): Promise<void> {
     try {
       const docPicker = new picker.DocumentViewPicker();
       const uris = await docPicker.select({ maxSelectNumber: 1 });
       if (uris && uris.length > 0) {
         this.filePath = uris[0];
-        this.fileName = uris[0].split('/').pop() ?? '文件';
+        this.fileName = this.extractCleanName(uris[0], '文件');
+        this.mimeType = 'application/octet-stream';
       }
     } catch {
       this.status = '未选择文件';
@@ -81,7 +92,7 @@ struct SendPage {
       const result = await photoPicker.select({ MIMEType: picker.PhotoViewMIMETypes.IMAGE_TYPE, maxSelectNumber: 1 });
       if (result.photoUris && result.photoUris.length > 0) {
         this.filePath = result.photoUris[0];
-        this.fileName = result.photoUris[0].split('/').pop() ?? '图片';
+        this.fileName = this.extractCleanName(result.photoUris[0], '图片');
         this.mimeType = 'image/*';
       }
     } catch {
@@ -160,7 +171,7 @@ struct SendPage {
       const relay = AppState.relay;
       const hasDirect = this.target.addresses.length > 0;
       let result: SendResult = hasDirect
-        ? await AppState.transfer.sendFile(this.filePath, this.target, meta, '', '')
+        ? await AppState.transfer.sendFile(this.filePath, this.target, meta, '', '', false)
         : { ok: false, tier: 'relay', error: 'timeout', message: '' };
 
       if (!result.ok && result.error !== 'transfer_cancelled' && relay && relay.isConnected()) {
@@ -169,28 +180,34 @@ struct SendPage {
         const accept = await relay.waitForAccept(meta.transferId, 60000);
         if (accept && !accept.accepted) {
           this.status = '对方拒绝了传输';
-          this.sending = false;
           return;
         }
         if (accept && accept.accepted) {
-          result = await AppState.transfer.sendFile(this.filePath, this.target, meta, accept.token, accept.relayUrl);
+          // 已经尝试过直连并失败，直接走 Relay 中转避免重复超时
+          result = await AppState.transfer.sendFile(this.filePath, this.target, meta, accept.token, accept.relayUrl, true);
+          if (accept.token) {
+            if (result.error === 'transfer_cancelled') {
+              relay.transferCancel(meta.transferId, 'user_cancelled');
+            } else {
+              relay.transferDone(meta.transferId, meta.sha256, result.ok);
+            }
+          }
         } else {
           this.status = '对方未接受或超时';
-          this.sending = false;
           return;
         }
       }
       if (result.ok) {
         this.status = `发送成功（${result.tier === 'lan' ? '局域网' : result.tier === 'tailscale' ? 'Tailscale' : '中转'}）`;
         this.progress = 100;
-        AppState.pendingShareFiles = [];
       } else {
         this.status = `发送失败：${result.message ?? result.error}`;
       }
     } catch (e) {
       this.status = `发送出错：${(e as Error).message ?? '未知错误'}`;
+    } finally {
+      this.sending = false;
     }
-    this.sending = false;
   }
 
   build(): void {
@@ -321,8 +338,7 @@ struct SendPage {
             .border({ width: 1, color: '#FECACA', radius: 22 })
             .onClick(() => {
               AppState.transfer.cancel();
-              this.status = '已取消';
-              this.sending = false;
+              this.status = '正在取消…';
             })
         }
       }

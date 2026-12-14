@@ -43,6 +43,8 @@ class Discovery(
     @Volatile private var multicastLock: WifiManager.MulticastLock? = null
     @Volatile private var cachedProxyPort = -1
     @Volatile private var cachedProxyClient: okhttp3.OkHttpClient? = null
+    private val probing = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val lastReplyAnnounceMs = java.util.concurrent.atomic.AtomicLong(0L)
     private val probeDirectClient: okhttp3.OkHttpClient by lazy {
         okhttp3.OkHttpClient.Builder()
             .connectTimeout(2, java.util.concurrent.TimeUnit.SECONDS)
@@ -71,7 +73,9 @@ class Discovery(
         relayClient.listener = relayListener
         relayClient.connect()
         // B 路：手动收藏设备先放进列表
-        registry.manualDevices().forEach { devices[it.deviceId] = it }
+        registry.manualDevices().forEach {
+            devices[it.deviceId] = it.copy(manual = true, paired = registry.isPaired(it.deviceId), online = true)
+        }
         // A 路：组播收发
         startMulticastListener()
         startAnnounce()
@@ -91,8 +95,18 @@ class Discovery(
     }
 
     fun triggerTailscaleProbe() {
-        if (!running) return
-        probeExecutor.execute { runCatching { probeTailscaleOnce() } }
+        if (!running || !probing.compareAndSet(false, true)) return
+        Thread {
+            try {
+                runCatching { probeTailscaleOnce() }
+            } finally {
+                probing.set(false)
+            }
+        }.apply {
+            name = "censhare-ts-probe-trigger"
+            isDaemon = true
+            start()
+        }
     }
 
     /** 当前合并去重后的设备列表（按在线、层级、名字排序） */
@@ -106,9 +120,11 @@ class Discovery(
     /** 手动添加一台 Tailscale 设备（填 100.x IP + 端口 53317） */
     fun addManualDevice(device: Device) {
         registry.addManualDevice(device)
+        registry.markPaired(device.deviceId)
         devices[device.deviceId] = device.copy(
             manual = true,
-            paired = true, // 手动添加视为已信任
+            paired = true,
+            online = true,
             source = DiscoverySource.MANUAL,
         )
         pushUpdate()
@@ -137,29 +153,64 @@ class Discovery(
         if (changed) pushUpdate()
     }
 
-    /** 合并一条新发现的设备：同 deviceId 时保留地址更多、来源更优的一条 */
+    private fun sourceRank(s: DiscoverySource): Int = when (s) {
+        DiscoverySource.LAN -> 0
+        DiscoverySource.TAILSCALE -> 1
+        DiscoverySource.MANUAL -> 1
+        DiscoverySource.RELAY -> 2
+    }
+
+    /** 合并一条新发现的设备：同 deviceId 时优先保留更优来源与地址并集，且仅 UI 可见字段变化时刷新 */
     private fun merge(device: Device) {
         if (device.deviceId.isBlank() || device.deviceId == registry.deviceId) return
+        val now = System.currentTimeMillis()
         val existing = devices[device.deviceId]
-        val merged = when {
-            existing == null -> device
-            existing.manual -> existing.copy(
+        val merged = if (existing == null) {
+            device.copy(online = true, lastSeenMs = now)
+        } else {
+            val betterSource = if (sourceRank(device.source) < sourceRank(existing.source)) {
+                device.source
+            } else {
+                existing.source
+            }
+            existing.copy(
+                deviceName = device.deviceName.ifBlank { existing.deviceName },
+                platform = device.platform.ifBlank { existing.platform },
+                model = device.model.ifBlank { existing.model },
+                osVersion = device.osVersion.ifBlank { existing.osVersion },
+                appVersion = device.appVersion.ifBlank { existing.appVersion },
                 addresses = mergeAddresses(existing.addresses, device.addresses),
+                source = if (existing.manual && betterSource == DiscoverySource.RELAY) DiscoverySource.MANUAL else betterSource,
                 online = true,
-                lastSeenMs = System.currentTimeMillis(),
-            )
-            device.addresses.size > existing.addresses.size -> device
-            else -> existing.copy(
-                addresses = mergeAddresses(existing.addresses, device.addresses),
-                online = true,
-                lastSeenMs = System.currentTimeMillis(),
+                lastSeenMs = now,
             )
         }
         val withPair = merged.copy(paired = registry.isPaired(device.deviceId))
-        if (withPair != existing) {
-            devices[device.deviceId] = withPair
+        devices[device.deviceId] = withPair
+        val uiChanged = existing == null ||
+            existing.deviceName != withPair.deviceName ||
+            existing.platform != withPair.platform ||
+            existing.model != withPair.model ||
+            existing.source != withPair.source ||
+            existing.online != withPair.online ||
+            existing.paired != withPair.paired ||
+            existing.addresses != withPair.addresses
+        if (uiChanged) {
             pushUpdate()
         }
+    }
+
+    private fun sweepOfflinePeers() {
+        if (!inForeground) return
+        val now = System.currentTimeMillis()
+        var changed = false
+        devices.forEach { (id, d) ->
+            if (d.online && !d.manual && d.source != DiscoverySource.RELAY && now - d.lastSeenMs > 35_000L) {
+                devices[id] = d.copy(online = false)
+                changed = true
+            }
+        }
+        if (changed) pushUpdate()
     }
 
     private fun mergeAddresses(
@@ -171,7 +222,6 @@ class Discovery(
     private val relayListener = object : RelayClient.Listener {
         override fun onDeviceList(list: List<Device>) {
             list.forEach { merge(it) }
-            // Relay 列表里没有的设备若来源是 RELAY，标记离线
             val relayIds = list.map { it.deviceId }.toSet()
             var changed = false
             devices.forEach { (id, d) ->
@@ -184,7 +234,6 @@ class Discovery(
         }
 
         override fun onTransferOffer(transferId: String, from: Device, file: cn.cen.censhare.model.FileMeta) {
-            // 转交给上层（MainActivity）处理接收确认
             transferOfferListener?.invoke(transferId, from, file)
         }
 
@@ -214,11 +263,20 @@ class Discovery(
         }
 
         override fun onConnectionChanged(connected: Boolean) {
+            if (!connected) {
+                var changed = false
+                devices.forEach { (id, d) ->
+                    if (d.source == DiscoverySource.RELAY && d.online) {
+                        devices[id] = d.copy(online = false)
+                        changed = true
+                    }
+                }
+                if (changed) pushUpdate()
+            }
             relayConnectedListener?.invoke(connected)
         }
     }
 
-    // 供 MainActivity / ShareActivity 订阅的回调（RelayClient 的 Listener 只能挂一个）
     var transferOfferListener: ((String, Device, cn.cen.censhare.model.FileMeta) -> Unit)? = null
     var pairOfferListener: ((Device, String) -> Unit)? = null
     var pairCodeListener: ((String) -> Unit)? = null
@@ -228,7 +286,6 @@ class Discovery(
     var relayConnectedListener: ((Boolean) -> Unit)? = null
 
     // ---------- A 路：局域网组播 ----------
-    /** 本机公告 JSON */
     private fun announceJson(): JSONObject = JSONObject().apply {
         put("type", "announce")
         put("deviceId", registry.deviceId)
@@ -243,29 +300,38 @@ class Discovery(
         put("timestampMs", System.currentTimeMillis())
     }
 
-    /** 前台每 8 秒、后台每 45 秒发一次公告，兼顾发现速度与省电 */
+    /** 前台每 8 秒、后台每 45 秒发一次公告，用临时发送端口避免与监听套接字抢占 53317 */
     private fun startAnnounce() {
         announceThread = Thread {
+            var socket: MulticastSocket? = null
             try {
                 val group = InetAddress.getByName(Protocol.MULTICAST_GROUP)
-                val socket = MulticastSocket(Protocol.MULTICAST_PORT).apply {
+                socket = MulticastSocket().apply {
                     timeToLive = Protocol.MULTICAST_TTL
                 }
                 while (running && !Thread.currentThread().isInterrupted) {
-                    val data = announceJson().toString().toByteArray(Charsets.UTF_8)
-                    socket.send(DatagramPacket(data, data.size, group, Protocol.MULTICAST_PORT))
+                    runCatching {
+                        val data = announceJson().toString().toByteArray(Charsets.UTF_8)
+                        socket.send(DatagramPacket(data, data.size, group, Protocol.MULTICAST_PORT))
+                    }
+                    sweepOfflinePeers()
                     Thread.sleep(if (inForeground) 8_000L else 45_000L)
                 }
-                socket.close()
             } catch (_: InterruptedException) {
                 // 正常退出
             } catch (e: Exception) {
                 Log.w(TAG, "组播公告失败: ${e.message}")
+            } finally {
+                runCatching { socket?.close() }
             }
-        }.also { it.start() }
+        }.apply {
+            name = "censhare-announce"
+            isDaemon = true
+            start()
+        }
     }
 
-    /** 监听组播公告，收到后合并进设备表，并回发一次自己的公告 */
+    /** 监听组播公告，收到后合并进设备表，并限频（3秒内至多一次）回发公告避免风暴 */
     private fun startMulticastListener() {
         multicastThread = Thread {
             var socket: MulticastSocket? = null
@@ -280,6 +346,7 @@ class Discovery(
                 multicastLock = lock
                 val group = InetAddress.getByName(Protocol.MULTICAST_GROUP)
                 socket = MulticastSocket(Protocol.MULTICAST_PORT).apply {
+                    reuseAddress = true
                     joinGroup(group)
                     soTimeout = 2000
                 }
@@ -294,11 +361,14 @@ class Discovery(
                         val devJson = json.optJSONObject("device") ?: json
                         if (devJson.optString("deviceId") == registry.deviceId) continue
                         merge(Device.fromJson(devJson, DiscoverySource.LAN))
-                        // 回发一次公告，让对方也能发现我
-                        val data = announceJson().toString().toByteArray(Charsets.UTF_8)
-                        socket.send(DatagramPacket(data, data.size, group, Protocol.MULTICAST_PORT))
+                        val now = System.currentTimeMillis()
+                        val prev = lastReplyAnnounceMs.get()
+                        if (now - prev >= 3_000L && lastReplyAnnounceMs.compareAndSet(prev, now)) {
+                            val data = announceJson().toString().toByteArray(Charsets.UTF_8)
+                            socket.send(DatagramPacket(data, data.size, group, Protocol.MULTICAST_PORT))
+                        }
                     } catch (_: java.net.SocketTimeoutException) {
-                        // 超时只是继续循环
+                        // 超时继续循环
                     }
                 }
             } catch (_: InterruptedException) {
@@ -310,14 +380,24 @@ class Discovery(
                 try { if (lock?.isHeld == true) lock.release() } catch (_: Exception) { }
                 multicastLock = null
             }
-        }.also { it.start() }
+        }.apply {
+            name = "censhare-multicast"
+            isDaemon = true
+            start()
+        }
     }
 
     private fun startTailscaleProbe() {
         tailscaleThread = Thread {
             try {
                 while (running) {
-                    runCatching { probeTailscaleOnce() }
+                    if (probing.compareAndSet(false, true)) {
+                        try {
+                            runCatching { probeTailscaleOnce() }
+                        } finally {
+                            probing.set(false)
+                        }
+                    }
                     Thread.sleep(if (inForeground) 15_000L else 60_000L)
                 }
             } catch (_: InterruptedException) {
@@ -361,7 +441,6 @@ class Discovery(
         }
         if (ips.isEmpty()) return
         val latch = java.util.concurrent.CountDownLatch(ips.size)
-        val changed = java.util.concurrent.atomic.AtomicBoolean(false)
         for (ip in ips) {
             probeExecutor.execute {
                 try {
@@ -393,7 +472,6 @@ class Discovery(
                             paired = registry.isPaired(deviceId),
                         )
                         merge(device)
-                        changed.set(true)
                     }
                 } catch (_: Exception) {
                     // peer not running CenShare
@@ -403,7 +481,6 @@ class Discovery(
             }
         }
         runCatching { latch.await(5, java.util.concurrent.TimeUnit.SECONDS) }
-        if (changed.get()) pushUpdate()
     }
 
     companion object {

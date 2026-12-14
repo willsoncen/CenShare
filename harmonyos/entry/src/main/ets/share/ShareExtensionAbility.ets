@@ -11,6 +11,7 @@
  */
 import ShareExtensionAbility from '@ohos.app.ability.ShareExtensionAbility';
 import Want from '@ohos.app.ability.Want';
+import wantConstant from '@ohos.app.ability.wantConstant';
 import { AppState } from '../common/AppState';
 import { PendingShareFile } from '../protocol/Types';
 
@@ -18,29 +19,65 @@ export default class CenShareShareExtension extends ShareExtensionAbility {
   async onSessionCreate(want: Want): Promise<void> {
     const files: PendingShareFile[] = [];
     const params = want.parameters ?? {};
-    // 系统分享传来的 URI 字段在不同应用里可能是 uri / uris / fileUri，
-    // 这里按最常见的几种兼容读取。
     const rawUris: string[] = [];
-    if (typeof params['uri'] === 'string') {
+    if (typeof want.uri === 'string' && want.uri.length > 0) {
+      rawUris.push(want.uri);
+    }
+    if (typeof params['uri'] === 'string' && (params['uri'] as string).length > 0) {
       rawUris.push(params['uri'] as string);
     }
     if (Array.isArray(params['uris'])) {
-      (params['uris'] as string[]).forEach((u: string) => rawUris.push(u));
+      (params['uris'] as string[]).forEach((u: string) => {
+        if (typeof u === 'string' && u.length > 0) {
+          rawUris.push(u);
+        }
+      });
     }
+    if (Array.isArray(params['ability.params.stream'])) {
+      (params['ability.params.stream'] as string[]).forEach((u: string) => {
+        if (typeof u === 'string' && u.length > 0) {
+          rawUris.push(u);
+        }
+      });
+    }
+    const seen = new Set<string>();
+    const mime = (typeof want.type === 'string' && want.type)
+      ? want.type
+      : ((params['type'] as string) ?? 'application/octet-stream');
     rawUris.forEach((uri: string) => {
-      const name = uri.split('/').pop() ?? '未命名文件';
-      files.push({ uri: uri, fileName: decodeURIComponent(name), mimeType: (params['type'] as string) ?? 'application/octet-stream' });
+      if (seen.has(uri)) {
+        return;
+      }
+      seen.add(uri);
+      const rawName = (uri.split('?')[0] ?? uri).split('/').pop() ?? '未命名文件';
+      let decoded = rawName;
+      try {
+        decoded = decodeURIComponent(rawName);
+      } catch {
+        decoded = rawName;
+      }
+      files.push({ uri: uri, fileName: decoded, mimeType: mime });
     });
     AppState.pendingShareFiles = files;
 
-    // 拉起主应用发送页
+    // 拉起主应用发送页，并透传临时 URI 读权限
     const launchWant: Want = {
       bundleName: 'com.cen.censhare',
       abilityName: 'EntryAbility',
-      parameters: { censhare_share_files: files, censhare_open_page: 'SendPage' }
+      uri: files.length > 0 ? files[0].uri : undefined,
+      type: mime,
+      flags: wantConstant.Flags.FLAG_AUTH_READ_URI_PERMISSION,
+      parameters: {
+        'censhare_share_files': files,
+        'censhare_open_page': 'SendPage',
+        'ability.params.stream': Array.from(seen)
+      }
     };
-    await this.context.startAbility(launchWant);
-    await this.context.terminateSelf();
+    try {
+      await this.context.startAbility(launchWant);
+    } finally {
+      await this.context.terminateSelf();
+    }
   }
 
   onSessionDestroy(): void {

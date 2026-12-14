@@ -103,13 +103,33 @@ static napi_value Stop(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+static void write_json_escaped(char* dst, size_t dst_size, const char* src) {
+    if (!dst || dst_size == 0) return;
+    size_t j = 0;
+    for (size_t i = 0; src && src[i] != '\0' && j + 2 < dst_size; ++i) {
+        unsigned char c = (unsigned char)src[i];
+        if (c == '"' || c == '\\') {
+            if (j + 3 >= dst_size) break;
+            dst[j++] = '\\';
+            dst[j++] = (char)c;
+        } else if (c == '\n' || c == '\r' || c == '\t') {
+            dst[j++] = ' ';
+        } else if (c >= 0x20) {
+            dst[j++] = (char)c;
+        }
+    }
+    dst[j] = '\0';
+}
+
 static napi_value StatusJson(napi_env env, napi_callback_info info) {
     (void)info;
     napi_value res;
     if (!ensure_loaded() || !p_status_json) {
+        char escaped[512];
+        write_json_escaped(escaped, sizeof(escaped),
+                           g_dl_err[0] ? g_dl_err : "libtsnet.so not loaded");
         char errJson[640];
-        snprintf(errJson, sizeof(errJson), "{\"state\":\"error\",\"error\":\"%s\"}",
-                 g_dl_err[0] ? g_dl_err : "libtsnet.so not loaded");
+        snprintf(errJson, sizeof(errJson), "{\"state\":\"error\",\"error\":\"%s\"}", escaped);
         napi_create_string_utf8(env, errJson, strlen(errJson), &res);
         return res;
     }

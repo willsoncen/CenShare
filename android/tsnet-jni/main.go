@@ -60,6 +60,8 @@ type androidIfaceDTO struct {
 var (
 	mu           sync.Mutex
 	cancel       context.CancelFunc
+	nodeDone     chan struct{}
+	nodeGen      uint64
 	snap         = statusSnapshot{State: "stopped"}
 	cachedIfaces []netmon.Interface
 )
@@ -166,6 +168,14 @@ func setSnap(next statusSnapshot) {
 	mu.Unlock()
 }
 
+func setSnapForGen(gen uint64, next statusSnapshot) {
+	mu.Lock()
+	if gen == nodeGen {
+		snap = next
+	}
+	mu.Unlock()
+}
+
 //export Java_cn_cen_censhare_net_TsnetBridge_nativeStart
 func Java_cn_cen_censhare_net_TsnetBridge_nativeStart(
 	env *C.JNIEnv,
@@ -207,15 +217,19 @@ func Java_cn_cen_censhare_net_TsnetBridge_nativeStart(
 
 	forwardPort := int(jForwardPort)
 
-	stopInternal()
+	prevDone := stopInternal()
 
 	ctx, cfn := context.WithCancel(context.Background())
+	done := make(chan struct{})
 	mu.Lock()
+	nodeGen++
+	gen := nodeGen
 	cancel = cfn
+	nodeDone = done
 	snap = statusSnapshot{State: "starting"}
 	mu.Unlock()
 
-	go runNode(ctx, stateDir, hostname, authKey, controlURL, forwardPort)
+	go runNode(ctx, gen, prevDone, done, stateDir, hostname, authKey, controlURL, forwardPort)
 }
 
 //export Java_cn_cen_censhare_net_TsnetBridge_nativeStop
@@ -237,24 +251,59 @@ func Java_cn_cen_censhare_net_TsnetBridge_nativeStatusJson(env *C.JNIEnv, obj C.
 	return C.makeJString(env, cs)
 }
 
-func stopInternal() {
+func stopInternal() chan struct{} {
 	mu.Lock()
+	nodeGen++
 	if cancel != nil {
 		cancel()
 		cancel = nil
 	}
+	prev := nodeDone
+	nodeDone = nil
 	snap = statusSnapshot{State: "stopped"}
 	mu.Unlock()
+	return prev
 }
 
-func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string, forwardPort int) {
+func pickIPv4(addrs []netip.Addr) string {
+	for _, addr := range addrs {
+		if addr.Is4() {
+			return addr.String()
+		}
+	}
+	if len(addrs) > 0 {
+		return addrs[0].String()
+	}
+	return ""
+}
+
+func runNode(
+	ctx context.Context,
+	gen uint64,
+	prevDone chan struct{},
+	done chan struct{},
+	stateDir, hostname, authKey, controlURL string,
+	forwardPort int,
+) {
+	defer close(done)
 	defer func() {
 		if r := recover(); r != nil {
-			setSnap(statusSnapshot{State: "error", Error: fmt.Sprintf("panic: %v", r)})
+			setSnapForGen(gen, statusSnapshot{State: "error", Error: fmt.Sprintf("panic: %v", r)})
 		}
 	}()
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+		case <-time.After(5 * time.Second):
+		case <-ctx.Done():
+			return
+		}
+	}
+	if ctx.Err() != nil {
+		return
+	}
 	if err := os.MkdirAll(stateDir, 0o700); err != nil {
-		setSnap(statusSnapshot{State: "error", Error: err.Error()})
+		setSnapForGen(gen, statusSnapshot{State: "error", Error: err.Error()})
 		return
 	}
 	cacheDir := filepath.Join(stateDir, "cache")
@@ -279,13 +328,13 @@ func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string
 
 	lc, err := srv.LocalClient()
 	if err != nil {
-		setSnap(statusSnapshot{State: "error", Error: err.Error()})
+		setSnapForGen(gen, statusSnapshot{State: "error", Error: err.Error()})
 		return
 	}
 
 	proxyAddr, err := startHTTPProxy(ctx, srv)
 	if err != nil {
-		setSnap(statusSnapshot{State: "error", Error: "proxy listen failed: " + err.Error()})
+		setSnapForGen(gen, statusSnapshot{State: "error", Error: "proxy listen failed: " + err.Error()})
 		return
 	}
 
@@ -301,7 +350,7 @@ func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string
 				return
 			}
 			if n.BrowseToURL != nil && *n.BrowseToURL != "" {
-				setSnap(statusSnapshot{
+				setSnapForGen(gen, statusSnapshot{
 					State:   "needs_auth",
 					AuthURL: *n.BrowseToURL,
 				})
@@ -309,29 +358,33 @@ func runNode(ctx context.Context, stateDir, hostname, authKey, controlURL string
 			if n.State != nil && *n.State == ipn.Running {
 				st, err := lc.Status(ctx)
 				if err == nil && len(st.TailscaleIPs) > 0 {
-					ip := ""
-					for _, addr := range st.TailscaleIPs {
-						if addr.Is4() {
-							ip = addr.String()
-							break
-						}
+					if ip := pickIPv4(st.TailscaleIPs); ip != "" {
+						setSnapForGen(gen, statusSnapshot{
+							State:     "connected",
+							IP:        ip,
+							ProxyPort: proxyAddr.Port,
+						})
 					}
-					if ip == "" {
-						ip = st.TailscaleIPs[0].String()
-					}
-					setSnap(statusSnapshot{
-						State:     "connected",
-						IP:        ip,
-						ProxyPort: proxyAddr.Port,
-					})
 				}
 			}
 		}
 	}()
 
-	if _, err := srv.Up(ctx); err != nil && ctx.Err() == nil {
-		setSnap(statusSnapshot{State: "error", Error: err.Error()})
+	st, err := srv.Up(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			setSnapForGen(gen, statusSnapshot{State: "error", Error: err.Error()})
+		}
 		return
+	}
+	if st != nil && len(st.TailscaleIPs) > 0 {
+		if ip := pickIPv4(st.TailscaleIPs); ip != "" {
+			setSnapForGen(gen, statusSnapshot{
+				State:     "connected",
+				IP:        ip,
+				ProxyPort: proxyAddr.Port,
+			})
+		}
 	}
 	if forwardPort > 0 {
 		go startInboundForwarder(ctx, srv, forwardPort)
@@ -344,10 +397,6 @@ func startHTTPProxy(ctx context.Context, srv *tsnet.Server) (*net.TCPAddr, error
 	if err != nil {
 		return nil, err
 	}
-	go func() {
-		<-ctx.Done()
-		_ = ln.Close()
-	}()
 
 	transport := &http.Transport{
 		DialContext: func(dialCtx context.Context, network, addr string) (net.Conn, error) {
@@ -371,6 +420,12 @@ func startHTTPProxy(ctx context.Context, srv *tsnet.Server) (*net.TCPAddr, error
 			handleHTTPForward(w, r, transport)
 		}),
 	}
+	go func() {
+		<-ctx.Done()
+		_ = httpSrv.Close()
+		_ = ln.Close()
+		transport.CloseIdleConnections()
+	}()
 	go func() {
 		_ = httpSrv.Serve(ln)
 	}()
@@ -398,17 +453,7 @@ func handlePeers(w http.ResponseWriter, r *http.Request, srv *tsnet.Server) {
 		if !p.Online {
 			continue
 		}
-		ip := ""
-		for _, addr := range p.TailscaleIPs {
-			if addr.Is4() {
-				ip = addr.String()
-				break
-			}
-		}
-		if ip == "" && len(p.TailscaleIPs) > 0 {
-			ip = p.TailscaleIPs[0].String()
-		}
-		if ip != "" {
+		if ip := pickIPv4(p.TailscaleIPs); ip != "" {
 			peers = append(peers, peerInfo{
 				IP:       ip,
 				Hostname: p.HostName,
@@ -455,9 +500,24 @@ func handleConnect(w http.ResponseWriter, r *http.Request, srv *tsnet.Server) {
 	}()
 }
 
+var hopHeaders = []string{
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Authenticate",
+	"Proxy-Authorization",
+	"Proxy-Connection",
+	"Te",
+	"Trailer",
+	"Transfer-Encoding",
+	"Upgrade",
+}
+
 func handleHTTPForward(w http.ResponseWriter, r *http.Request, transport *http.Transport) {
 	outReq := r.Clone(r.Context())
 	outReq.RequestURI = ""
+	for _, h := range hopHeaders {
+		outReq.Header.Del(h)
+	}
 	if outReq.URL.Scheme == "" {
 		outReq.URL.Scheme = "http"
 	}
@@ -474,6 +534,9 @@ func handleHTTPForward(w http.ResponseWriter, r *http.Request, transport *http.T
 		for _, v := range vals {
 			w.Header().Add(k, v)
 		}
+	}
+	for _, h := range hopHeaders {
+		w.Header().Del(h)
 	}
 	w.WriteHeader(resp.StatusCode)
 	_, _ = io.Copy(w, resp.Body)

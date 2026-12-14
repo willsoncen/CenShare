@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:math';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
@@ -281,6 +282,8 @@ class _ShellState extends State<_Shell> {
   Timer? _islandStatusTimer;
   Timer? _dragLeaveTimer;
   String _geometrySignature = '';
+  final List<StreamSubscription<dynamic>> _subs = [];
+  final Random _secureRandom = Random.secure();
 
   List<Device> get _sendableDevices => _devices
       .where((d) =>
@@ -305,32 +308,32 @@ class _ShellState extends State<_Shell> {
     _islandPosition = widget.settings.islandPosition;
     _mode = widget.settings.islandEnabled ? AppMode.island : AppMode.full;
     _relayConnected = widget.relay.connected;
-    widget.discovery.devicesStream.listen((devices) {
+    _subs.add(widget.discovery.devicesStream.listen((devices) {
       if (!mounted) return;
       setState(() => _devices = devices);
-    });
-    widget.relay.deviceListStream.listen((devices) {
+    }));
+    _subs.add(widget.relay.deviceListStream.listen((devices) {
       widget.discovery.updateRelayDevices(devices);
-    });
-    widget.relay.connectionStream.listen((connected) {
+    }));
+    _subs.add(widget.relay.connectionStream.listen((connected) {
       if (!mounted) return;
       setState(() => _relayConnected = connected);
-    });
-    widget.relay.offerStream.listen(_onOffer);
-    widget.relay.pairOfferStream.listen(_onPairOffer);
-    widget.relay.pairCodeStream.listen(_onPairCode);
+    }));
+    _subs.add(widget.relay.offerStream.listen(_onOffer));
+    _subs.add(widget.relay.pairOfferStream.listen(_onPairOffer));
+    _subs.add(widget.relay.pairCodeStream.listen(_onPairCode));
     // 配对结果统一在这里处理：不管哪边发起，Relay 都会把 pair_result
     // 发给双方。成功就记信任并提示——之前只有发起方等结果，
     // 对方发起成功后本机收不到提示、也不记信任，
     // 造成“手机显示配对成功，电脑没反应”，下次发送还弹未配对。
-    widget.relay.pairResultStream.listen(_onPairResult);
+    _subs.add(widget.relay.pairResultStream.listen(_onPairResult));
     widget.receiver.onFileReceived = _handleReceived;
     widget.receiver.onDirectOffer = _onDirectOffer;
     widget.receiver.onDirectPair = _onDirectPair;
     widget.receiver.onClipboardReceived = _onClipboardReceived;
     widget.receiver.onUnpairReceived = _onUnpairReceived;
-    widget.bridge.dropEvents.listen(_onDropEvent);
-    widget.bridge.trayEvents.listen((action) {
+    _subs.add(widget.bridge.dropEvents.listen(_onDropEvent));
+    _subs.add(widget.bridge.trayEvents.listen((action) {
       if (!mounted) return;
       if (action == 'openFull') {
         unawaited(_switchToFull());
@@ -341,12 +344,16 @@ class _ShellState extends State<_Shell> {
           unawaited(_switchToIsland());
         }
       }
-    });
+    }));
     WidgetsBinding.instance.addPostFrameCallback((_) => _applyMode());
   }
 
   @override
   void dispose() {
+    for (final s in _subs) {
+      unawaited(s.cancel());
+    }
+    _subs.clear();
     _islandStatusTimer?.cancel();
     _dragLeaveTimer?.cancel();
     _historyTick.dispose();
@@ -400,24 +407,32 @@ class _ShellState extends State<_Shell> {
   }
 
   Future<void> _switchToFull() async {
-    if (_mode == AppMode.full || !mounted) return;
-    setState(() => _mode = AppMode.full);
+    if (!mounted) return;
+    if (_mode != AppMode.full) {
+      setState(() => _mode = AppMode.full);
+    }
     await widget.bridge.setFullMode(width: 920, height: 640);
   }
 
   Future<void> _switchToIsland() async {
-    if (_mode == AppMode.island || !mounted) return;
+    if (!mounted) return;
     _geometrySignature = '';
-    setState(() => _mode = AppMode.island);
+    if (_mode != AppMode.island) {
+      setState(() => _mode = AppMode.island);
+    }
     final g = _islandGeometry();
     await widget.bridge.setIslandMode(_islandPosition,
         width: g.width, height: g.height, cornerRadius: g.cornerRadius);
   }
 
-  /// 需要弹框的事件（接收确认、配对码）先切回完整窗口再弹：
-  /// 浮岛窗口只有胶囊那么大，弹框放不下。
+  /// 需要弹框的事件（接收确认、配对码）先切回完整窗口并从托盘拉回前台再弹：
+  /// 浮岛窗口太小、或者窗口已隐藏到托盘时，弹框都看不到。
   Future<void> _ensureFullMode() async {
-    if (_mode == AppMode.full) return;
+    if (_mode == AppMode.full) {
+      await widget.bridge.showWindow();
+      await Future.delayed(const Duration(milliseconds: 80));
+      return;
+    }
     await _switchToFull();
     // 等一帧，让完整窗口搭好再弹框。
     await Future.delayed(const Duration(milliseconds: 150));
@@ -439,7 +454,7 @@ class _ShellState extends State<_Shell> {
   // ---------- 拖拽 ----------
 
   void _onDropEvent(DropEvent event) {
-    if (!mounted) return;
+    if (!mounted || _mode != AppMode.island) return;
     switch (event.kind) {
       case DropEventKind.enter:
         // 文件拖到浮岛附近或浮岛上：展开，等松开。已暂存文件时保持暂存态。
@@ -545,6 +560,13 @@ class _ShellState extends State<_Shell> {
         _islandMessage = '发送失败：${e.message}';
       });
       // 失败后回暂存态，文件还在，可再悬停一台设备重试。
+      _scheduleIslandReset(const Duration(seconds: 3));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _islandStatus = IslandStatus.failure;
+        _islandMessage = '发送失败：$e';
+      });
       _scheduleIslandReset(const Duration(seconds: 3));
     }
   }
@@ -843,6 +865,24 @@ class _ShellState extends State<_Shell> {
         await widget.settings.addTrustedDevice(id);
         widget.discovery.refreshPairing();
       }
+      if (!mounted) return;
+      // 一键发送：先取出待发送（避免关弹框后的清理逻辑把它清掉）。
+      final pendingDevice = _pendingSendDevice;
+      final pendingFile = _pendingSendFile;
+      final pendingConsumed = _pendingSendOnFileConsumed;
+      final shouldAutoSend = pendingDevice != null &&
+          pendingFile != null &&
+          (id.isEmpty || id == pendingDevice.deviceId);
+      if (shouldAutoSend) {
+        _pendingSendDevice = null;
+        _pendingSendFile = null;
+        _pendingSendOnFileConsumed = null;
+      }
+      // 无论是否带待发文件，配对成功后都要自动关闭配对码弹窗。
+      if (_pairCodeDialogOpen && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+        _pairCodeDialogOpen = false;
+      }
       if (_mode == AppMode.island) {
         setState(() {
           _islandStatus = IslandStatus.info;
@@ -854,43 +894,63 @@ class _ShellState extends State<_Shell> {
           SnackBar(content: Text('已与 $name 配对，现在可以收发文件了')),
         );
       }
-      // 一键发送：配对成功后，把之前记下的待发送自动发出去。
-      final pendingDevice = _pendingSendDevice;
-      final pendingFile = _pendingSendFile;
-      final pendingConsumed = _pendingSendOnFileConsumed;
-      if (pendingDevice != null &&
-          pendingFile != null &&
-          (id.isEmpty || id == pendingDevice.deviceId)) {
-        _pendingSendDevice = null;
-        _pendingSendFile = null;
-        _pendingSendOnFileConsumed = null;
-        if (_pairCodeDialogOpen) {
-          // 先关配对码弹框（如果还开着）。
-          Navigator.of(context).pop();
-          _pairCodeDialogOpen = false;
-        }
+      if (shouldAutoSend) {
         pendingConsumed?.call();
-        // 设备现在已是信任状态，直接走现有发送路径。
         await _doSend(pendingDevice, pendingFile);
       }
     } else if (_pairingTargetName != null) {
-      // 失败只发给发起方：本机发起时才提示；同时清空待发送。
+      // 失败只发给发起方：本机发起时才提示；同时关闭配对码弹窗并清空待发送。
       _pairingTargetName = null;
       _pendingSendDevice = null;
       _pendingSendFile = null;
       _pendingSendOnFileConsumed = null;
+      if (_pairCodeDialogOpen && Navigator.of(context).canPop()) {
+        Navigator.of(context).pop();
+        _pairCodeDialogOpen = false;
+      }
       if (_mode == AppMode.island) {
         setState(() {
           _islandStatus = IslandStatus.failure;
-          _islandMessage = '配对失败：配对码错误或已过期';
+          _islandMessage = '配对失败：对方拒绝或配对码已过期';
         });
         _scheduleIslandReset(const Duration(seconds: 3));
       } else {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('配对失败：配对码错误或已过期')),
+          const SnackBar(content: Text('配对失败：对方拒绝或配对码已过期')),
         );
       }
     }
+  }
+
+  String _generatePairCode() =>
+      (_secureRandom.nextInt(900000) + 100000).toString();
+
+  Future<bool> _setClipboardWithRetry(String text) async {
+    for (int attempt = 0; attempt < 3; attempt++) {
+      try {
+        await Clipboard.setData(ClipboardData(text: text));
+        return true;
+      } catch (_) {
+        if (attempt < 2) {
+          await Future.delayed(const Duration(milliseconds: 50));
+        }
+      }
+    }
+    return false;
+  }
+
+  Future<String?> _getClipboardWithRetry() async {
+    for (int attempt = 0; attempt < 3; attempt++) {
+      try {
+        final data = await Clipboard.getData(Clipboard.kTextPlain);
+        return data?.text ?? '';
+      } catch (_) {
+        if (attempt < 2) {
+          await Future.delayed(const Duration(milliseconds: 50));
+        }
+      }
+    }
+    return null;
   }
 
   // ---------- 发送 ----------
@@ -908,14 +968,15 @@ class _ShellState extends State<_Shell> {
       _pendingSendOnFileConsumed = onFileConsumed;
       _pairingTargetName = device.deviceName;
       if (widget.relay.connected && device.source == DeviceSource.relay) {
-        widget.relay.pairRequest(toDeviceName: device.deviceName);
+        widget.relay.pairRequest(
+          toDeviceName: device.deviceName,
+          toDeviceId: device.deviceId,
+        );
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
         );
       } else if (hasDirect) {
-        final code =
-            ((DateTime.now().microsecondsSinceEpoch % 900000) + 100000)
-                .toString();
+        final code = _generatePairCode();
         unawaited(_onPairCode(PairCode(code: code)));
         unawaited(() async {
           final peerId = await widget.transfers
@@ -929,7 +990,10 @@ class _ShellState extends State<_Shell> {
           }
         }());
       } else {
-        widget.relay.pairRequest(toDeviceName: device.deviceName);
+        widget.relay.pairRequest(
+          toDeviceName: device.deviceName,
+          toDeviceId: device.deviceId,
+        );
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
         );
@@ -970,6 +1034,19 @@ class _ShellState extends State<_Shell> {
           SnackBar(content: Text('发送失败：${e.message}')),
         );
       }
+    } catch (e) {
+      if (!mounted) return;
+      if (_mode == AppMode.island) {
+        setState(() {
+          _islandStatus = IslandStatus.failure;
+          _islandMessage = '发送失败：$e';
+        });
+        _scheduleIslandReset(const Duration(seconds: 3));
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('发送失败：$e')),
+        );
+      }
     }
   }
 
@@ -1004,7 +1081,8 @@ class _ShellState extends State<_Shell> {
       accept = res == true;
     }
     if (!accept) return false;
-    await Clipboard.setData(ClipboardData(text: text));
+    final copied = await _setClipboardWithRetry(text);
+    if (!copied) return false;
     if (!mounted) return true;
     final preview = text.replaceAll(RegExp(r'\s+'), ' ').trim();
     final short =
@@ -1033,14 +1111,15 @@ class _ShellState extends State<_Shell> {
     _pendingSendOnFileConsumed = null;
     _pairingTargetName = device.deviceName;
     if (widget.relay.connected && device.source == DeviceSource.relay) {
-      widget.relay.pairRequest(toDeviceName: device.deviceName);
+      widget.relay.pairRequest(
+        toDeviceName: device.deviceName,
+        toDeviceId: device.deviceId,
+      );
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
       );
     } else if (hasDirect) {
-      final code =
-          ((DateTime.now().microsecondsSinceEpoch % 900000) + 100000)
-              .toString();
+      final code = _generatePairCode();
       unawaited(_onPairCode(PairCode(code: code)));
       unawaited(() async {
         final peerId = await widget.transfers
@@ -1053,9 +1132,27 @@ class _ShellState extends State<_Shell> {
         }
       }());
     } else {
-      widget.relay.pairRequest(toDeviceName: device.deviceName);
+      widget.relay.pairRequest(
+        toDeviceName: device.deviceName,
+        toDeviceId: device.deviceId,
+      );
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('已发起配对请求，稍等一下会弹出配对码')),
+      );
+    }
+  }
+
+  void _showClipboardFeedback(String message, {bool isError = false}) {
+    if (!mounted) return;
+    if (_mode == AppMode.island) {
+      setState(() {
+        _islandStatus = isError ? IslandStatus.failure : IslandStatus.success;
+        _islandMessage = message;
+      });
+      _scheduleIslandReset(Duration(seconds: isError ? 3 : 2));
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message)),
       );
     }
   }
@@ -1063,14 +1160,14 @@ class _ShellState extends State<_Shell> {
   /// 发送本机剪贴板文本给目标设备。
   Future<void> sendClipboardTo(Device device) async {
     if (!mounted) return;
-    final data = await Clipboard.getData(Clipboard.kTextPlain);
-    final text = data?.text ?? '';
+    final text = await _getClipboardWithRetry();
+    if (!mounted) return;
+    if (text == null) {
+      _showClipboardFeedback('读取本机剪贴板失败，请稍后重试', isError: true);
+      return;
+    }
     if (text.isEmpty) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('本机剪贴板为空（仅支持文本）')),
-        );
-      }
+      _showClipboardFeedback('本机剪贴板为空（仅支持文本）', isError: true);
       return;
     }
     try {
@@ -1078,19 +1175,17 @@ class _ShellState extends State<_Shell> {
           await widget.transfers.sendClipboard(target: device, text: text);
       if (!mounted) return;
       if (tier != null) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('剪贴板已发送给 ${device.deviceName}（${tier.label}）')),
-        );
+        _showClipboardFeedback(
+            '剪贴板已发送给 ${device.deviceName}（${tier.label}）');
       } else {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('发送给 ${device.deviceName} 失败：直连不可达')),
-        );
+        _showClipboardFeedback(
+            '发送给 ${device.deviceName} 失败：通道不可达',
+            isError: true);
       }
     } on TransferException catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('发送剪贴板失败：${e.message}')),
-      );
+      _showClipboardFeedback('发送剪贴板失败：${e.message}', isError: true);
+    } catch (e) {
+      _showClipboardFeedback('发送剪贴板失败：$e', isError: true);
     }
   }
 
@@ -1167,6 +1262,7 @@ class _ShellState extends State<_Shell> {
       onSendClipboard: sendClipboardTo,
       onCollapseToIsland: _switchToIsland,
       onIslandPositionChanged: _setIslandPosition,
+      onBeforeUpdateExit: () => widget.bridge.exitApp(),
     );
   }
 }

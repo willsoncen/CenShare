@@ -87,6 +87,8 @@ void Win32Window::Show() {
 }
 
 void Win32Window::Destroy() {
+  OnDestroy();
+
   if (window_handle_) {
     DestroyWindow(window_handle_);
     window_handle_ = nullptr;
@@ -144,7 +146,7 @@ LRESULT Win32Window::MessageHandler(HWND hwnd, UINT const message,
     }
 
     case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
+      if (LOWORD(wparam) != WA_INACTIVE && child_content_ != nullptr) {
         SetFocus(child_content_);
       }
       return 0;

@@ -34,6 +34,7 @@ class HomePage extends StatefulWidget {
   final void Function(Device device) onSendClipboard;
   final VoidCallback onCollapseToIsland;
   final void Function(IslandPosition position) onIslandPositionChanged;
+  final Future<void> Function()? onBeforeUpdateExit;
 
   const HomePage({
     super.key,
@@ -50,6 +51,7 @@ class HomePage extends StatefulWidget {
     required this.onSendClipboard,
     required this.onCollapseToIsland,
     required this.onIslandPositionChanged,
+    this.onBeforeUpdateExit,
   });
 
   @override
@@ -91,9 +93,6 @@ class _HomePageState extends State<HomePage> {
     _subs.add(widget.discovery.devicesStream.listen((devices) {
       if (!mounted) return;
       setState(() => _devices = devices);
-    }));
-    _subs.add(widget.relay.deviceListStream.listen((devices) {
-      widget.discovery.updateRelayDevices(devices);
     }));
     _relayConnected = widget.relay.connected;
     _subs.add(widget.relay.connectionStream.listen((connected) {
@@ -338,10 +337,7 @@ class _HomePageState extends State<HomePage> {
                           st.authUrl!.isNotEmpty) {
                         return InkWell(
                           borderRadius: BorderRadius.circular(6),
-                          onTap: () => Process.run(
-                            'rundll32',
-                            ['url.dll,FileProtocolHandler', st.authUrl!],
-                          ),
+                          onTap: () => _openSafeAuthUrl(st.authUrl!),
                           child: row,
                         );
                       }
@@ -934,6 +930,8 @@ class _HomePageState extends State<HomePage> {
             decoration: const InputDecoration(labelText: '本机设备名'),
             onSubmitted: (v) async {
               await widget.settings.setDeviceName(v);
+              widget.relay.refreshRegistration();
+              if (!mounted) return;
               setState(() {});
             },
           ),
@@ -947,6 +945,7 @@ class _HomePageState extends State<HomePage> {
             onSubmitted: (v) async {
               await widget.settings.setRelayUrl(relayController.text.trim());
               await widget.relay.connect();
+              if (!mounted) return;
               setState(() {});
             },
           ),
@@ -962,6 +961,7 @@ class _HomePageState extends State<HomePage> {
               await widget.settings.setRelayUrl(relayController.text.trim());
               await widget.settings.setRelayToken(v);
               await widget.relay.connect();
+              if (!mounted) return;
               setState(() {});
             },
           ),
@@ -976,6 +976,7 @@ class _HomePageState extends State<HomePage> {
             value: widget.settings.autoAcceptTrusted,
             onChanged: (v) async {
               await widget.settings.setAutoAcceptTrusted(v);
+              if (!mounted) return;
               setState(() {});
             },
           ),
@@ -1005,6 +1006,7 @@ class _HomePageState extends State<HomePage> {
             value: widget.settings.islandEnabled,
             onChanged: (v) async {
               await widget.settings.setIslandEnabled(v);
+              if (!mounted) return;
               setState(() {});
             },
           ),
@@ -1030,6 +1032,7 @@ class _HomePageState extends State<HomePage> {
                     onChanged: (v) async {
                       await widget.settings.setTailscaleEnabled(v);
                       await widget.tailscale.start();
+                      if (!mounted) return;
                       setState(() {});
                     },
                   ),
@@ -1041,10 +1044,7 @@ class _HomePageState extends State<HomePage> {
                       child: FilledButton.icon(
                         icon: const Icon(Icons.open_in_browser_rounded),
                         label: const Text('打开浏览器授权登录 Tailscale'),
-                        onPressed: () => Process.run(
-                          'rundll32',
-                          ['url.dll,FileProtocolHandler', st.authUrl!],
-                        ),
+                        onPressed: () => _openSafeAuthUrl(st.authUrl!),
                       ),
                     ),
                   TextField(
@@ -1086,7 +1086,7 @@ class _HomePageState extends State<HomePage> {
         ]),
         _settingsCard('手动添加设备（Tailscale 跨网保底）', [
           const Text(
-            '填对方 Tailscale IP（100.x）+ 端口 53317，保存后直接出现在设备列表。',
+            '填对方 Tailscale IP（100.64~127.x.x）+ 端口 53317，保存后直接出现在设备列表。',
             style: TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
           ),
           const SizedBox(height: 10),
@@ -1094,6 +1094,7 @@ class _HomePageState extends State<HomePage> {
             onAdd: (device) async {
               await widget.settings.addManualDevice(device);
               widget.discovery.refreshManualDevices();
+              if (!mounted) return;
               setState(() {});
             },
           ),
@@ -1109,6 +1110,7 @@ class _HomePageState extends State<HomePage> {
                     onPressed: () async {
                       await widget.settings.removeManualDevice(d.deviceId);
                       widget.discovery.refreshManualDevices();
+                      if (!mounted) return;
                       setState(() {});
                     },
                   ),
@@ -1116,7 +1118,7 @@ class _HomePageState extends State<HomePage> {
           ],
         ]),
         _settingsCard('关于与更新', [
-          const _UpdateSection(),
+          _UpdateSection(onBeforeExit: widget.onBeforeUpdateExit),
           const SizedBox(height: 12),
           Text('本机 ID：${widget.settings.deviceId}',
               style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8))),
@@ -1125,6 +1127,19 @@ class _HomePageState extends State<HomePage> {
         ]),
       ],
     );
+  }
+
+  void _openSafeAuthUrl(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null ||
+        (uri.scheme != 'https' && uri.scheme != 'http') ||
+        uri.host.isEmpty) {
+      return;
+    }
+    unawaited(Process.run(
+      'rundll32',
+      ['url.dll,FileProtocolHandler', uri.toString()],
+    ));
   }
 
   static String _formatSize(int bytes) {
@@ -1247,14 +1262,15 @@ class _ManualDeviceFormState extends State<_ManualDeviceForm> {
             final name = _nameController.text.trim();
             final ip = _ipController.text.trim();
             final port = int.tryParse(_portController.text.trim()) ?? 53317;
-            if (name.isEmpty || !ip.startsWith('100.')) {
+            if (name.isEmpty || !isTailscaleIp(ip) || port <= 0 || port > 65535) {
               ScaffoldMessenger.of(context).showSnackBar(
-                const SnackBar(content: Text('请填设备名和 100.x 的 Tailscale IP')),
+                const SnackBar(
+                    content: Text('请填设备名和有效的 Tailscale IP（100.64.0.0/10）')),
               );
               return;
             }
             await widget.onAdd(Device(
-              deviceId: newUuidV4(),
+              deviceId: 'manual-$ip',
               deviceName: name,
               platform: '',
               model: '',
@@ -1275,7 +1291,9 @@ class _ManualDeviceFormState extends State<_ManualDeviceForm> {
 }
 
 class _UpdateSection extends StatefulWidget {
-  const _UpdateSection();
+  final Future<void> Function()? onBeforeExit;
+
+  const _UpdateSection({this.onBeforeExit});
 
   @override
   State<_UpdateSection> createState() => _UpdateSectionState();
@@ -1325,6 +1343,7 @@ class _UpdateSectionState extends State<_UpdateSection> {
         onProgress: (p) {
           if (mounted) setState(() => _progress = p);
         },
+        onBeforeExit: widget.onBeforeExit,
       );
     } catch (e) {
       if (!mounted) return;

@@ -49,20 +49,30 @@ class SettingsActivity : AppCompatActivity() {
         etTsnetAuthKey.setText(registry.tailscaleAuthKey)
         cbAutoAccept.isChecked = registry.autoAcceptTrusted
 
-        val st = app.tsnetBridge.latestStatus
-        tvTsnetStatus.text = "内嵌 Tailscale：${st.label()}"
-        if (st.state == "needs_auth" && !st.authUrl.isNullOrBlank()) {
-            btnTsnetAuth.visibility = View.VISIBLE
-            btnTsnetAuth.setOnClickListener {
-                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(st.authUrl)))
+        val renderTsnet: (cn.cen.censhare.net.TsnetBridge.Status) -> Unit = { st ->
+            tvTsnetStatus.text = "内嵌 Tailscale：${st.label()}"
+            if (st.state == "needs_auth" && !st.authUrl.isNullOrBlank()) {
+                btnTsnetAuth.visibility = View.VISIBLE
+                btnTsnetAuth.setOnClickListener {
+                    startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(st.authUrl)))
+                }
+            } else {
+                btnTsnetAuth.visibility = View.GONE
             }
+        }
+        renderTsnet(app.tsnetBridge.latestStatus)
+        app.tsnetBridge.onStatusChanged = { st ->
+            runOnUiThread { if (!isFinishing && !isDestroyed) renderTsnet(st) }
         }
 
         findViewById<Button>(R.id.btn_save).setOnClickListener {
+            val newRelayWs = etRelayWs.text.toString().trim()
+            val newRelayToken = etRelayToken.text.toString().trim()
+            val relayChanged = registry.relayWsUrl != newRelayWs || registry.relayToken != newRelayToken
             registry.deviceName = etName.text.toString().trim().ifBlank { registry.deviceName }
-            registry.relayWsUrl = etRelayWs.text.toString().trim()
+            registry.relayWsUrl = newRelayWs
             registry.relayHttpUrl = etRelayHttp.text.toString().trim()
-            registry.relayToken = etRelayToken.text.toString().trim()
+            registry.relayToken = newRelayToken
             registry.tailscaleIp = etTailscaleIp.text.toString().trim()
             val newControlUrl = etTsnetControlUrl.text.toString().trim()
             val newAuthKey = etTsnetAuthKey.text.toString().trim()
@@ -74,7 +84,12 @@ class SettingsActivity : AppCompatActivity() {
             registry.tailscaleAuthKey = newAuthKey
             registry.autoAcceptTrusted = cbAutoAccept.isChecked
             if (tsChanged) {
-                app.tsnetBridge.start()
+                Thread { runCatching { app.tsnetBridge.start() } }.start()
+            }
+            if (relayChanged) {
+                if (newRelayWs.isBlank()) app.relayClient.disconnect() else app.relayClient.connect()
+            } else {
+                app.relayClient.refreshAddresses()
             }
             Toast.makeText(this, R.string.settings_saved, Toast.LENGTH_SHORT).show()
             finish()
@@ -140,5 +155,10 @@ class SettingsActivity : AppCompatActivity() {
                 }
             }.start()
         }
+    }
+
+    override fun onDestroy() {
+        app.tsnetBridge.onStatusChanged = null
+        super.onDestroy()
     }
 }

@@ -23,6 +23,8 @@ class RelayClient {
   StreamSubscription? _subscription;
   bool _closed = false;
   int _reconnectDelaySeconds = 5;
+  int _connGen = 0;
+  List<DeviceAddress> _cachedAddresses = const [];
 
   /// 当前 Relay 连接状态。
   bool connected = false;
@@ -48,22 +50,14 @@ class RelayClient {
   Stream<TransferAccept> get acceptStream => _acceptController.stream;
 
   /// 配对结果（pair_result），含对方 deviceId。
-  /// 之前只传 bool，丢了 pairedDeviceId：对方发起配对成功后，
-  /// 本机收到结果却不知道是谁，也就没法记信任、没法提示成功，
-  /// 造成“手机显示配对成功，电脑没反应”。
   final _pairResultController = StreamController<PairResult>.broadcast();
   Stream<PairResult> get pairResultStream => _pairResultController.stream;
 
   /// 本机发起配对后 Relay 回的 6 位码（pair_code），本机展示给对方输入。
-  /// 之前漏了这个处理：pair_code 被当成未知信令忽略，发起方永远看不到码，
-  /// 对方也就没法确认，配对走不下去。
   final _pairCodeController = StreamController<PairCode>.broadcast();
   Stream<PairCode> get pairCodeStream => _pairCodeController.stream;
 
   /// 接收方接受传输后 Relay 发来的一次性 Token（transfer_token），
-  /// 接收方凭它打开 GET /relay/:id/stream 拉块。
-  /// 之前没处理：接收方永远拿不到 Token，中转块只能在内存里排 4 块，
-  /// 之后发送方收到 503，跨网传输卡死，文件也永远到不了接收方。
   final _transferTokenController =
       StreamController<TransferToken>.broadcast();
   Stream<TransferToken> get transferTokenStream =>
@@ -75,24 +69,42 @@ class RelayClient {
 
   RelayClient(this.settings);
 
-  /// 建立连接并注册本机。失败时自动退避重连。
-  /// 中转地址为空（用户还没填）时不连接、不崩溃，只置为离线并按
-  /// 退避重连——用户在设置里填好地址后，重连会读到新地址自动连上
-  ///（设置页保存时也会主动调 connect() 立即重连）。
+  /// 建立连接并注册本机：先清理旧连接，等待握手 ready 后再标记在线，避免假在线闪断。
   Future<void> connect() async {
     if (_closed) return;
+    final myGen = ++_connGen;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    final oldSub = _subscription;
+    final oldCh = _channel;
+    _subscription = null;
+    _channel = null;
+    if (connected) {
+      connected = false;
+      _connectionController.add(false);
+    }
+    unawaited(oldSub?.cancel());
+    unawaited(oldCh?.sink.close());
+
     final url = _relayWsUrl(settings.relayUrl);
     if (url == null) {
-      // 未配置中转地址：不连接，不崩溃。
-      _scheduleReconnect();
+      _deviceListController.add(const []);
       return;
     }
     try {
-      _channel = WebSocketChannel.connect(url);
-      _subscription = _channel!.stream.listen(
+      final channel = WebSocketChannel.connect(url);
+      _channel = channel;
+      await channel.ready.timeout(const Duration(seconds: 8));
+      if (_closed || _connGen != myGen) {
+        unawaited(channel.sink.close());
+        return;
+      }
+      _subscription = channel.stream.listen(
         _onMessage,
-        onError: (_) => _scheduleReconnect(),
-        onDone: () => _scheduleReconnect(),
+        onError: (_) => _onDisconnected(myGen),
+        onDone: () => _onDisconnected(myGen),
         cancelOnError: true,
       );
       connected = true;
@@ -101,16 +113,17 @@ class RelayClient {
       _sendRegister();
       _startHeartbeat();
     } catch (_) {
-      _scheduleReconnect();
+      if (_connGen == myGen) {
+        _scheduleReconnect();
+      }
     }
   }
 
-  /// 把设置里的中转地址转成 WSS 信令地址：
-  /// - 设置里填的 https://host 根地址 → wss://host/ws；
-  /// - 已是 ws(s) 地址（用户在设置里填的 wss://host/ws）则原样用；
-  /// - 地址为空或非法时返回 null，调用方不连接、不崩溃。
-  /// 口令从本地设置读（settings.relayToken），非空时追加
-  /// ?token=<口令>（Uri 负责 URL 编码）；为空时不带。
+  void _onDisconnected(int gen) {
+    if (_closed || _connGen != gen) return;
+    _scheduleReconnect();
+  }
+
   Uri? _relayWsUrl(String raw) {
     final trimmed = raw.trim();
     if (trimmed.isEmpty) return null;
@@ -145,7 +158,7 @@ class RelayClient {
       'model': 'Windows PC',
       'osVersion': 'Windows 11',
       'appVersion': '1.0.0',
-      'addresses': _localAddresses(),
+      'addresses': _cachedAddresses.map((a) => a.toJson()).toList(),
     };
     _send({
       'type': 'register',
@@ -154,32 +167,20 @@ class RelayClient {
     });
   }
 
-  /// 本机地址：局域网 IP（由发现服务注入）+ Tailscale IP（设置里填或自动探测）。
-  /// RelayClient 自身不做网卡枚举，地址由 DiscoveryService 在连接后补发
-  /// register 更新；这里先发空地址列表占位，避免注册帧缺少字段。
-  List<Map<String, dynamic>> _localAddresses() => [];
-
-  /// 发现服务拿到本机地址后调用：重发一次带地址的注册。
+  /// 发现服务拿到本机地址后调用：始终缓存地址，已连接时立刻重发注册。
   void updateAddresses(List<DeviceAddress> addresses) {
+    _cachedAddresses = List.unmodifiable(addresses);
     if (!connected) return;
-    _send({
-      'type': 'register',
-      'device': {
-        'deviceId': settings.deviceId,
-        'deviceName': settings.deviceName,
-        'platform': 'windows',
-        'model': 'Windows PC',
-        'osVersion': 'Windows 11',
-        'appVersion': '1.0.0',
-        'addresses': addresses.map((a) => a.toJson()).toList(),
-      },
-      'timestampMs': DateTime.now().millisecondsSinceEpoch,
-    });
+    _sendRegister();
+  }
+
+  /// 设备名变更后刷新注册。
+  void refreshRegistration() {
+    if (connected) _sendRegister();
   }
 
   void _startHeartbeat() {
     _heartbeatTimer?.cancel();
-    // 协议 §4.2：每 15 秒 ping。
     _heartbeatTimer = Timer.periodic(const Duration(seconds: 15), (_) {
       _send({
         'type': 'ping',
@@ -190,13 +191,17 @@ class RelayClient {
 
   void _scheduleReconnect() {
     if (_closed) return;
-    connected = false;
-    _connectionController.add(false);
+    if (connected) {
+      connected = false;
+      _connectionController.add(false);
+      _deviceListController.add(const []);
+    }
     _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
     _reconnectTimer?.cancel();
+    if (_relayWsUrl(settings.relayUrl) == null) return;
     final delay = Duration(seconds: _reconnectDelaySeconds);
     _reconnectTimer = Timer(delay, connect);
-    // 退避：5s → 10s → 20s → 30s 上限。
     if (_reconnectDelaySeconds < 30) _reconnectDelaySeconds *= 2;
   }
 
@@ -212,7 +217,7 @@ class RelayClient {
         final devices = (msg['devices'] as List? ?? const [])
             .whereType<Map>()
             .map((m) => Device.fromJson(
-                  Map<String, dynamic>.from(m as Map<dynamic, dynamic>),
+                  Map<String, dynamic>.from(m),
                   source: DeviceSource.relay,
                 ))
             .where((d) => d.deviceId != settings.deviceId)
@@ -238,14 +243,12 @@ class RelayClient {
         _transferTokenController.add(TransferToken.fromJson(msg));
         break;
       case 'pong':
-        break; // 心跳回包，无需处理。
+        break;
       case 'registered':
         break;
     }
   }
 
-  /// 请求发送文件（协议 §4.4）。接收方接受后，transfer_accept 经
-  /// acceptStream 回来，TransferManager 再按三层顺序传。
   void requestTransfer({
     required String transferId,
     required String toDeviceId,
@@ -261,7 +264,6 @@ class RelayClient {
     });
   }
 
-  /// 回复对方的传输邀请。
   void replyTransfer({required String transferId, required bool accepted}) {
     _send({
       'type': 'transfer_accept',
@@ -270,7 +272,6 @@ class RelayClient {
     });
   }
 
-  /// 传输完成 / 取消通知（协议 §4.6）。
   void transferDone(
       {required String transferId, required String sha256, bool ok = true}) {
     _send({
@@ -290,16 +291,16 @@ class RelayClient {
     });
   }
 
-  /// 发起配对：发送方出码请求（协议 §4.3）。
-  void pairRequest({required String toDeviceName}) {
+  /// 发起配对：同时携带 toDeviceId（优先精确匹配）与 toDeviceName。
+  void pairRequest({required String toDeviceName, String? toDeviceId}) {
     _send({
       'type': 'pair_request',
       'fromDeviceId': settings.deviceId,
       'toDeviceName': toDeviceName,
+      if (toDeviceId != null && toDeviceId.isNotEmpty) 'toDeviceId': toDeviceId,
     });
   }
 
-  /// 接收方输入 6 位码确认配对。
   void pairConfirm({
     required String fromDeviceId,
     required String toDeviceId,

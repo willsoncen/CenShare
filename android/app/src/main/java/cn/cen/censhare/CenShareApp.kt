@@ -77,6 +77,23 @@ class CenShareApp : Application() {
             }
         }
         history = HistoryStore(this)
+        discovery.transferTokenListener = { transferId, token, relayUrl ->
+            receiverServer.startRelayStream(relayUrl, transferId, token)
+        }
+        receiverServer.onFileReceived = { fileName, fileSize, fromName, tier ->
+            history.add(
+                cn.cen.censhare.model.TransferRecord(
+                    transferId = java.util.UUID.randomUUID().toString(),
+                    fileName = fileName,
+                    fileSize = fileSize,
+                    peerName = fromName,
+                    direction = "receive",
+                    tier = tier,
+                    ok = true,
+                ),
+            )
+            cn.cen.censhare.util.NotificationHelper.showFileReceived(this, fileName)
+        }
         Thread {
             runCatching { Thread.sleep(500) }
             runCatching { tsnetBridge.start() }

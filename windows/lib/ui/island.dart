@@ -94,6 +94,8 @@ class IslandViewState extends State<IslandView> {
   @override
   void didUpdateWidget(covariant IslandView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final activeIds = widget.sendableDevices.map((d) => d.deviceId).toSet();
+    _deviceKeys.removeWhere((id, _) => !activeIds.contains(id));
     if (widget.dragPosition != oldWidget.dragPosition) {
       _updateDragTarget(widget.dragPosition);
     }
@@ -646,7 +648,14 @@ class IslandViewState extends State<IslandView> {
                 ),
               InkWell(
                 onTap: canSend
-                    ? () => unawaited(widget.onHoverSend(device))
+                    ? () {
+                        _hoverTimer?.cancel();
+                        _hoverTimer = null;
+                        if (_hoveredDeviceId != null) {
+                          setState(() => _hoveredDeviceId = null);
+                        }
+                        unawaited(widget.onHoverSend(device));
+                      }
                     : null,
                 child: Padding(
                   padding:
@@ -772,7 +781,10 @@ class IslandViewState extends State<IslandView> {
 
   static String _fileLabel(File file) {
     final name = file.path.split(Platform.pathSeparator).last;
-    final size = file.existsSync() ? file.lengthSync() : 0;
+    int size = 0;
+    try {
+      if (file.existsSync()) size = file.lengthSync();
+    } catch (_) {}
     return '$name · ${formatFileSize(size)}';
   }
 

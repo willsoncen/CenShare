@@ -67,12 +67,16 @@ class HistoryEntry {
 
 class HistoryService {
   final File _file;
+  Future<void> _writeQueue = Future.value();
 
   HistoryService(this._file);
 
   static Future<HistoryService> load() async {
-    final dir = Directory(
-        '${Platform.environment['USERPROFILE'] ?? r'C:\Users\Public'}\\AppData\\Local\\CenShare');
+    final localAppData = Platform.environment['LOCALAPPDATA'];
+    final baseDir = (localAppData != null && localAppData.isNotEmpty)
+        ? localAppData
+        : '${Platform.environment['USERPROFILE'] ?? r'C:\Users\Public'}\\AppData\\Local';
+    final dir = Directory('$baseDir\\CenShare');
     await dir.create(recursive: true);
     return HistoryService(File('${dir.path}\\history.json'));
   }
@@ -83,8 +87,7 @@ class HistoryService {
       final list = jsonDecode(await _file.readAsString()) as List;
       return list
           .whereType<Map>()
-          .map((m) => HistoryEntry.fromJson(
-              Map<String, dynamic>.from(m as Map<dynamic, dynamic>)))
+          .map((m) => HistoryEntry.fromJson(Map<String, dynamic>.from(m)))
           .toList()
         ..sort((a, b) => b.time.compareTo(a.time));
     } catch (_) {
@@ -92,11 +95,15 @@ class HistoryService {
     }
   }
 
-  Future<void> add(HistoryEntry entry) async {
-    final all = await readAll()..insert(0, entry);
-    // 只保留最近 200 条。
-    final trimmed = all.take(200).toList();
-    await _file.writeAsString(
-        jsonEncode(trimmed.map((e) => e.toJson()).toList()));
+  Future<void> add(HistoryEntry entry) {
+    final next = _writeQueue.then((_) async {
+      final all = await readAll()..insert(0, entry);
+      // 只保留最近 200 条。
+      final trimmed = all.take(200).toList();
+      await _file.writeAsString(
+          jsonEncode(trimmed.map((e) => e.toJson()).toList()));
+    });
+    _writeQueue = next.catchError((_) {});
+    return next;
   }
 }

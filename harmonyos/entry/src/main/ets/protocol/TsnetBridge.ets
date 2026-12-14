@@ -65,6 +65,9 @@ export class TsnetBridge {
     this.inForeground = fg;
     if (fg) {
       if (this.latestStatus.state !== 'stopped') {
+        this.pushInterfaces().catch(() => {
+          // ignore
+        });
         this.pollOnce();
         this.schedulePolling(this.latestStatus.state === 'connected' ? 10000 : 1500);
       }
@@ -144,7 +147,7 @@ export class TsnetBridge {
     this.emit();
   }
 
-  private async pushInterfaces(): Promise<void> {
+  async pushInterfaces(): Promise<void> {
     const ifaces: OhosIface[] = [
       {
         name: 'lo',

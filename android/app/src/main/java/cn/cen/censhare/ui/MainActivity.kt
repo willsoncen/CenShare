@@ -35,6 +35,8 @@ import cn.cen.censhare.model.TransferTier
 import cn.cen.censhare.net.Pairing
 import cn.cen.censhare.service.ReceiverService
 import cn.cen.censhare.util.NotificationHelper
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -59,11 +61,45 @@ class MainActivity : AppCompatActivity() {
     private var pairCodeDialog: AlertDialog? = null
     /** 点未配对设备后记下的待发送设备：配对成功后自动打开文件选择器 */
     private var pendingPairDevice: Device? = null
+    private val pendingSendMeta = java.util.concurrent.ConcurrentHashMap<String, Pair<FileMeta, Device>>()
+    private val uiScope = kotlinx.coroutines.CoroutineScope(
+        kotlinx.coroutines.Dispatchers.Main + kotlinx.coroutines.SupervisorJob(),
+    )
+    private val transferListener = object : cn.cen.censhare.net.TransferManager.Listener {
+        override fun onProgress(transferId: String, sentBytes: Long, totalBytes: Long, tier: TransferTier) {}
+        override fun onDone(transferId: String, tier: TransferTier, ok: Boolean, error: String?) {
+            val pair = pendingSendMeta.remove(transferId) ?: return
+            val (file, target) = pair
+            runOnUiThread {
+                app.history.add(
+                    TransferRecord(
+                        transferId = transferId,
+                        fileName = file.fileName,
+                        fileSize = file.fileSize,
+                        peerName = target.deviceName,
+                        direction = "send",
+                        tier = tier,
+                        ok = ok,
+                        error = error,
+                    ),
+                )
+                if (!isFinishing && !isDestroyed) {
+                    refreshHistory()
+                    Toast.makeText(
+                        this@MainActivity,
+                        if (ok) "发送完成（${tier.label}）" else "发送失败：${error ?: "未知错误"}",
+                        Toast.LENGTH_LONG,
+                    ).show()
+                }
+            }
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         app = application as CenShareApp
+        app.transferManager.addListener(transferListener)
 
         val crashFile = java.io.File(filesDir, "last-crash.txt")
         if (crashFile.exists()) {
@@ -93,8 +129,6 @@ class MainActivity : AppCompatActivity() {
             val device = deviceAdapter.getItem(position)
             onDeviceClicked(device)
         }
-        // 长按设备：取消配对。之前没有删除入口，配对状态记下就清不掉，
-        // 一边已配对、一边没记上时就再也进不了配对流程。
         lvDevices.setOnItemLongClickListener { _, _, position, _ ->
             val device = deviceAdapter.getItem(position)
             if (Pairing.isPaired(app.registry, device)) {
@@ -104,18 +138,16 @@ class MainActivity : AppCompatActivity() {
                     .setPositiveButton("取消配对") { _, _ ->
                         app.registry.removePaired(device.deviceId)
                         app.discovery.refreshPairing()
-                        Thread {
-                            val synced = kotlinx.coroutines.runBlocking {
-                                app.transferManager.sendUnpair(device)
-                            }
-                            runOnUiThread {
+                        uiScope.launch {
+                            val synced = app.transferManager.sendUnpair(device)
+                            if (!isFinishing && !isDestroyed) {
                                 Toast.makeText(
-                                    this,
+                                    this@MainActivity,
                                     if (synced) "已与 ${device.deviceName} 同步取消配对" else "已取消配对（对方离线，下次可重新配对）",
                                     Toast.LENGTH_SHORT,
                                 ).show()
                             }
-                        }.start()
+                        }
                     }
                     .setNegativeButton("保留", null)
                     .show()
@@ -146,6 +178,7 @@ class MainActivity : AppCompatActivity() {
         app.discovery.listener = object : cn.cen.censhare.net.Discovery.Listener {
             override fun onDevicesChanged(devices: List<Device>) {
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     deviceAdapter.update(devices)
                     findViewById<TextView>(R.id.tv_empty_devices).visibility =
                         if (devices.isEmpty()) View.VISIBLE else View.GONE
@@ -161,8 +194,6 @@ class MainActivity : AppCompatActivity() {
         app.discovery.pairCodeListener = { code ->
             runOnUiThread { onPairCode(code) }
         }
-        // 中转接收：Relay 在接收方接受邀请后发 transfer_token，
-        // 凭 Token 打开下载流拉块。之前没接这条流，中转文件永远到不了本机。
         app.discovery.transferTokenListener = { transferId, token, relayUrl ->
             app.receiverServer.startRelayStream(relayUrl, transferId, token)
         }
@@ -171,32 +202,35 @@ class MainActivity : AppCompatActivity() {
         }
         app.discovery.relayConnectedListener = { connected ->
             relayConnected = connected
-            runOnUiThread { updateRelayStatus() }
+            runOnUiThread { if (!isFinishing && !isDestroyed) updateRelayStatus() }
         }
 
         // 接收完成回调
-        app.receiverServer.onFileReceived = { fileName, fileSize, fromName ->
+        app.receiverServer.onFileReceived = { fileName, fileSize, fromName, tier ->
+            app.history.add(
+                TransferRecord(
+                    transferId = UUID.randomUUID().toString(),
+                    fileName = fileName,
+                    fileSize = fileSize,
+                    peerName = fromName,
+                    direction = "receive",
+                    tier = tier,
+                    ok = true,
+                ),
+            )
+            NotificationHelper.showFileReceived(applicationContext, fileName)
             runOnUiThread {
-                app.history.add(
-                    TransferRecord(
-                        transferId = UUID.randomUUID().toString(),
-                        fileName = fileName,
-                        fileSize = fileSize,
-                        peerName = fromName,
-                        direction = "receive",
-                        tier = TransferTier.UNKNOWN,
-                        ok = true,
-                    ),
-                )
-                refreshHistory()
-                Toast.makeText(this, getString(R.string.receive_done, fileName), Toast.LENGTH_LONG).show()
-                // 后台收完也要让用户看到，不只靠 Toast
-                NotificationHelper.showFileReceived(this, fileName)
+                if (!isFinishing && !isDestroyed) {
+                    refreshHistory()
+                    Toast.makeText(this, getString(R.string.receive_done, fileName), Toast.LENGTH_LONG).show()
+                }
             }
         }
         app.receiverServer.onReceiveFailed = { _, reason ->
             runOnUiThread {
-                Toast.makeText(this, getString(R.string.receive_failed, reason), Toast.LENGTH_LONG).show()
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this, getString(R.string.receive_failed, reason), Toast.LENGTH_LONG).show()
+                }
             }
         }
         app.receiverServer.onDirectOffer = { _, fromDeviceId, fromDeviceName, file, respond ->
@@ -204,27 +238,28 @@ class MainActivity : AppCompatActivity() {
                 respond(true)
             } else {
                 runOnUiThread {
-                    if (!activityResumed || isFinishing) {
+                    if (!activityResumed || isFinishing || isDestroyed) {
                         respond(false)
                     } else {
                         val sizeText = Formatter.formatShortFileSize(this, file.fileSize)
-                        AlertDialog.Builder(this)
+                        val dlg = AlertDialog.Builder(this)
                             .setTitle(R.string.receive_offer_title)
                             .setMessage(getString(R.string.receive_offer_message, fromDeviceName, file.fileName, sizeText))
                             .setPositiveButton(R.string.receive) { _, _ -> respond(true) }
                             .setNegativeButton(R.string.reject) { _, _ -> respond(false) }
                             .setCancelable(false)
                             .show()
+                        window.decorView.postDelayed({ if (dlg.isShowing) dlg.dismiss() }, 60_000L)
                     }
                 }
             }
         }
         app.receiverServer.onDirectPair = { fromDeviceId, fromDeviceName, code, respond ->
             runOnUiThread {
-                if (!activityResumed || isFinishing) {
+                if (!activityResumed || isFinishing || isDestroyed) {
                     respond(false)
                 } else {
-                    AlertDialog.Builder(this)
+                    val dlg = AlertDialog.Builder(this)
                         .setTitle(R.string.pair_offer_title)
                         .setMessage(getString(R.string.pair_offer_message, fromDeviceName, code))
                         .setPositiveButton(R.string.pair_confirm) { _, _ ->
@@ -236,6 +271,7 @@ class MainActivity : AppCompatActivity() {
                         .setNegativeButton("取消") { _, _ -> respond(false) }
                         .setCancelable(false)
                         .show()
+                    window.decorView.postDelayed({ if (dlg.isShowing) dlg.dismiss() }, 60_000L)
                 }
             }
         }
@@ -245,7 +281,7 @@ class MainActivity : AppCompatActivity() {
                 app.applyClipboardText(fromDeviceName, text)
                 respond(true)
                 runOnUiThread {
-                    if (activityResumed && !isFinishing) {
+                    if (activityResumed && !isFinishing && !isDestroyed) {
                         val preview = text.replace(Regex("\\s+"), " ").trim().let {
                             if (it.length > 24) it.take(24) + "…" else it
                         }
@@ -254,11 +290,11 @@ class MainActivity : AppCompatActivity() {
                 }
             } else {
                 runOnUiThread {
-                    if (!activityResumed || isFinishing) {
+                    if (!activityResumed || isFinishing || isDestroyed) {
                         respond(false)
                     } else {
                         val preview = if (text.length > 200) text.take(200) + "…" else text
-                        AlertDialog.Builder(this)
+                        val dlg = AlertDialog.Builder(this)
                             .setTitle("$fromDeviceName 发来剪贴板")
                             .setMessage(preview)
                             .setPositiveButton("复制") { _, _ ->
@@ -268,6 +304,7 @@ class MainActivity : AppCompatActivity() {
                             .setNegativeButton("忽略") { _, _ -> respond(false) }
                             .setCancelable(false)
                             .show()
+                        window.decorView.postDelayed({ if (dlg.isShowing) dlg.dismiss() }, 60_000L)
                     }
                 }
             }
@@ -276,12 +313,12 @@ class MainActivity : AppCompatActivity() {
         app.receiverServer.onUnpairReceived = { _, fromDeviceName ->
             runOnUiThread {
                 app.discovery.refreshPairing()
-                Toast.makeText(this, "$fromDeviceName 已取消与本机的配对", Toast.LENGTH_SHORT).show()
+                if (!isFinishing && !isDestroyed) {
+                    Toast.makeText(this, "$fromDeviceName 已取消与本机的配对", Toast.LENGTH_SHORT).show()
+                }
             }
         }
 
-        // 启动前台接收服务 + 发现（Android 8+ 要求服务 5 秒内调 startForeground，
-        // 用 startForegroundService 启动，普通 startService 在后台会被系统拒绝）
         ContextCompat.startForegroundService(this, Intent(this, ReceiverService::class.java))
         app.discovery.start()
     }
@@ -290,12 +327,13 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         activityResumed = true
         app.discovery.setForeground(true)
+        app.tsnetBridge.onStatusChanged = {
+            runOnUiThread { if (!isFinishing && !isDestroyed) updateRelayStatus() }
+        }
         if (app.pendingClipboardApply && app.lastClipboardText.isNotEmpty()) {
             app.pendingClipboardApply = false
             writeToSystemClipboard(app.lastClipboardFrom, app.lastClipboardText)
         }
-        // 从 ShareActivity 返回时发现可能已被停掉，这里补启动（已在跑时 start() 直接返回）
-        // 顺带恢复配对回调：ShareActivity 会改写 pairCode/pairResult 监听，回来要指回本页
         app.discovery.pairCodeListener = { code ->
             runOnUiThread { onPairCode(code) }
         }
@@ -311,6 +349,7 @@ class MainActivity : AppCompatActivity() {
         app.discovery.listener = object : cn.cen.censhare.net.Discovery.Listener {
             override fun onDevicesChanged(devices: List<Device>) {
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     deviceAdapter.update(devices)
                     findViewById<TextView>(R.id.tv_empty_devices).visibility =
                         if (devices.isEmpty()) View.VISIBLE else View.GONE
@@ -330,23 +369,19 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         activityResumed = false
+        app.tsnetBridge.onStatusChanged = null
         app.discovery.setForeground(false)
         super.onPause()
     }
 
     override fun onDestroy() {
-        // 注意：这里不要停 Discovery。Discovery 是 Application 单例，
-        // 生命周期跟前台服务（ReceiverService）走，不是跟 Activity 走。
-        // 以前这里调 discovery.stop()，用户从最近任务划掉应用后中转就断了，
-        // 前台服务保活了进程也没用，跨网文件还是收不到。
-        // 停中转由 ReceiverService.onDestroy 负责（用户点通知上的“停止”时）。
+        app.transferManager.removeListener(transferListener)
+        uiScope.cancel()
+        pairCodeDialog?.dismiss()
+        pairCodeDialog = null
         super.onDestroy()
     }
 
-    /** 点设备：未配对先配对；已配对则打开系统文件选择器发文件。
-     * 发起方只负责展示配对码（Relay 回 pair_code 后弹大字码），
-     * 不再打开输入码的 PairingActivity——之前发起方也进输入页，
-     * 两边都等对方先出码，配对就卡住了。 */
     private fun onDeviceClicked(device: Device) {
         val hasDirect = device.addresses.any {
             it.kind == cn.cen.censhare.model.AddressKind.LAN ||
@@ -364,14 +399,12 @@ class MainActivity : AppCompatActivity() {
                     } else if (hasDirect) {
                         val code = ((100000..999999).random()).toString()
                         onPairCode(code)
-                        Thread {
-                            val peerId = kotlinx.coroutines.runBlocking {
-                                app.transferManager.sendDirectPair(device, code)
-                            }
-                            runOnUiThread {
+                        uiScope.launch {
+                            val peerId = app.transferManager.sendDirectPair(device, code)
+                            if (!isFinishing && !isDestroyed) {
                                 onPairResult(peerId != null, peerId)
                             }
-                        }.start()
+                        }
                     } else {
                         Pairing.requestPair(app.relayClient, device)
                         Toast.makeText(this, R.string.pair_request_sent, Toast.LENGTH_LONG).show()
@@ -384,7 +417,6 @@ class MainActivity : AppCompatActivity() {
         openFilePicker(device)
     }
 
-    /** 打开系统文件选择器发文件（不复制、不压缩） */
     private fun openFilePicker(device: Device) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -394,14 +426,14 @@ class MainActivity : AppCompatActivity() {
         pickFileLauncher.launch(intent)
     }
 
-    /** 配对结果：成功且是刚才点的那台设备，就自动打开文件选择器发文件，
-     * 不用用户再点一次设备；同时关掉配对码弹窗。失败或与待发送设备无关时，
-     * 只清掉待发送记录，不自动弹选择器。 */
     private fun onPairResult(ok: Boolean, pairedDeviceId: String?) {
+        pairCodeDialog?.dismiss()
+        pairCodeDialog = null
         if (ok && !pairedDeviceId.isNullOrBlank()) {
             app.registry.markPaired(pairedDeviceId)
             app.discovery.refreshPairing()
         }
+        if (isFinishing || isDestroyed) return
         Toast.makeText(
             this,
             if (ok) R.string.pair_success else R.string.pair_failed,
@@ -411,8 +443,6 @@ class MainActivity : AppCompatActivity() {
         pendingPairDevice = null
         if (!ok || pending == null) return
         if (pairedDeviceId == null || pairedDeviceId == pending.deviceId) {
-            pairCodeDialog?.dismiss()
-            pairCodeDialog = null
             openFilePicker(pending)
         }
     }
@@ -439,18 +469,16 @@ class MainActivity : AppCompatActivity() {
             return
         }
         Toast.makeText(this, "正在发送剪贴板给 ${target.deviceName}…", Toast.LENGTH_SHORT).show()
-        Thread {
-            val (tier, err) = kotlinx.coroutines.runBlocking {
-                app.transferManager.sendClipboard(target, text)
-            }
-            runOnUiThread {
+        uiScope.launch {
+            val (tier, err) = app.transferManager.sendClipboard(target, text)
+            if (!isFinishing && !isDestroyed) {
                 if (tier != null) {
-                    Toast.makeText(this, "剪贴板已发给 ${target.deviceName}（${tier.label}）", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "剪贴板已发给 ${target.deviceName}（${tier.label}）", Toast.LENGTH_SHORT).show()
                 } else {
-                    Toast.makeText(this, "发送剪贴板失败：${err ?: "未知错误"}", Toast.LENGTH_LONG).show()
+                    Toast.makeText(this@MainActivity, "发送剪贴板失败：${err ?: "未知错误"}", Toast.LENGTH_LONG).show()
                 }
             }
-        }.start()
+        }
     }
 
     private var pendingSendTarget: Device? = null
@@ -466,65 +494,48 @@ class MainActivity : AppCompatActivity() {
         pendingSendTarget = null
     }
 
-    /** 应用内发送：有直连地址优先直连（LAN/Tailscale），仅中转设备走 Relay request_transfer */
+    /** 应用内发送：在 IO 线程算 SHA-256 避免大文件 ANR，使用前台服务保活 */
     private fun sendFile(uri: Uri, target: Device) {
-        val file = app.transferManager.prepareFile(uri)
-        if (file == null) {
-            Toast.makeText(this, "无法读取该文件", Toast.LENGTH_SHORT).show()
-            return
-        }
-        // 启动前台服务保活
-        startService(Intent(this, cn.cen.censhare.service.TransferService::class.java))
-        app.transferManager.listener = object : cn.cen.censhare.net.TransferManager.Listener {
-            override fun onProgress(transferId: String, sentBytes: Long, totalBytes: Long, tier: TransferTier) {}
-            override fun onDone(transferId: String, tier: TransferTier, ok: Boolean, error: String?) {
-                runOnUiThread {
-                    app.history.add(
-                        TransferRecord(
-                            transferId = transferId,
-                            fileName = file.fileName,
-                            fileSize = file.fileSize,
-                            peerName = target.deviceName,
-                            direction = "send",
-                            tier = tier,
-                            ok = ok,
-                            error = error,
-                        ),
-                    )
-                    refreshHistory()
-                    Toast.makeText(
-                        this@MainActivity,
-                        if (ok) "发送完成（${tier.label}）" else "发送失败：${error ?: "未知错误"}",
-                        Toast.LENGTH_LONG,
-                    ).show()
+        Toast.makeText(this, "正在准备文件…", Toast.LENGTH_SHORT).show()
+        uiScope.launch {
+            val file = app.transferManager.prepareFileAsync(uri)
+            if (isFinishing || isDestroyed) return@launch
+            if (file == null) {
+                Toast.makeText(this@MainActivity, "无法读取该文件", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            pendingSendMeta[file.transferId] = file to target
+            ContextCompat.startForegroundService(
+                this@MainActivity,
+                Intent(this@MainActivity, cn.cen.censhare.service.TransferService::class.java),
+            )
+            val hasDirect = target.addresses.any {
+                it.kind == AddressKind.LAN || it.kind == AddressKind.TAILSCALE
+            }
+            if (!app.relayClient.isConnected || (hasDirect && target.source != DiscoverySource.RELAY)) {
+                app.transferManager.sendDirect(uri, target, file)
+                Toast.makeText(this@MainActivity, "正在直连发送…", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            app.discovery.transferAcceptListener = { transferId, accepted, token, relayUrl ->
+                if (transferId == file.transferId) {
+                    if (accepted && token != null) {
+                        app.transferManager.sendWithToken(uri, target, file, token, relayUrl)
+                    } else {
+                        pendingSendMeta.remove(file.transferId)
+                        runOnUiThread {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(this@MainActivity, R.string.share_rejected, Toast.LENGTH_SHORT).show()
+                            }
+                        }
+                    }
                 }
             }
+            app.relayClient.requestTransfer(target.deviceId, file)
+            Toast.makeText(this@MainActivity, R.string.share_wait_accept, Toast.LENGTH_SHORT).show()
         }
-        val hasDirect = target.addresses.any {
-            it.kind == AddressKind.LAN || it.kind == AddressKind.TAILSCALE
-        }
-        if (!app.relayClient.isConnected || (hasDirect && target.source != DiscoverySource.RELAY)) {
-            app.transferManager.sendDirect(uri, target, file)
-            Toast.makeText(this, "正在直连发送…", Toast.LENGTH_SHORT).show()
-            return
-        }
-        app.discovery.transferAcceptListener = { transferId, accepted, token, relayUrl ->
-            if (transferId == file.transferId) {
-                if (accepted && token != null) {
-                    app.transferManager.sendWithToken(uri, target, file, token, relayUrl)
-                } else {
-                    Toast.makeText(this, R.string.share_rejected, Toast.LENGTH_SHORT).show()
-                }
-            }
-        }
-        app.relayClient.requestTransfer(target.deviceId, file)
-        Toast.makeText(this, R.string.share_wait_accept, Toast.LENGTH_SHORT).show()
     }
 
-    /** 收到传输邀请：默认弹窗确认；信任设备自动接收开启且已配对时直接接受。
-     * 对话框只有 App 在前台时才看得到，所以同时发一条带“接受”/“拒绝”
-     * 的通知，锁屏/后台也能接；后台时不弹对话框（已停掉的 Activity
-     * 弹不出，还可能崩）。 */
     private fun onTransferOffer(transferId: String, from: Device, file: FileMeta) {
         if (app.registry.autoAcceptTrusted && Pairing.isPaired(app.registry, from)) {
             acceptOffer(transferId, from, file)
@@ -540,7 +551,7 @@ class MainActivity : AppCompatActivity() {
             sha256 = file.sha256,
             chunkCount = file.chunkCount,
         )
-        if (!activityResumed) return
+        if (!activityResumed || isFinishing || isDestroyed) return
         val sizeText = Formatter.formatShortFileSize(this, file.fileSize)
         AlertDialog.Builder(this)
             .setTitle(R.string.receive_offer_title)
@@ -554,12 +565,7 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /** 点“接收”：把本次传输登记到接收服务，再回 Relay 接受。
-     *  Token 说明：协议里 Token 只在 transfer_accept 回包中发给发送方，
-     *  接收方拿不到。ReceiverServer 因此按 transferId 登记（空 token 时
-     *  只校验 transferId，见 ReceiverServer 注释）。 */
     private fun acceptOffer(transferId: String, from: Device, file: FileMeta) {
-        // 邀请通知（如果发过）随接受一起取消
         NotificationHelper.cancelOfferNotification(this, transferId)
         app.receiverServer.registerPendingTransfer(
             transferId = transferId,
@@ -567,16 +573,16 @@ class MainActivity : AppCompatActivity() {
             fileSize = file.fileSize,
             sha256 = file.sha256,
             chunkCount = file.chunkCount,
-            token = "", // Token 由 Relay 下发给发送方；接收方按 transferId 登记（见上）
+            token = "",
             fromDeviceName = from.deviceName,
+            mimeType = file.mimeType,
         )
         app.relayClient.respondTransfer(transferId, true)
     }
 
-    /** 本机发起配对后 Relay 回的 6 位码：大字展示，让对方核对后点确认。
-     * 之前 pair_code 被忽略，发起方看不到码，配对走不下去。 */
     private fun onPairCode(code: String) {
-        if (code.isBlank()) return
+        if (code.isBlank() || !activityResumed || isFinishing || isDestroyed) return
+        pairCodeDialog?.dismiss()
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
@@ -594,7 +600,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 24, 0, 8)
         }
         val tip = TextView(this).apply {
-            text = "配对码 10 分钟内有效。对方确认后，这个窗口可以关掉。"
+            text = "配对码 10 分钟内有效。对方确认后，这个窗口会自动关闭。"
             textSize = 14f
             gravity = Gravity.CENTER
         }
@@ -609,10 +615,8 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    /** 收到配对邀请：显示 6 位码，核对对方屏幕上的码一致就一键确认。
-     * 之前只有“知道了”，接收方没法确认，只能去输入页手动输码，
-     * 而发起方又不展示码，两边就卡住了。 */
     private fun onPairOffer(from: Device, code: String) {
+        if (!activityResumed || isFinishing || isDestroyed) return
         AlertDialog.Builder(this)
             .setTitle(R.string.pair_offer_title)
             .setMessage(getString(R.string.pair_offer_message, from.deviceName, code))

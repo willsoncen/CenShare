@@ -88,6 +88,10 @@ HRESULT STDMETHODCALLTYPE IslandDropTarget::DragEnter(IDataObject* data_object,
   if (effect == nullptr) {
     return E_INVALIDARG;
   }
+  if (bridge_ == nullptr) {
+    *effect = DROPEFFECT_NONE;
+    return S_OK;
+  }
   can_drop_ = HasFiles(data_object);
   if (can_drop_) {
     *effect = DROPEFFECT_COPY;
@@ -103,6 +107,10 @@ HRESULT STDMETHODCALLTYPE IslandDropTarget::DragOver(DWORD, POINTL pt,
   if (effect == nullptr) {
     return E_INVALIDARG;
   }
+  if (bridge_ == nullptr) {
+    *effect = DROPEFFECT_NONE;
+    return S_OK;
+  }
   *effect = can_drop_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
   if (can_drop_) {
     double x = 0;
@@ -115,7 +123,9 @@ HRESULT STDMETHODCALLTYPE IslandDropTarget::DragOver(DWORD, POINTL pt,
 
 HRESULT STDMETHODCALLTYPE IslandDropTarget::DragLeave() {
   can_drop_ = false;
-  bridge_->OnDragLeave();
+  if (bridge_ != nullptr) {
+    bridge_->OnDragLeave();
+  }
   return S_OK;
 }
 
@@ -126,6 +136,10 @@ HRESULT STDMETHODCALLTYPE IslandDropTarget::Drop(IDataObject* data_object,
     return E_INVALIDARG;
   }
   can_drop_ = false;
+  if (bridge_ == nullptr) {
+    *effect = DROPEFFECT_NONE;
+    return S_OK;
+  }
   std::vector<std::string> paths = ExtractPaths(data_object);
   if (paths.empty()) {
     *effect = DROPEFFECT_NONE;
@@ -165,6 +179,7 @@ IslandBridge::IslandBridge(HWND window, HWND drop_hwnd,
     LogNative(buf);
     // Drag-and-drop unavailable: the island still works as a clickable
     // pill (opens the full window); dropping files just won't expand it.
+    drop_target_->Detach();
     drop_target_->Release();
     drop_target_ = nullptr;
   } else {
@@ -186,6 +201,7 @@ IslandBridge::IslandBridge(HWND window, HWND drop_hwnd,
 IslandBridge::~IslandBridge() {
   KillTimer(window_, kProximityTimerId);
   if (drop_target_ != nullptr) {
+    drop_target_->Detach();
     if (window_ != drop_hwnd_) {
       RevokeDragDrop(window_);
     }
@@ -205,6 +221,13 @@ void IslandBridge::ReapplyMode() {
 
 void IslandBridge::OnTimer(UINT_PTR timer_id) {
   if (timer_id != kProximityTimerId || !island_mode_ || ole_drag_active_) {
+    return;
+  }
+  if (!IsWindowVisible(window_)) {
+    if (proximity_expanded_) {
+      proximity_expanded_ = false;
+      Invoke("onDragLeave", flutter::EncodableValue());
+    }
     return;
   }
   const bool left_down = (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
@@ -227,7 +250,9 @@ void IslandBridge::OnTimer(UINT_PTR timer_id) {
   if (!GetWindowRect(window_, &win_rect)) {
     return;
   }
-  const int margin = static_cast<int>(100.0 * DpiScale(window_));
+  // Keep a tight proximity halo (24dp) around the pill so unrelated window/tab
+  // drags near the top of the screen do not accidentally expand the island.
+  const int margin = static_cast<int>(24.0 * DpiScale(window_));
   RECT zone = {
       win_rect.left - margin,
       win_rect.top - margin,
@@ -329,6 +354,12 @@ void IslandBridge::HandleMethodCall(
     GetIntArg(map, "cornerRadius", &corner_radius);
     SetIslandGeometry(position, width, height, corner_radius);
     result->Success(flutter::EncodableValue(true));
+  } else if (method == "showWindow") {
+    PostMessageW(window_, kAppMsgRestore, 0, 0);
+    result->Success(flutter::EncodableValue(true));
+  } else if (method == "exitApp") {
+    PostMessageW(window_, kAppMsgExit, 0, 0);
+    result->Success(flutter::EncodableValue(true));
   } else {
     result->NotImplemented();
   }
@@ -343,7 +374,7 @@ void IslandBridge::SetIslandMode(const std::string& position, int width,
   corner_radius_ = corner_radius;
   ApplyWindowStyles(true);
   ApplyIslandGeometry();
-  ShowWindow(window_, SW_SHOW);
+  ShowWindow(window_, SW_SHOWNOACTIVATE);
 }
 
 void IslandBridge::NotifyTrayAction(const std::string& action) {
@@ -369,7 +400,7 @@ void IslandBridge::SetFullMode(int width, int height) {
   const int y = work.top + (work.bottom - work.top - h) / 2;
   SetWindowPos(window_, HWND_NOTOPMOST, x, y, w, h,
                SWP_SHOWWINDOW | SWP_FRAMECHANGED);
-  ShowWindow(window_, SW_SHOW);
+  ShowWindow(window_, IsIconic(window_) ? SW_RESTORE : SW_SHOW);
   SetForegroundWindow(window_);
 }
 
@@ -419,27 +450,29 @@ void IslandBridge::ApplyIslandGeometry() {
   HRGN region =
       CreateRoundRectRgn(0, 0, w + 1, h + 1, radius * 2, radius * 2);
   if (region != nullptr) {
-    // SetWindowRgn takes ownership of the region.
-    SetWindowRgn(window_, region, TRUE);
+    // SetWindowRgn takes ownership of the region on success; delete on failure.
+    if (SetWindowRgn(window_, region, TRUE) == 0) {
+      DeleteObject(region);
+    }
   }
   SetWindowPos(window_, HWND_TOPMOST, x, y, w, h,
-               SWP_SHOWWINDOW | SWP_FRAMECHANGED);
+               SWP_SHOWWINDOW | SWP_FRAMECHANGED | SWP_NOACTIVATE);
 }
 
 void IslandBridge::ApplyWindowStyles(bool island) {
   LONG_PTR style = GetWindowLongPtr(window_, GWL_STYLE);
   LONG_PTR ex_style = GetWindowLongPtr(window_, GWL_EXSTYLE);
   if (island) {
-    // Borderless pill: no caption/frame, topmost, no taskbar button.
+    // Borderless pill: no caption/frame, topmost, no taskbar button, no focus theft.
     style = (style & ~static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW)) |
             static_cast<LONG_PTR>(WS_POPUP | WS_VISIBLE);
-    ex_style = (ex_style | WS_EX_TOOLWINDOW) &
+    ex_style = (ex_style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) &
                ~static_cast<LONG_PTR>(WS_EX_APPWINDOW);
   } else {
     // Normal window: restore the frame, show a taskbar button.
     style = (style & ~static_cast<LONG_PTR>(WS_POPUP)) |
             static_cast<LONG_PTR>(WS_OVERLAPPEDWINDOW | WS_VISIBLE);
-    ex_style = (ex_style & ~static_cast<LONG_PTR>(WS_EX_TOOLWINDOW)) |
+    ex_style = (ex_style & ~static_cast<LONG_PTR>(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) |
                WS_EX_APPWINDOW;
   }
   SetWindowLongPtr(window_, GWL_STYLE, style);

@@ -26,7 +26,10 @@ import http from '@ohos.net.http';
 import wifiManager from '@ohos.wifi';
 import connection from '@ohos.net.connection';
 import util from '@ohos.util';
-import { DiscoveredDevice, DeviceInfo, LocalAddresses, PeerAddress, Platform, MULTICAST_ADDR, MULTICAST_PORT, TRANSFER_PORT } from './Types';
+import {
+  DiscoveredDevice, DeviceInfo, LocalAddresses, PeerAddress, Platform,
+  MULTICAST_ADDR, MULTICAST_PORT, TRANSFER_PORT, isTailscaleIp
+} from './Types';
 import { getManualDevices, getPairedDeviceIds, getTailscaleIp, buildSelfDevice } from './DeviceStore';
 import { TsnetBridge } from './TsnetBridge';
 
@@ -64,6 +67,20 @@ interface AnnouncePacket {
 
 export type DeviceListHandler = (devices: DiscoveredDevice[]) => void;
 
+/** 判断是否为 RFC1918 私有局域网 IPv4 */
+function isPrivateLanIp(ip: string): boolean {
+  const parts = ip.split('.');
+  if (parts.length !== 4) {
+    return false;
+  }
+  const a = parseInt(parts[0], 10);
+  const b = parseInt(parts[1], 10);
+  if (isNaN(a) || isNaN(b)) {
+    return false;
+  }
+  return a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168);
+}
+
 /** 发现来源优先级：lan(0) < tailscale(1) < relay(2)，数字越小越优。 */
 function sourceRank(source: 'lan' | 'tailscale' | 'relay'): number {
   if (source === 'lan') {
@@ -86,16 +103,22 @@ export class DiscoveryManager {
   private inForeground: boolean = true;
   private isProbing: boolean = false;
   private lastEmitSignature: string = '';
+  private lastLanRefreshMs: number = 0;
+  private lastReplyAnnounceMs: number = 0;
   private readonly textDecoder: util.TextDecoder = util.TextDecoder.create('utf-8');
 
-  /** 前后台切换：退后台暂停主动轮询与组播广播以省电，回前台立即刷新 */
+  /** 前后台切换：退后台暂停主动轮询与组播广播以省电，回前台立即刷新地址并发现 */
   setForeground(fg: boolean): void {
     if (this.inForeground === fg) {
       return;
     }
     this.inForeground = fg;
     if (fg) {
-      this.announce().catch(() => {
+      this.refreshLocalAddresses().then(() => {
+        this.announce().catch(() => {
+          // ignore
+        });
+      }).catch(() => {
         // ignore
       });
       this.triggerTailscaleProbe();
@@ -119,30 +142,54 @@ export class DiscoveryManager {
     });
   }
 
-  /** 取本机局域网 IP（WiFi 已连接时） */
+  /**
+   * 取本机局域网 IP（WiFi 已连接时）：
+   * 1) 优先从 @ohos.net.connection 读字符串形式的 linkAddresses（无字节序歧义，排除回环/链路本地/Tailscale）；
+   * 2) 兜底从 @ohos.wifi getLinkedInfo().ipAddress 解析（HarmonyOS 为大端序，若大端不是私网而小端是私网则自动兼容）。
+   */
   async refreshLocalAddresses(): Promise<LocalAddresses> {
     this.lanIp = '';
+    this.lastLanRefreshMs = Date.now();
     try {
-      // @ohos.wifi 的 getLinkedInfo 是异步的；WifiLinkedInfo.ipAddress 是整型 IPv4，需转点分十进制。
-      const info = await wifiManager.getLinkedInfo();
-      const n: number = info.ipAddress ?? 0;
-      this.lanIp = n ? `${n & 0xff}.${(n >> 8) & 0xff}.${(n >> 16) & 0xff}.${(n >> 24) & 0xff}` : '';
+      const netHandle = await connection.getDefaultNet();
+      const props = await connection.getConnectionProperties(netHandle);
+      let fallbackIp = '';
+      for (const linkAddr of props.linkAddresses ?? []) {
+        const addr = linkAddr.address?.address ?? '';
+        if (!addr || addr.includes(':') || addr.startsWith('127.') || addr.startsWith('169.254.') || isTailscaleIp(addr)) {
+          continue;
+        }
+        if (isPrivateLanIp(addr)) {
+          this.lanIp = addr;
+          break;
+        }
+        if (!fallbackIp) {
+          fallbackIp = addr;
+        }
+      }
+      if (!this.lanIp && fallbackIp) {
+        this.lanIp = fallbackIp;
+      }
     } catch {
-      this.lanIp = '';
+      // fall through to wifiManager
     }
     if (!this.lanIp) {
       try {
-        const netHandle = await connection.getDefaultNet();
-        const props = await connection.getConnectionProperties(netHandle);
-        for (const linkAddr of props.linkAddresses ?? []) {
-          const addr = linkAddr.address?.address ?? '';
-          if (addr && !addr.includes(':') && !addr.startsWith('127.')) {
-            this.lanIp = addr;
-            break;
+        const info = await wifiManager.getLinkedInfo();
+        const n: number = info.ipAddress ?? 0;
+        if (n !== 0) {
+          const be = `${(n >>> 24) & 0xff}.${(n >>> 16) & 0xff}.${(n >>> 8) & 0xff}.${n & 0xff}`;
+          const le = `${n & 0xff}.${(n >>> 8) & 0xff}.${(n >>> 16) & 0xff}.${(n >>> 24) & 0xff}`;
+          if (isPrivateLanIp(be)) {
+            this.lanIp = be;
+          } else if (isPrivateLanIp(le)) {
+            this.lanIp = le;
+          } else if (!be.startsWith('127.') && !isTailscaleIp(be)) {
+            this.lanIp = be;
           }
         }
       } catch {
-        // ignore
+        this.lanIp = '';
       }
     }
     this.tailscaleIp = TsnetBridge.instance?.currentIp() || getTailscaleIp();
@@ -181,6 +228,14 @@ export class DiscoveryManager {
             : null);
         if (peer && peer.deviceId && peer.deviceId !== this.getSelfId()) {
           this.upsert(peer, 'lan');
+          // 收到其他设备公告时限速回发一次（每 3 秒最多一次），加快双方互相发现
+          const now = Date.now();
+          if (this.inForeground && now - this.lastReplyAnnounceMs >= 3000) {
+            this.lastReplyAnnounceMs = now;
+            this.announce().catch(() => {
+              // ignore
+            });
+          }
         }
       } catch {
         // 非法公告忽略
@@ -203,8 +258,6 @@ export class DiscoveryManager {
   }
 
   private getSelfId(): string {
-    // 避免 import 循环：deviceId 由调用方在 start 前经 DeviceStore 注入；
-    // 这里用同步读取的缓存（init 时由 Index.ets 设置）。
     return DiscoveryManager.selfDeviceId;
   }
 
@@ -215,7 +268,7 @@ export class DiscoveryManager {
     if (!this.udpSocket) {
       return;
     }
-    if (!this.lanIp) {
+    if (!this.lanIp || Date.now() - this.lastLanRefreshMs >= 30000) {
       await this.refreshLocalAddresses();
     }
     if (!this.lanIp) {
@@ -245,53 +298,89 @@ export class DiscoveryManager {
     }
   }
 
-  /** Relay 推来的在线列表（C 路） */
+  /** Relay 推来的在线列表（C 路）：过滤本机，并把已从列表消失的纯 Relay 设备标为离线 */
   mergeRelayDevices(devices: DeviceInfo[]): void {
-    devices.forEach((d: DeviceInfo) => this.upsert(d, 'relay', false, true));
+    const selfId = this.getSelfId();
+    const activeIds = new Set<string>();
+    devices.forEach((d: DeviceInfo) => {
+      if (!d.deviceId || d.deviceId === selfId) {
+        return;
+      }
+      activeIds.add(d.deviceId);
+      this.upsert(d, 'relay', false, true, false);
+    });
+    this.devices.forEach((existing: DiscoveredDevice, id: string) => {
+      if (existing.source === 'relay' && !existing.manual && !activeIds.has(id)) {
+        existing.online = false;
+      }
+    });
     this.emit();
   }
 
   /** 手动收藏设备（B 路手动方式）：填 Tailscale IP + 53317 */
   loadManualDevices(): void {
     const paired = getPairedDeviceIds();
-    getManualDevices().forEach((d: DiscoveredDevice) => {
+    const manualList = getManualDevices();
+    const manualIds = new Set<string>(manualList.map((d: DiscoveredDevice) => d.deviceId));
+    // 清理已被删除的旧手动设备
+    this.devices.forEach((existing: DiscoveredDevice, id: string) => {
+      if (existing.manual && !manualIds.has(id)) {
+        this.devices.delete(id);
+      }
+    });
+    manualList.forEach((d: DiscoveredDevice) => {
       d.source = 'tailscale';
       d.bestTier = 'tailscale';
       d.online = true; // 手动设备默认显示在线，实际可达性由发送时三层尝试决定
+      d.manual = true;
       d.paired = paired.includes(d.deviceId);
-      this.upsert(d, 'tailscale', true, true);
+      this.upsert(d, 'tailscale', true, true, true);
     });
     this.emit();
   }
 
-  /**
-   * Tailscale 同 /24 单播发现（B 路自动方式，可选）。
-   * 仅当 Tailscale Admin 配了 ipPool（如 100.64.0.0/24）时有效；
-   * 不配 IP 池时地址分散，单播扫描不可靠，跳过。
-   * 实现：对 /24 内地址逐个发 UDP 公告并等回包（MVP 骨架：只扫常见段，
-   * 真实扫描逻辑在 TransferManager 的连通性探测里复用）。
-   */
+  /** 移除指定手动设备 */
+  removeManualDevice(deviceId: string): void {
+    if (this.devices.delete(deviceId)) {
+      this.emit();
+    }
+  }
+
   async scanTailscaleSubnet(prefix24: string): Promise<void> {
-    // prefix24 如 "100.64.0"，扫描 .1-.254 的 53317 端口。
-    // 骨架：逐个发 UDP 探测包，收到回包即 upsert('tailscale')。
-    // 为避免 254 次并发风暴，串行、每地址 200ms 超时。
     for (let i = 1; i <= 254; i++) {
       const ip = `${prefix24}.${i}`;
       if (ip === this.tailscaleIp) {
         continue;
       }
-      // 探测逻辑与 TransferManager.tryDirect 共用：这里只做发现登记，
-      // 实际连通性由发送时 3 秒超时判定。
       void ip;
     }
-    // 注：完整扫描需配合接收端监听 UDP 探测并回包；MVP 阶段手动添加
-    // 已覆盖跨网保底，自动扫描列为 Phase 2 完善点（见 README）。
   }
 
-  private upsert(device: DeviceInfo, source: 'lan' | 'tailscale' | 'relay', force = false, silent = false): void {
+  private upsert(
+    device: DeviceInfo,
+    source: 'lan' | 'tailscale' | 'relay',
+    force = false,
+    silent = false,
+    isManual = false
+  ): void {
+    if (!device.deviceId || device.deviceId === this.getSelfId()) {
+      return;
+    }
+    // 若收到了真实设备（非 manual- 占位），且其 Tailscale IP 命中了某条手动占位记录，移除重复占位
+    if (!isManual && !device.deviceId.startsWith('manual-')) {
+      for (const addr of device.addresses) {
+        if (addr.kind === 'tailscale' && addr.ip) {
+          const placeholderId = `manual-${addr.ip}`;
+          if (this.devices.has(placeholderId)) {
+            this.devices.delete(placeholderId);
+          }
+        }
+      }
+    }
     const existing = this.devices.get(device.deviceId);
     const paired = getPairedDeviceIds().includes(device.deviceId);
     const bestTier = source === 'lan' ? 'lan' : source === 'tailscale' ? 'tailscale' : 'relay';
+    const manualFlag = isManual || (existing?.manual ?? false);
     if (!existing || force || sourceRank(source) < sourceRank(existing.source)) {
       const merged: DiscoveredDevice = {
         deviceId: device.deviceId,
@@ -305,7 +394,8 @@ export class DiscoveryManager {
         bestTier: bestTier,
         online: true,
         lastSeenMs: Date.now(),
-        paired: paired
+        paired: paired,
+        manual: manualFlag
       };
       // 保留已有的更优地址（合并 addresses，不丢已知的 lan/tailscale 地址）
       if (existing) {
@@ -313,7 +403,6 @@ export class DiscoveryManager {
         existing.addresses.forEach((a: PeerAddress) => known.set(`${a.kind}:${a.ip}`, a));
         device.addresses.forEach((a: PeerAddress) => known.set(`${a.kind}:${a.ip}`, a));
         merged.addresses = Array.from(known.values());
-        merged.manual = existing.manual;
       }
       this.devices.set(device.deviceId, merged);
     } else if (existing) {
@@ -324,6 +413,7 @@ export class DiscoveryManager {
       existing.deviceName = device.deviceName || existing.deviceName;
       existing.model = device.model || existing.model;
       existing.paired = paired;
+      existing.manual = manualFlag;
       existing.lastSeenMs = Date.now();
       existing.online = true;
     }
@@ -332,8 +422,11 @@ export class DiscoveryManager {
     }
   }
 
-  /** 30 秒无更新视为离线（与 Relay 规则一致） */
+  /** 30 秒无更新视为离线（仅在前台执行，避免后台暂停探测期间误把全部设备标离线） */
   sweepOffline(): void {
+    if (!this.inForeground) {
+      return;
+    }
     const now = Date.now();
     let changed = false;
     this.devices.forEach((d: DiscoveredDevice) => {

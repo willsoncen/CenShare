@@ -18,37 +18,49 @@ import cn.cen.censhare.model.TransferTier
  */
 class TransferService : Service() {
 
+    private val handler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val stopRunnable = Runnable {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+    private val transferListener = object : cn.cen.censhare.net.TransferManager.Listener {
+        override fun onProgress(transferId: String, sentBytes: Long, totalBytes: Long, tier: TransferTier) {
+            handler.removeCallbacks(stopRunnable)
+            val pct = if (totalBytes > 0) (sentBytes * 100 / totalBytes).toInt() else 100
+            val tierText = when (tier) {
+                TransferTier.LAN -> "局域网直连中"
+                TransferTier.TAILSCALE -> "Tailscale 直连中"
+                TransferTier.RELAY -> "经中转传输中"
+                TransferTier.UNKNOWN -> "传输中"
+            }
+            updateNotification("$tierText · $pct%")
+        }
+
+        override fun onDone(transferId: String, tier: TransferTier, ok: Boolean, error: String?) {
+            updateNotification(if (ok) "发送完成（${tier.label}）" else "发送失败：${error ?: "未知错误"}")
+            handler.removeCallbacks(stopRunnable)
+            handler.postDelayed(stopRunnable, 3000L)
+        }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createChannel()
         val app = application as CenShareApp
-        app.transferManager.listener = object : cn.cen.censhare.net.TransferManager.Listener {
-            override fun onProgress(transferId: String, sentBytes: Long, totalBytes: Long, tier: TransferTier) {
-                val pct = if (totalBytes > 0) (sentBytes * 100 / totalBytes).toInt() else 0
-                val tierText = when (tier) {
-                    TransferTier.LAN -> "局域网直连中"
-                    TransferTier.TAILSCALE -> "Tailscale 直连中"
-                    TransferTier.RELAY -> "经中转传输中"
-                    TransferTier.UNKNOWN -> "传输中"
-                }
-                updateNotification("$tierText · $pct%")
-            }
-
-            override fun onDone(transferId: String, tier: TransferTier, ok: Boolean, error: String?) {
-                updateNotification(if (ok) "发送完成（${tier.label}）" else "发送失败：${error ?: "未知错误"}")
-                // 完成后 3 秒停掉前台服务
-                Thread {
-                    Thread.sleep(3000)
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
-                }.start()
-            }
-        }
+        app.transferManager.addListener(transferListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        handler.removeCallbacks(stopRunnable)
         startForeground(NOTIFICATION_ID, buildNotification("准备发送…"))
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        handler.removeCallbacks(stopRunnable)
+        val app = application as CenShareApp
+        app.transferManager.removeListener(transferListener)
+        super.onDestroy()
     }
 
     private fun createChannel() {

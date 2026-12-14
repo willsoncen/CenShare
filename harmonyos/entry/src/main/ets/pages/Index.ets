@@ -44,6 +44,10 @@ struct Index {
     this.lastClipFrom = fromName;
     this.lastClipText = text;
   };
+  private storeReadyHandler = (): void => {
+    this.devices = AppState.discovery.getDevices();
+    this.refreshStatus();
+  };
 
   aboutToAppear(): void {
     AppState.uiContext = this.getUIContext();
@@ -53,6 +57,7 @@ struct Index {
     this.lastClipFrom = AppState.lastClipboardFrom;
     this.lastClipText = AppState.lastClipboardText;
     this.refreshStatus();
+    AppState.onStoreReady(this.storeReadyHandler);
     AppState.tsnet.addListener(this.tsnetHandler);
     AppState.discovery.onDeviceList(this.deviceListHandler);
     AppState.onRelayStatus(this.relayStatusHandler);
@@ -61,6 +66,7 @@ struct Index {
   }
 
   aboutToDisappear(): void {
+    AppState.offStoreReady(this.storeReadyHandler);
     AppState.tsnet.removeListener(this.tsnetHandler);
     AppState.discovery.offDeviceList(this.deviceListHandler);
     AppState.offRelayStatus(this.relayStatusHandler);

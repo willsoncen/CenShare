@@ -20,32 +20,52 @@ struct PairPage {
   @State mode: 'show' | 'input' = 'show';
   /** 是否为接收方（收到 pair_offer 进来才展示“确认配对”按钮） */
   @State isReceiver: boolean = false;
+  private isAlive: boolean = false;
 
   private pairCodeHandler = (code: string): void => {
-    if (code) {
-      this.myCode = code;
-      this.status = '请让对方在他的设备上核对并确认';
+    if (!this.isAlive || !code) {
+      return;
     }
+    this.myCode = code;
+    this.status = '请让对方在他的设备上核对并确认';
   };
   private pairOfferHandler = (offer: PairOfferMessage | null): void => {
-    if (offer) {
-      this.isReceiver = true;
-      this.myCode = offer.code;
-      this.inputCode = offer.code;
-      this.deviceId = offer.fromDeviceId || this.deviceId;
-      this.status = '核对对方屏幕上的 6 位码一致后点确认';
+    if (!this.isAlive || !offer) {
+      return;
     }
+    this.isReceiver = true;
+    this.myCode = offer.code;
+    this.inputCode = offer.code;
+    this.deviceId = offer.fromDeviceId || this.deviceId;
+    this.status = '核对对方屏幕上的 6 位码一致后点确认';
   };
   private relayMsgHandler = (msg: SignalMessage): void => {
-    if (msg.type === 'pair_result') {
-      this.status = msg.ok ? '配对成功，以后可以直接发送' : '配对失败，请重试';
-      if (msg.ok) {
-        setTimeout(() => router.back(), 1000);
-      }
+    if (!this.isAlive || msg.type !== 'pair_result') {
+      return;
+    }
+    this.status = msg.ok ? '配对成功，以后可以直接发送' : '配对失败，请重试';
+    if (msg.ok) {
+      const target = AppState.pendingPairDevice;
+      AppState.pendingPairDevice = null;
+      setTimeout(() => {
+        if (!this.isAlive) {
+          return;
+        }
+        if (target && (!msg.pairedDeviceId || msg.pairedDeviceId === target.deviceId || target.deviceId.startsWith('manual-'))) {
+          AppState.selectedTarget = target;
+          router.replaceUrl({ url: 'pages/SendPage' }).catch(() => {
+            router.back();
+          });
+        } else {
+          router.back();
+        }
+      }, 800);
     }
   };
 
   aboutToAppear(): void {
+    this.isAlive = true;
+    AppState.pairPageActive = true;
     const params = router.getParams() as Record<string, string> | undefined;
     this.deviceName = params?.['deviceName'] ?? '';
     this.deviceId = params?.['deviceId'] ?? '';
@@ -54,35 +74,51 @@ struct PairPage {
       this.isReceiver = true;
     } else if (AppState.relay?.isConnected() && (!AppState.pendingPairDevice || AppState.pendingPairDevice.source === 'relay' || AppState.pendingPairDevice.addresses.length === 0)) {
       this.status = '已发送配对请求，等待配对码…';
-      AppState.relay?.pairRequest(this.deviceName);
+      AppState.relay?.pairRequest(this.deviceName, this.deviceId || undefined);
     } else if (AppState.pendingPairDevice && AppState.pendingPairDevice.addresses.length > 0) {
       const code = generatePairCode();
       this.myCode = code;
       this.status = '已向对方发送配对码，等待对方确认…';
-      AppState.transfer.sendDirectPair(AppState.pendingPairDevice, code).then((peerId) => {
+      const pairTarget = AppState.pendingPairDevice;
+      AppState.transfer.sendDirectPair(pairTarget, code).then((peerId) => {
+        if (!this.isAlive) {
+          if (peerId) {
+            addPairedDevice(peerId);
+            if (pairTarget.deviceId && pairTarget.deviceId !== peerId) {
+              addPairedDevice(pairTarget.deviceId);
+            }
+            AppState.discovery.refreshPairedFlags();
+          }
+          return;
+        }
         if (peerId) {
           addPairedDevice(peerId);
+          if (pairTarget.deviceId && pairTarget.deviceId !== peerId) {
+            addPairedDevice(pairTarget.deviceId);
+          }
           AppState.discovery.refreshPairedFlags();
           this.status = '配对成功，以后可以直接发送';
-          const target = AppState.pendingPairDevice;
           AppState.pendingPairDevice = null;
-          if (target) {
-            AppState.selectedTarget = target;
-            setTimeout(() => {
-              router.replaceUrl({ url: 'pages/SendPage' }).catch(() => {
-                router.back();
-              });
-            }, 900);
-          }
+          AppState.selectedTarget = pairTarget;
+          setTimeout(() => {
+            if (!this.isAlive) {
+              return;
+            }
+            router.replaceUrl({ url: 'pages/SendPage' }).catch(() => {
+              router.back();
+            });
+          }, 800);
         } else {
           this.status = '对方拒绝或超时，请重试';
         }
       }).catch(() => {
-        this.status = '配对请求发送失败，请检查网络';
+        if (this.isAlive) {
+          this.status = '配对请求发送失败，请检查网络';
+        }
       });
     } else if (AppState.relay?.isConnected()) {
       this.status = '已发送配对请求，等待配对码…';
-      AppState.relay?.pairRequest(this.deviceName);
+      AppState.relay?.pairRequest(this.deviceName, this.deviceId || undefined);
     } else {
       this.status = '当前未连接中转且无直连地址';
     }
@@ -103,6 +139,8 @@ struct PairPage {
   }
 
   aboutToDisappear(): void {
+    this.isAlive = false;
+    AppState.pairPageActive = false;
     AppState.offPairCode(this.pairCodeHandler);
     AppState.offPairOffer(this.pairOfferHandler);
     AppState.relay?.offMessage(this.relayMsgHandler);

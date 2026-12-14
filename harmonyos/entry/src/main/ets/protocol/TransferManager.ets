@@ -28,7 +28,7 @@ import http from '@ohos.net.http';
 import fs from '@ohos.file.fs';
 import util from '@ohos.util';
 import {
-  CHUNK_SIZE, DIRECT_TIMEOUT_MS, RELAY_CHUNK_TIMEOUT_MS,
+  CHUNK_SIZE, MAX_FILE_SIZE, DIRECT_TIMEOUT_MS, RELAY_CHUNK_TIMEOUT_MS,
   DiscoveredDevice, FileMeta, HttpChunkAck, PeerAddress, TransferErrorCode,
   TransferProgress, TransferTier, UploadResult, tierLabel
 } from './Types';
@@ -103,6 +103,7 @@ export class TransferManager {
   private onProgress: ProgressHandler | null = null;
   private onTierChange: TierChangeHandler | null = null;
   private cancelled = false;
+  private readonly textEncoder: util.TextEncoder = new util.TextEncoder();
 
   setProgressHandler(h: ProgressHandler | null): void {
     this.onProgress = h;
@@ -126,6 +127,9 @@ export class TransferManager {
     } finally {
       await fs.close(file);
     }
+    if (fileSize > MAX_FILE_SIZE) {
+      throw new Error('文件超过 2 GiB 上限');
+    }
     const sha256 = await sha256OfFile(filePath);
     const chunkCount = Math.max(1, Math.ceil(fileSize / CHUNK_SIZE));
     return {
@@ -145,40 +149,47 @@ export class TransferManager {
 
   /**
    * 发送文件。三层按顺序试：
-   * 1) 对方 lan 地址；2) 对方 tailscale 地址；3) Relay 中转 URL。
+   * 1) 对方全部 lan 地址；2) 对方全部 tailscale 地址；3) Relay 中转 URL。
    */
   async sendFile(
     filePath: string,
     target: DiscoveredDevice,
     meta: FileMeta,
     token: string,
-    relayUrl: string
+    relayUrl: string,
+    skipDirect: boolean = false
   ): Promise<SendResult> {
     this.cancelled = false;
-    const directEndpoints = this.orderedEndpoints(target, '/offer');
-    for (let i = 0; i < directEndpoints.length; i++) {
-      const ep = directEndpoints[i];
-      this.onTierChange?.(ep.tier);
-      const offerOk = token ? true : await this.sendDirectOffer(ep.url, meta, ep.tsTarget);
-      if (offerOk === false) {
-        return { ok: false, tier: ep.tier, error: 'transfer_cancelled', message: '对方拒绝接收' };
-      }
-      if (offerOk === true) {
-        const transferUrl = ep.url.replace('/offer', '/transfer');
-        const r = await this.uploadInChunks(filePath, meta, token, transferUrl, ep.tier, 30000, false, ep.tsTarget);
-        if (r.ok) {
-          return this.finishOk(meta, target, ep.tier);
+    if (!skipDirect) {
+      const directEndpoints = this.orderedEndpoints(target, '/offer');
+      for (let i = 0; i < directEndpoints.length; i++) {
+        const ep = directEndpoints[i];
+        this.onTierChange?.(ep.tier);
+        const offerOk = token ? true : await this.sendDirectOffer(ep.url, meta, ep.tsTarget);
+        if (offerOk === false) {
+          return { ok: false, tier: ep.tier, error: 'transfer_cancelled', message: '对方拒绝接收' };
         }
-        if (this.cancelled) {
-          return { ok: false, tier: ep.tier, error: 'transfer_cancelled', message: '已取消' };
+        if (offerOk === true) {
+          const transferUrl = ep.url.replace('/offer', '/transfer');
+          const r = await this.uploadInChunks(filePath, meta, token, transferUrl, ep.tier, 60000, false, ep.tsTarget);
+          if (r.ok) {
+            return this.finishOk(meta, target, ep.tier);
+          }
+          if (this.cancelled) {
+            return { ok: false, tier: ep.tier, error: 'transfer_cancelled', message: '已取消' };
+          }
         }
       }
     }
 
-    // 第 3 层：Relay 中转（仅当两层直连都失败）
+    // 第 3 层：Relay 中转（仅当直连失败或已显式跳到中转）
     if (relayUrl) {
       this.onTierChange?.('relay');
-      const r = await this.uploadInChunks(filePath, meta, token, relayUrl, 'relay', RELAY_CHUNK_TIMEOUT_MS, true, '');
+      const trimmed = relayUrl.replace(/\/+$/, '');
+      const relayBase = trimmed.includes('/relay/')
+        ? trimmed
+        : `${trimmed}/relay/${encodeURIComponent(meta.transferId)}`;
+      const r = await this.uploadInChunks(filePath, meta, token, relayBase, 'relay', RELAY_CHUNK_TIMEOUT_MS, true, '');
       if (r.ok) {
         return this.finishOk(meta, target, 'relay');
       }
@@ -196,23 +207,32 @@ export class TransferManager {
   }
 
   private orderedEndpoints(target: DiscoveredDevice, path: string): DirectPairEndpoint[] {
-    const lanAddr = target.addresses.find((a: PeerAddress) => a.kind === 'lan');
-    const tsAddr = target.addresses.find((a: PeerAddress) => a.kind === 'tailscale');
+    const lanAddrs = target.addresses.filter((a: PeerAddress) => a.kind === 'lan' && a.ip);
+    const tsAddrs = target.addresses.filter((a: PeerAddress) => a.kind === 'tailscale' && a.ip);
     const urls: DirectPairEndpoint[] = [];
+    const seen = new Set<string>();
     const addLan = (): void => {
-      if (lanAddr) {
-        urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}${path}`, tsTarget: '', tier: 'lan' });
-      }
+      lanAddrs.forEach((lanAddr: PeerAddress) => {
+        const key = `lan:${lanAddr.ip}:${lanAddr.port}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}${path}`, tsTarget: '', tier: 'lan' });
+        }
+      });
     };
     const addTs = (): void => {
-      if (tsAddr) {
-        const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
-        if (proxyPort > 0) {
-          urls.push({ url: `http://127.0.0.1:${proxyPort}${path}`, tsTarget: `${tsAddr.ip}:${tsAddr.port}`, tier: 'tailscale' });
-        } else {
-          urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}${path}`, tsTarget: '', tier: 'tailscale' });
+      const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
+      tsAddrs.forEach((tsAddr: PeerAddress) => {
+        const key = `ts:${tsAddr.ip}:${tsAddr.port}`;
+        if (!seen.has(key)) {
+          seen.add(key);
+          if (proxyPort > 0) {
+            urls.push({ url: `http://127.0.0.1:${proxyPort}${path}`, tsTarget: `${tsAddr.ip}:${tsAddr.port}`, tier: 'tailscale' });
+          } else {
+            urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}${path}`, tsTarget: '', tier: 'tailscale' });
+          }
         }
-      }
+      });
     };
     if (target.source === 'tailscale') {
       addTs();
@@ -224,6 +244,20 @@ export class TransferManager {
     return urls;
   }
 
+  private jsonHeaders(byteLen: string, tsTarget: string): Record<string, string> {
+    if (tsTarget) {
+      return {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': byteLen,
+        'X-Tsnet-Target': tsTarget
+      };
+    }
+    return {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Length': byteLen
+    };
+  }
+
   async sendDirectPair(target: DiscoveredDevice, code: string): Promise<string | null> {
     const urls = this.orderedEndpoints(target, '/pair');
     const body: DirectPairRequest = {
@@ -231,16 +265,15 @@ export class TransferManager {
       fromDeviceName: getDeviceName(),
       code: code
     };
+    const jsonStr = JSON.stringify(body);
+    const byteLen = String(this.utf8ByteLength(jsonStr));
     for (const item of urls) {
       const req = http.createHttp();
       try {
-        const headers: Record<string, string> = item.tsTarget
-          ? { 'Content-Type': 'application/json', 'X-Tsnet-Target': item.tsTarget }
-          : { 'Content-Type': 'application/json' };
         const resp = await req.request(item.url, {
           method: http.RequestMethod.POST,
-          header: headers,
-          extraData: JSON.stringify(body),
+          header: this.jsonHeaders(byteLen, item.tsTarget),
+          extraData: jsonStr,
           connectTimeout: 2000,
           readTimeout: 65000
         });
@@ -264,8 +297,7 @@ export class TransferManager {
   }
 
   private utf8ByteLength(text: string): number {
-    const encoder = new util.TextEncoder();
-    return encoder.encodeInto(text).byteLength;
+    return this.textEncoder.encodeInto(text).byteLength;
   }
 
   async sendClipboard(target: DiscoveredDevice, text: string): Promise<ClipboardSendResult> {
@@ -282,23 +314,14 @@ export class TransferManager {
     for (const item of urls) {
       for (let attempt = 0; attempt < 2; attempt++) {
         const req = http.createHttp();
+        const startedAt = Date.now();
         try {
-          const headers: Record<string, string> = item.tsTarget
-            ? {
-                'Content-Type': 'application/json; charset=utf-8',
-                'Content-Length': byteLen,
-                'X-Tsnet-Target': item.tsTarget
-              }
-            : {
-                'Content-Type': 'application/json; charset=utf-8',
-                'Content-Length': byteLen
-              };
           const resp = await req.request(item.url, {
             method: http.RequestMethod.POST,
-            header: headers,
+            header: this.jsonHeaders(byteLen, item.tsTarget),
             extraData: jsonStr,
-            connectTimeout: 2000,
-            readTimeout: 15000
+            connectTimeout: 2500,
+            readTimeout: 65000
           });
           if (resp.responseCode !== 200) {
             break;
@@ -312,8 +335,11 @@ export class TransferManager {
           }
           break;
         } catch {
-          if (attempt === 0) {
+          // 只有快速网络失败（< 5s）才重试，避免等待对方弹窗超时后重复弹框
+          if (attempt === 0 && Date.now() - startedAt < 5000) {
             await new Promise<void>((resolve) => setTimeout(resolve, 150));
+          } else {
+            break;
           }
         } finally {
           req.destroy();
@@ -324,34 +350,20 @@ export class TransferManager {
   }
 
   async sendUnpair(target: DiscoveredDevice): Promise<boolean> {
-    const lanAddr = target.addresses.find((a: PeerAddress) => a.kind === 'lan');
-    const tsAddr = target.addresses.find((a: PeerAddress) => a.kind === 'tailscale');
-    const urls: DirectPairEndpoint[] = [];
-    if (lanAddr) {
-      urls.push({ url: `http://${lanAddr.ip}:${lanAddr.port}/unpair`, tsTarget: '', tier: 'lan' });
-    }
-    if (tsAddr) {
-      const proxyPort = TsnetBridge.instance?.currentProxyPort() ?? 0;
-      if (proxyPort > 0) {
-        urls.push({ url: `http://127.0.0.1:${proxyPort}/unpair`, tsTarget: `${tsAddr.ip}:${tsAddr.port}`, tier: 'tailscale' });
-      } else {
-        urls.push({ url: `http://${tsAddr.ip}:${tsAddr.port}/unpair`, tsTarget: '', tier: 'tailscale' });
-      }
-    }
+    const urls = this.orderedEndpoints(target, '/unpair');
     const body: DirectUnpairRequest = {
       fromDeviceId: getDeviceId(),
       fromDeviceName: getDeviceName()
     };
+    const jsonStr = JSON.stringify(body);
+    const byteLen = String(this.utf8ByteLength(jsonStr));
     for (const item of urls) {
       const req = http.createHttp();
       try {
-        const headers: Record<string, string> = item.tsTarget
-          ? { 'Content-Type': 'application/json', 'X-Tsnet-Target': item.tsTarget }
-          : { 'Content-Type': 'application/json' };
         const resp = await req.request(item.url, {
           method: http.RequestMethod.POST,
-          header: headers,
-          extraData: JSON.stringify(body),
+          header: this.jsonHeaders(byteLen, item.tsTarget),
+          extraData: jsonStr,
           connectTimeout: DIRECT_TIMEOUT_MS,
           readTimeout: DIRECT_TIMEOUT_MS
         });
@@ -379,14 +391,13 @@ export class TransferManager {
       sha256: meta.sha256,
       chunkCount: meta.chunkCount
     };
+    const jsonStr = JSON.stringify(body);
+    const byteLen = String(this.utf8ByteLength(jsonStr));
     try {
-      const headers: Record<string, string> = tsTarget
-        ? { 'Content-Type': 'application/json', 'X-Tsnet-Target': tsTarget }
-        : { 'Content-Type': 'application/json' };
       const resp = await req.request(offerUrl, {
         method: http.RequestMethod.POST,
-        header: headers,
-        extraData: JSON.stringify(body),
+        header: this.jsonHeaders(byteLen, tsTarget),
+        extraData: jsonStr,
         connectTimeout: DIRECT_TIMEOUT_MS,
         readTimeout: 65000
       });
@@ -440,23 +451,26 @@ export class TransferManager {
           return { ok: false, error: 'transfer_cancelled' };
         }
         const offset = chunkIndex * CHUNK_SIZE;
-        const len = Math.min(CHUNK_SIZE, meta.fileSize - offset);
-        let filled = await fs.read(file.fd, sharedBuf, { offset: offset, length: len });
-        if (filled < 0) {
-          filled = 0;
-        }
-        while (filled < len) {
-          const piece = new ArrayBuffer(len - filled);
-          const n = await fs.read(file.fd, piece, { offset: offset + filled, length: len - filled });
-          if (n <= 0) {
-            break;
+        const len = Math.max(0, Math.min(CHUNK_SIZE, meta.fileSize - offset));
+        let filled = 0;
+        if (len > 0) {
+          filled = await fs.read(file.fd, sharedBuf, { offset: offset, length: len });
+          if (filled < 0) {
+            filled = 0;
           }
-          sharedView.set(new Uint8Array(piece, 0, n), filled);
-          filled += n;
+          while (filled < len) {
+            const piece = new ArrayBuffer(len - filled);
+            const n = await fs.read(file.fd, piece, { offset: offset + filled, length: len - filled });
+            if (n <= 0) {
+              break;
+            }
+            sharedView.set(new Uint8Array(piece, 0, n), filled);
+            filled += n;
+          }
         }
         const buf: ArrayBuffer = filled === CHUNK_SIZE ? sharedBuf : sharedBuf.slice(0, filled);
 
-        const url = `${baseUrl}?transferId=${meta.transferId}&token=${encodeURIComponent(token)}&chunkIndex=${chunkIndex}`;
+        const url = `${baseUrl}?transferId=${encodeURIComponent(meta.transferId)}&token=${encodeURIComponent(token)}&chunkIndex=${chunkIndex}`;
         const ok = await this.postChunk(url, buf, meta, chunkIndex, Math.max(readTimeoutMs, 30000), retryOn503, tsTarget);
         if (!ok) {
           return { ok: false, error: 'timeout' };

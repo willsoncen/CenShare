@@ -99,6 +99,7 @@ export interface PairRequestMessage {
   type: 'pair_request';
   fromDeviceId: string;
   toDeviceName: string;
+  toDeviceId?: string;
 }
 
 export interface PairCodeMessage {
@@ -155,6 +156,13 @@ export interface TransferAcceptMessage {
   relayUrl?: string;
 }
 
+export interface TransferTokenMessage {
+  type: 'transfer_token';
+  transferId: string;
+  oneTimeToken: string;
+  relayUrl?: string;
+}
+
 export interface TransferDoneMessage {
   type: 'transfer_done';
   transferId: string;
@@ -182,8 +190,28 @@ export type SignalMessage =
   | RequestTransferMessage
   | TransferOfferMessage
   | TransferAcceptMessage
+  | TransferTokenMessage
   | TransferDoneMessage
   | TransferCancelMessage;
+
+/** 严格校验 Tailscale CGNAT IPv4（100.64.0.0/10） */
+export function isTailscaleIp(ip: string): boolean {
+  const parts = ip.split('.');
+  if (parts.length !== 4) {
+    return false;
+  }
+  const a = parseInt(parts[0], 10);
+  const b = parseInt(parts[1], 10);
+  const c = parseInt(parts[2], 10);
+  const d = parseInt(parts[3], 10);
+  if (isNaN(a) || isNaN(b) || isNaN(c) || isNaN(d)) {
+    return false;
+  }
+  if (a !== 100 || b < 64 || b > 127 || c < 0 || c > 255 || d < 0 || d > 255) {
+    return false;
+  }
+  return `${a}.${b}.${c}.${d}` === ip;
+}
 
 export type TransferErrorCode =
   | 'ok'

@@ -15,7 +15,10 @@ import router from '@ohos.router';
 import pasteboard from '@ohos.pasteboard';
 import { BusinessError } from '@ohos.base';
 import { AppState } from '../common/AppState';
-import { initStore, getRelayUrl, getRelayToken, getDeviceId, addPairedDevice, removePairedDevice, getTrustedAutoReceive, getPairedDeviceIds } from '../protocol/DeviceStore';
+import {
+  initStore, flushStoreNow, getRelayUrl, getRelayHttpUrl, getRelayToken,
+  getDeviceId, addPairedDevice, removePairedDevice, getTrustedAutoReceive, getPairedDeviceIds
+} from '../protocol/DeviceStore';
 import { DiscoveryManager } from '../protocol/DiscoveryManager';
 import { PendingShareFile } from '../protocol/Types';
 
@@ -27,6 +30,7 @@ export default class EntryAbility extends UIAbility {
   onCreate(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     AppState.context = this.context;
     AppState.initTsnet(this.context);
+    AppState.initReceiveServer(`${this.context.filesDir}/Download/CenShare`);
     this.extractShareFiles(want);
     this.storeReadyPromise = this.initCoreAsync();
   }
@@ -37,12 +41,16 @@ export default class EntryAbility extends UIAbility {
 
     AppState.tsnet.addListener((st) => {
       if (st.state === 'connected') {
-        AppState.discovery.refreshLocalAddresses();
+        AppState.discovery.refreshLocalAddresses().then((addrs) => {
+          AppState.relay?.updateLanIp(addrs.lanIp);
+          AppState.relay?.refreshRegistration();
+        }).catch(() => {
+          // ignore
+        });
         AppState.discovery.triggerTailscaleProbe();
       }
     });
 
-    AppState.initReceiveServer(`${this.context.filesDir}/Download/CenShare`);
     AppState.receiveServer?.setDirectOfferHandler(async (meta, _fromDeviceId, fromDeviceName) => {
       const decisionPromise = AppState.waitForDirectOfferDecision(meta.transferId, fromDeviceName, meta);
       this.promptIncomingOffer(meta.transferId, fromDeviceName, meta.fileName, meta.fileSize);
@@ -147,7 +155,7 @@ export default class EntryAbility extends UIAbility {
         AppState.discovery.mergeRelayDevices(msg.devices);
       } else if (msg.type === 'transfer_offer') {
         if (getTrustedAutoReceive() && getPairedDeviceIds().includes(msg.fromDeviceId)) {
-          AppState.receiveServer?.registerTransfer(msg.file, '', msg.fromDeviceName);
+          AppState.receiveServer?.registerTransfer(msg.file, '', msg.fromDeviceName, 'relay');
           AppState.relay?.acceptTransfer(msg.transferId, true);
           AppState.uiContext?.getPromptAction().showToast({
             message: `自动接收来自 ${msg.fromDeviceName} 的「${msg.file.fileName}」`
@@ -160,32 +168,51 @@ export default class EntryAbility extends UIAbility {
           });
           this.promptIncomingOffer(msg.transferId, msg.fromDeviceName, msg.file.fileName, msg.file.fileSize);
         }
+      } else if (msg.type === 'transfer_token') {
+        AppState.receiveServer?.updateTransferToken(msg.transferId, msg.oneTimeToken);
+        const relayBase = msg.relayUrl || getRelayHttpUrl();
+        if (relayBase && msg.oneTimeToken) {
+          AppState.receiveServer?.startRelayStream(relayBase, msg.transferId, msg.oneTimeToken).catch(() => {
+            // ignore relay stream error
+          });
+        }
       } else if (msg.type === 'pair_code') {
         AppState.setPendingPairCode(msg.code);
-        this.promptPairCode(msg.code);
+        if (!AppState.pairPageActive) {
+          this.promptPairCode(msg.code);
+        }
       } else if (msg.type === 'pair_offer') {
         AppState.setPendingPairOffer(msg);
-        this.promptPairOffer(msg.fromDeviceId, msg.fromDeviceName, msg.code);
+        if (!AppState.pairPageActive) {
+          this.promptPairOffer(msg.fromDeviceId, msg.fromDeviceName, msg.code);
+        }
       } else if (msg.type === 'pair_result') {
+        const pendingDev = AppState.pendingPairDevice;
         if (msg.ok && msg.pairedDeviceId) {
           addPairedDevice(msg.pairedDeviceId);
+          if (pendingDev && pendingDev.deviceId && pendingDev.deviceId !== msg.pairedDeviceId) {
+            addPairedDevice(pendingDev.deviceId);
+          }
           AppState.discovery.refreshPairedFlags();
         }
         AppState.setPendingPairOffer(null);
         AppState.setPendingPairCode('');
-        const pendingDev = AppState.pendingPairDevice;
-        AppState.pendingPairDevice = null;
         AppState.uiContext?.getPromptAction().showToast({
           message: msg.ok ? '配对成功，以后可以直接发送' : '配对失败，请重试'
         });
-        if (msg.ok && pendingDev && (!msg.pairedDeviceId || msg.pairedDeviceId === pendingDev.deviceId)) {
-          AppState.selectedTarget = pendingDev;
-          router.pushUrl({ url: 'pages/SendPage' }).catch(() => {
-            // ignore
-          });
+        if (!AppState.pairPageActive) {
+          AppState.pendingPairDevice = null;
+          if (msg.ok && pendingDev && (!msg.pairedDeviceId || msg.pairedDeviceId === pendingDev.deviceId)) {
+            AppState.selectedTarget = pendingDev;
+            router.pushUrl({ url: 'pages/SendPage' }).catch(() => {
+              // ignore
+            });
+          }
         }
       }
     });
+
+    AppState.markStoreReady();
   }
 
   /** 首帧渲染完成后再异步拉起接收服务、局域网组播、Relay 与内嵌 tsnet，避免冷启动卡顿 */
@@ -300,7 +327,7 @@ export default class EntryAbility extends UIAbility {
         return;
       }
       seen.add(uri);
-      const rawName = uri.split('/').pop() ?? '未命名文件';
+      const rawName = (uri.split('?')[0] ?? uri).split('/').pop() ?? '未命名文件';
       let decoded = rawName;
       try {
         decoded = decodeURIComponent(rawName);
@@ -386,11 +413,28 @@ export default class EntryAbility extends UIAbility {
   onForeground(): void {
     AppState.discovery.setForeground(true);
     AppState.tsnet.setForeground(true);
+    AppState.discovery.refreshLocalAddresses().then((addrs) => {
+      AppState.relay?.updateLanIp(addrs.lanIp);
+    }).catch(() => {
+      // ignore
+    });
+    if (AppState.pendingClipboardApply && AppState.lastClipboardText) {
+      try {
+        const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, AppState.lastClipboardText);
+        pasteboard.getSystemPasteboard().setDataSync(data);
+        AppState.pendingClipboardApply = false;
+      } catch {
+        // retry on manual copy click
+      }
+    }
   }
 
   onBackground(): void {
     AppState.discovery.setForeground(false);
     AppState.tsnet.setForeground(false);
+    flushStoreNow().catch(() => {
+      // ignore
+    });
   }
 
   async onDestroy(): Promise<void> {
@@ -402,5 +446,6 @@ export default class EntryAbility extends UIAbility {
     await AppState.discovery.stop();
     await AppState.relay?.disconnect();
     await AppState.receiveServer?.stop();
+    await flushStoreNow();
   }
 }
